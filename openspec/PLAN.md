@@ -1,0 +1,83 @@
+# Notefy — Parallel OpenSpec Execution Plan
+
+This document maps the dependency tree for **Iteration 1** (real-time note detection & visualization of monophonic material — piano, guitar, voice, bass; range A0–C7; guitar tabs are out of scope until Iteration 2).
+
+> **Every agent reads, in this order:** this file → [`CONTRACTS.md`](CONTRACTS.md) (types, signatures, conventions, pins) → its own change (`proposal.md`, `design.md`, `specs/*/spec.md`, `tasks.md`).
+> `CONTRACTS.md` wins over any change document if they disagree.
+
+## Dependency Tree
+
+```mermaid
+flowchart TD
+    P0["p0-bootstrap-and-contracts<br/>(Sequential Root — Checkpoint 0)"]
+    P1A["p1a-pitch-detection-dsp<br/>(Agent 1: pitch.rs + WAV CLI)"]
+    P1B["p1b-note-tracker-dsp<br/>(Agent 2: note.rs + tracker.rs + history.rs)"]
+    P1C["p1c-visualizer-ui<br/>(Agent 3: notefy-ui + preview)"]
+    P2["p2-plugin-integration<br/>(Sync Checkpoint 2: Wire DSP + UI)"]
+    P3A["p3a-host-parameters<br/>(Agent 1: NotefyParams + settings panel)"]
+    P3B["p3b-docs-and-packaging<br/>(Agent 2: README + CI)"]
+
+    P0 --> P1A
+    P0 --> P1B
+    P0 --> P1C
+    P1A --> P2
+    P1B --> P2
+    P1C --> P2
+    P2 --> P3A
+    P2 --> P3B
+```
+
+## Phase & File Ownership Matrix
+
+All paths are relative to the repo root (crates live under `crates/`).
+
+| Phase | Change | Depends On | Owned Files | Validation Checkpoint |
+| :--- | :--- | :--- | :--- | :--- |
+| **0 (Root)** | `p0-bootstrap-and-contracts` | — | Root `Cargo.toml`/`Cargo.lock`/`rust-toolchain.toml`/`bundler.toml`/`.cargo/`/`LICENSE`/`.gitignore`, `scripts/`, `xtask/`, `crates/notefy-dsp/{Cargo.toml,src/{lib,types}.rs}` + stub files, `crates/notefy-ui/{Cargo.toml,src/lib.rs,examples/preview.rs}` stubs, `crates/notefy-plugin/` (all) | Automated + standalone window; FL Studio passthrough on the **user's Windows/macOS machine** |
+| **1 (Parallel x3)** | `p1a-pitch-detection-dsp` | `p0` | `crates/notefy-dsp/src/pitch.rs`, `crates/notefy-dsp/examples/{analyze_wav,gen_test_wav}.rs`, `crates/notefy-dsp/tests/no_alloc.rs` | `cargo test -p notefy-dsp` + WAV CLI Hz readout |
+| **1 (Parallel x3)** | `p1b-note-tracker-dsp` | `p0` | `crates/notefy-dsp/src/{note,tracker,history}.rs` | `cargo test -p notefy-dsp` on synthetic note sequences |
+| **1 (Parallel x3)** | `p1c-visualizer-ui` | `p0` | `crates/notefy-ui/src/*` (bodies only; keep `lib.rs` public signatures), `crates/notefy-ui/examples/preview.rs` | `cargo test -p notefy-ui` + interactive `eframe` preview |
+| **2 (Sync)** | `p2-plugin-integration` | `p1a`, `p1b`, `p1c` | `crates/notefy-plugin/src/{lib,editor,pipeline}.rs`, `crates/notefy-dsp/examples/analyze_wav.rs` (extend), `crates/notefy-dsp/tests/pipeline.rs`; may touch any file to fix interface mismatches (and must list each such fix) | Automated e2e test + end-to-end in FL Studio (user machine) |
+| **3 (Parallel x2)** | `p3a-host-parameters` | `p2` | `crates/notefy-plugin/src/{params,settings,lib,editor}.rs` | `.flp` save/reload + resize persistence (user machine) |
+| **3 (Parallel x2)** | `p3b-docs-and-packaging` | `p2` | `README.md`, `.github/workflows/ci.yml` (**no Rust source changes**) | CI green on Linux/Windows/macOS; every README command verified |
+
+## Parallel Execution Protocol (how agents avoid colliding)
+
+The repo is **not yet a git repository**. p0's first task is `git init` + initial commit.
+
+1. **Branches / worktrees:** each parallel agent works in its own `git worktree` on a branch named after the change (`p1a-pitch-detection-dsp`, …) created from tag `checkpoint-0`. Phase 3 branches are created from tag `checkpoint-2`.
+2. **Tags:** p0 ends by tagging `checkpoint-0`; p2 ends by tagging `checkpoint-2`; p3 merges to `checkpoint-final`.
+3. **No shared-file edits in Phase 1:** `Cargo.toml`, `Cargo.lock`, `lib.rs` files and `types.rs` are frozen by p0 (all dependencies pre-declared, all `pub mod` pre-declared, all stubs pre-created). If a Phase 1 agent edits any file outside its ownership row, that is a bug in the plan — stop and use the Contract Bump Protocol in `CONTRACTS.md`.
+4. **Merge order into main:** `p1a` → `p1b` → `p1c` (any order works because files are disjoint), then `p2`, then `p3a` and `p3b` (any order).
+5. **Each change is "done" only when** (a) every task checkbox is ticked, (b) `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass **on the branch**, (c) the agent's final report lists: files changed, deviations from `CONTRACTS.md` (should be none), workarounds that p2 must clean up, and which manual tests remain for the user.
+6. **Manual tests are labelled `[USER]` or `[AGENT]`.** Agents on this Linux box can run `[AGENT]` tests (CLI, headless, standalone if a display exists). `[USER]` tests need FL Studio or ears and are handed back to the user with exact steps. Every `[USER]` test has an automated stand-in so the agent can still gate on something.
+
+## Test Environment (decided)
+
+- **Development machine:** Linux (this machine). Build/test/clippy/standalone/preview/WAV CLI all run here.
+- **FL Studio acceptance:** FL Studio has no Linux build. It runs on a **separate Windows or macOS machine/VM, where the user builds natively** (or downloads the CI artifacts produced by `p3b`'s workflow). Checkpoints 0, 2 and final contain `[USER]` FL Studio steps for that machine.
+- **Cross-compiling a Windows VST3 from Linux is not a supported workflow** (OpenGL/baseview + system libs). Do not promise it in docs.
+- **Test audio:** no recordings are in the repo. `p1a` adds `gen_test_wav` (deterministic synthetic melodies: sine, sawtooth, Karplus-Strong pluck, piano-like decaying partials) so every test and manual check is reproducible. The user may additionally supply real recordings.
+
+## Decision Log
+
+| # | Decision | Source |
+| :--- | :--- | :--- |
+| D1 | FL Studio is tested on a separate Windows/macOS machine; Linux is the dev box | user |
+| D2 | Lowest required note **A0 (27.5 Hz)** → dual-window pitch detector (short 2048 + long 8192 @ 48 kHz) | user |
+| D3 | License **GPL-3.0-or-later** (VST3 bindings are GPLv3) | user |
+| D4 | CI workflow (Linux/Windows/macOS build+test+bundle+artifacts) is **required** in p3b | user |
+| D5 | `nih_plug*` as git deps at one pinned rev; egui fixed at 0.31 by `nih_plug_egui` | research (not on crates.io) |
+| D6 | All dependencies declared in p0; Phase 1 never edits `Cargo.toml`/`Cargo.lock` | merge-conflict avoidance |
+| D7 | Pure music helpers (`midi_to_label`, …) live in `types.rs` (p0) so p1c does not depend on p1b | parallelism |
+| D8 | Freeze is UI-local; `UiActions` = `clear_history`, `toggle_accidental_style` | consistency |
+| D9 | Settings panel lives in `notefy-plugin` (needs `ParamSetter`); `notefy-ui` stays `nih_plug`-free | architecture |
+| D10 | Audio thread skips detection while the editor is closed | CPU |
+
+## Known Limitations / Risks (accepted for Iteration 1)
+
+- Polyphonic input (chords) is not supported; results are best-effort low-confidence/unvoiced.
+- Fast repeated notes of the **same pitch without a silent gap** (re-plucks, trills on a sustaining piano) merge into one `NoteEvent`; re-attack detection from RMS rise is a stretch goal, not a requirement.
+- Detection latency: up to ~85 ms visual lag for A0–C2 notes (long window), ~25 ms above ~110 Hz. Audio passthrough latency is 0.
+- Timeline time is **audio time**: it pauses when the host stops calling `process()`.
+- FL Studio behaviours (smart-disable, scale factor, resize) can only be verified by the user on their Windows/macOS machine.

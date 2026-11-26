@@ -1,0 +1,35 @@
+schema: spec-driven
+
+context: |
+  Project: Notefy — a cross-platform VST3/CLAP audio analysis plugin (plus standalone) written in Rust.
+  Purpose: Real-time and playback visualization of musical notes played on plain monophonic/melodic instrument tracks (piano, guitar, voice, bass).
+  READ FIRST: openspec/PLAN.md (dependency DAG, ownership, execution protocol, decision log) and openspec/CONTRACTS.md
+  (frozen types, function signatures, conventions, dependency pins, threading model, defaults). CONTRACTS.md wins on conflict.
+  Scope (Iteration 1):
+    - Note detection and visualization ONLY. Required range A0 (27.5 Hz) to C7 (2093 Hz). Monophonic only.
+    - Guitar tab / fretboard mapping is explicitly OUT OF SCOPE for Iteration 1 (future iteration).
+  Target Platform:
+    - Development machine: Linux. FL Studio acceptance testing happens on a separate Windows/macOS machine operated by the user.
+    - Architecture MUST remain DAW-agnostic (standard VST3/CLAP via nih-plug, plus standalone binary) — no DAW-specific coupling.
+  Technical Stack:
+    - Language: Rust, Cargo workspace under crates/ (notefy-dsp, notefy-ui, notefy-plugin) + xtask. Toolchain pinned by rust-toolchain.toml (stable >= 1.85).
+    - nih_plug / nih_plug_egui / nih_plug_xtask: GIT dependencies at one pinned rev (NOT on crates.io; never use the crates.io nih_plug_egui).
+    - GUI: egui 0.31 via nih_plug_egui (do not use a newer egui). eframe 0.31 for the preview example only.
+    - License: GPL-3.0-or-later.
+    - Real-time audio thread safety: NO heap allocations, NO locks/mutexes, NO blocking I/O, NO logging on process(). Use rtrb + atomics to reach the UI thread.
+  Parallel Execution & Dependency Tree:
+    - p0 (root) -> p1a | p1b | p1c (parallel) -> p2 (sync) -> p3a | p3b (parallel). See openspec/PLAN.md.
+    - Phase 1 agents MUST stay inside their owned files, MUST NOT edit any Cargo.toml / Cargo.lock / lib.rs / types.rs.
+    - Manual test steps are labelled [USER] (needs FL Studio / ears) or [AGENT]; every [USER] step has an automated stand-in.
+
+rules:
+  proposal:
+    - Explicitly state "Depends on", "Parallelizable with", "Owned Crates / Files", "Read first" (PLAN.md + CONTRACTS.md), and what is out of scope (including guitar tabs in v1).
+  design:
+    - Pin exact function signatures, numeric defaults and algorithm parameters, or point to the section of CONTRACTS.md that does. Never leave an interface choice open ("A or B") — decide.
+  specs:
+    - Every requirement needs measurable thresholds (numbers, tolerances, sample rates) and at least one edge-case/negative scenario.
+  tasks:
+    - Group tasks logically and keep each task small and actionable for an implementing agent.
+    - Name the exact files, test names and commands. Label manual tests [USER] or [AGENT].
+    - Include a dedicated "Manual Validation Checkpoint" or "Verification" section at the end and a "Definition of Done" referencing PLAN.md.
