@@ -51,7 +51,7 @@ Keep `"vst3"` explicitly enabled in `nih_plug` features whenever `default-featur
 - `nih_export_vst3!(NotefyPlugin); nih_export_clap!(NotefyPlugin);` with the constants listed in `CONTRACTS.md §5.6`.
 - `params.rs` already contains `NotefyParams { #[persist = "editor-state"] pub editor_state: Arc<EguiState> }` (default size 900×520). `p3a` extends this struct; without it the window size would not persist and `p2` could not detect `is_open()`.
 - Editor: `create_egui_editor(state, NotefyUi::new(), |ctx, _| notefy_ui::apply_theme(ctx), |ctx, _setter, ui_state| { ResizableWindow::new("notefy").min_size(vec2(480.0, 300.0)).show(ctx, &egui_state, |ui| { ui_state.show(ui, &snapshot) }) })`. For p0 the snapshot is `VisualizerSnapshot` with empty events and `sample_rate: 48000.0`.
-- Standalone on Linux: run `cargo run -p notefy-plugin -- --help` and document the working backend flags (ALSA/JACK/dummy) in a comment at the top of `main.rs`; p3b copies them to the README.
+- Standalone: run `cargo run -p notefy-plugin -- --help` and document the working backend flags for the host platform in a comment at the top of `main.rs` (Windows primary; Linux/ALSA/JACK/dummy retained for CI); p3b copies them to the README.
 
 ### Stubs (compile-only, no behaviour)
 Stub bodies must be inert: `PitchDetector::push_*` emits nothing; `freq_to_note` returns `None`; `NoteTracker::process` is a no-op; `NoteHistory` is a real (simple) `VecDeque` wrapper only if trivial, otherwise inert. **Never `todo!()`/`unimplemented!()`** — they would panic in the plugin during `p1c` experiments. Each stub carries `// OWNER: p1x — replace the body, do not change the signature`.
@@ -67,4 +67,4 @@ Exactly `CONTRACTS.md §4`, including `#[derive]`s and the four pure helpers. Th
 - **Pinned nih-plug rev may not build** on the chosen toolchain or may have changed API: p0 verifies, bumps the rev if necessary, and records the final rev in `CONTRACTS.md §1`.
 - **Contract churn:** missing fields discovered later follow the *Contract Bump Protocol* (`CONTRACTS.md §8`); keeping `types.rs` comprehensive upfront minimizes this. Adding `accidental_style` and `window_sec` to `VisualizerSnapshot` already happened here for that reason.
 - **First build is slow** (baseview, glow, eframe): expect 5–10 minutes; later builds are incremental.
-- **Linux standalone audio backends** differ per machine; the placeholder window must open even with the `dummy` backend.
+- **Standalone audio backends** differ per platform/machine; the placeholder window must open even with a `dummy`/no-device backend.

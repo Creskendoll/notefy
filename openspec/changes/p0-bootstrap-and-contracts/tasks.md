@@ -5,7 +5,7 @@
 ## 0. Prerequisites & Repository
 
 - [x] 0.1 Install a modern toolchain (`rustup toolchain install stable`; the machine has rustc 1.74 which is too old). Create `rust-toolchain.toml` pinning the exact stable version used (≥ 1.85) with `components = ["rustfmt", "clippy"]`.
-- [x] 0.2 Install the Linux system packages listed in `CONTRACTS.md §1`; record the exact set that was needed as a comment block in `scripts/linux-deps.sh` (so p3b can reuse it for README/CI).
+- [x] 0.2 Windows bootstrap (toolchain + VS Build Tools) is the primary path; the Linux system packages listed in `CONTRACTS.md §1` are documented in `scripts/linux-deps.sh` for the optional Linux CI job (p3b).
 - [x] 0.3 Create `.gitignore` (`/target`, `*.wav` except `assets/**`, editor files; **do not ignore `Cargo.lock`**) and add `LICENSE` (GPL-3.0-or-later full text).
 
 ## 1. Workspace & Shared Contracts
@@ -21,14 +21,14 @@
 - [x] 2.1 `crates/notefy-plugin/Cargo.toml` (`[lib] crate-type = ["cdylib","lib"]`; deps `notefy-dsp`, `notefy-ui`, `nih_plug`, `nih_plug_egui`, `rtrb`, `parking_lot`).
 - [x] 2.2 `src/params.rs`: `NotefyParams` with `#[persist = "editor-state"] editor_state: Arc<EguiState>` (900×520) and `Default`.
 - [x] 2.3 `src/lib.rs`: `NotefyPlugin` (`Plugin`, `Vst3Plugin`, `ClapPlugin` with the constants in `CONTRACTS.md §5.6`; `process()` = no-op returning `Normal`), `create_egui_editor` rendering `NotefyUi::show` inside a `ResizableWindow` (min 480×300), `nih_export_vst3!` + `nih_export_clap!`.
-- [x] 2.4 `src/main.rs` calling `nih_plug::nih_export_standalone::<NotefyPlugin>()`; document working Linux backend flags in a header comment.
+- [x] 2.4 `src/main.rs` calling `nih_plug::nih_export_standalone::<NotefyPlugin>()`; document working standalone backend flags in a header comment (Windows primary; Linux flags retained for CI).
 - [x] 2.5 Add plugin unit tests: `NotefyPlugin::default()` constructs; `params()` returns; `AUDIO_IO_LAYOUTS` contains exactly stereo 2→2 and mono 1→1; `VST3_CLASS_ID.len() == 16`.
 
 ## 3. Checkpoint 0 — Automated Validation
 
 - [x] 3.1 `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `scripts/check-isolation.sh` all pass.
 - [x] 3.2 `cargo xtask bundle notefy-plugin --release` succeeds and produces `target/bundled/Notefy.vst3` and `target/bundled/Notefy.clap` (verify the **names**, not `notefy-plugin.*`).
-- [x] 3.3 Verify the bundle exports the expected VST3 entry points (`nm -D target/bundled/Notefy.vst3/Contents/x86_64-linux/Notefy.so | grep -E "GetPluginFactory|ModuleEntry"`) — automated stand-in for "FL Studio can load it".
+- [x] 3.3 Verify the bundle exports the expected VST3 entry points (platform bundle binary under `target/bundled/Notefy.vst3/Contents/...`) — automated stand-in for "FL Studio can load it".
 - [x] 3.4 Run `cargo build -p notefy-plugin --features nih_plug/assert_process_allocs` in debug is the default (assert is enabled in debug builds); confirm no feature errors.
 
 ## 4. Checkpoint 0 — Manual Validation
@@ -39,5 +39,5 @@
 
 ## 5. Definition of Done
 
-- [x] 5.1 Review every type/signature in code against `CONTRACTS.md` (diff by eye). Record the final nih-plug `rev`, toolchain version and the Linux package list in `CONTRACTS.md §1`.
+- [x] 5.1 Review every type/signature in code against `CONTRACTS.md` (diff by eye). Record the final nih-plug `rev`, toolchain version and the platform toolchain/package list (Windows primary; Linux CI deps) in `CONTRACTS.md §1`.
 - [x] 5.2 Commit, tag `checkpoint-0`, and report per `PLAN.md` (Parallel Execution Protocol item 5).
