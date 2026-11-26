@@ -1,3 +1,167 @@
-//! OWNER: p1a — replace the body.
+//! CLI that runs `PitchDetector` over a WAV file and prints CSV estimates plus a summary.
+//!
+//! Usage:
+//!   analyze_wav <file.wav> [--gate-db -50]
 
-fn main() {}
+use notefy_dsp::pitch::PitchDetector;
+use notefy_dsp::PitchEstimate;
+use std::io::{self, BufWriter, Write};
+use std::process;
+
+fn fail(msg: &str) -> ! {
+    eprintln!("error: {msg}");
+    process::exit(2);
+}
+
+fn read_wav_interleaved(path: &str) -> Result<(hound::WavSpec, Vec<f32>), String> {
+    let mut reader =
+        hound::WavReader::open(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
+    let spec = reader.spec();
+    if spec.channels == 0 || spec.sample_rate == 0 {
+        return Err(format!(
+            "invalid WAV header: channels={}, sample_rate={}",
+            spec.channels, spec.sample_rate
+        ));
+    }
+
+    let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Int, 16) => reader
+            .samples::<i16>()
+            .map(|r| r.map(|s| s as f32 / 32768.0))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("WAV decode error: {e}"))?,
+        (hound::SampleFormat::Int, 24) => reader
+            .samples::<i32>()
+            .map(|r| r.map(|s| s as f32 / 8_388_608.0))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("WAV decode error: {e}"))?,
+        (hound::SampleFormat::Float, 32) => reader
+            .samples::<f32>()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("WAV decode error: {e}"))?,
+        (fmt, bits) => {
+            return Err(format!(
+                "unsupported WAV format: {fmt:?} {bits}-bit (supported: 16/24-bit int, 32-bit float)"
+            ));
+        }
+    };
+    Ok((spec, samples))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut file_path: Option<String> = None;
+    let mut gate_db = -50.0f32;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--gate-db" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .unwrap_or_else(|| fail("missing value for --gate-db"));
+                gate_db = v
+                    .parse()
+                    .unwrap_or_else(|_| fail(&format!("invalid --gate-db '{v}'")));
+                if !gate_db.is_finite() {
+                    fail("--gate-db must be finite");
+                }
+            }
+            arg if arg.starts_with('-') => fail(&format!("unknown option '{arg}'")),
+            arg => {
+                if file_path.is_some() {
+                    fail(&format!("unexpected extra argument '{arg}'"));
+                }
+                file_path = Some(arg.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let path = file_path.unwrap_or_else(|| fail("usage: analyze_wav <file.wav> [--gate-db -50]"));
+    let (spec, interleaved) = read_wav_interleaved(&path).unwrap_or_else(|e| fail(&e));
+
+    let sample_rate = spec.sample_rate as f32;
+    let channels = spec.channels as usize;
+
+    let mut detector = PitchDetector::new();
+    detector.prepare(sample_rate);
+    detector.set_noise_gate_db(gate_db);
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let _ = writeln!(out, "time_sec,freq_hz,confidence,rms_db,voiced");
+
+    let mut total_frames = 0u64;
+    let mut voiced_freqs: Vec<f32> = Vec::new();
+    let mut on_estimate = |est: PitchEstimate| {
+        total_frames += 1;
+        if est.is_voiced {
+            voiced_freqs.push(est.frequency_hz);
+        }
+        let time_sec = est.timestamp_samples as f64 / sample_rate as f64;
+        let _ = writeln!(
+            out,
+            "{time_sec:.4},{:.2},{:.4},{:.2},{}",
+            est.frequency_hz, est.confidence, est.rms_db, est.is_voiced
+        );
+    };
+
+    const CHUNK_FRAMES: usize = 1024;
+    match channels {
+        1 => {
+            for chunk in interleaved.chunks(CHUNK_FRAMES) {
+                detector.push_samples(chunk, &mut on_estimate);
+            }
+        }
+        2 => {
+            let mut left = Vec::with_capacity(CHUNK_FRAMES);
+            let mut right = Vec::with_capacity(CHUNK_FRAMES);
+            for chunk in interleaved.chunks(CHUNK_FRAMES * 2) {
+                left.clear();
+                right.clear();
+                for frame in chunk.as_chunks::<2>().0 {
+                    left.push(frame[0]);
+                    right.push(frame[1]);
+                }
+                detector.push_stereo(&left, &right, &mut on_estimate);
+            }
+        }
+        ch => {
+            let mut mono = Vec::with_capacity(CHUNK_FRAMES);
+            let inv = 1.0 / ch as f32;
+            for chunk in interleaved.chunks(CHUNK_FRAMES * ch) {
+                mono.clear();
+                for frame in chunk.chunks_exact(ch) {
+                    let sum: f32 = frame.iter().copied().sum();
+                    mono.push(sum * inv);
+                }
+                detector.push_samples(&mono, &mut on_estimate);
+            }
+        }
+    }
+
+    let voiced_ratio = if total_frames > 0 {
+        voiced_freqs.len() as f64 / total_frames as f64
+    } else {
+        0.0
+    };
+    let median_freq_hz = if voiced_freqs.is_empty() {
+        0.0f32
+    } else {
+        voiced_freqs.sort_by(|a, b| a.total_cmp(b));
+        let mid = voiced_freqs.len() / 2;
+        if voiced_freqs.len() % 2 == 1 {
+            voiced_freqs[mid]
+        } else {
+            0.5 * (voiced_freqs[mid - 1] + voiced_freqs[mid])
+        }
+    };
+
+    let _ = writeln!(
+        out,
+        "median_freq_hz={median_freq_hz:.2} voiced_ratio={voiced_ratio:.4}"
+    );
+    let _ = out.flush();
+}
