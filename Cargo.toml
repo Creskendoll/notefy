@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/notefy-dsp",
+    "crates/notefy-ui",
+    "crates/notefy-plugin",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["Notefy contributors"]
+repository = "https://github.com/Creskendoll/notefy"
+
+[workspace.dependencies]
+# Pinned nih-plug rev; see openspec/CONTRACTS.md §1. Never use the crates.io nih_plug_egui.
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", default-features = false, features = ["vst3", "assert_process_allocs", "standalone"] }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
+nih_plug_xtask = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
+
+egui = { version = "0.31", default-features = false }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11"] }
+realfft = "3"
+rtrb = "0.3"
+hound = "3.5"
+assert_no_alloc = "1.1"
+parking_lot = "0.12"
+
+notefy-dsp = { path = "crates/notefy-dsp" }
+notefy-ui = { path = "crates/notefy-ui" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

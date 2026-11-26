@@ -1,0 +1,16 @@
+[package]
+name = "notefy-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "egui visualizer widgets for Notefy (no plugin framework)"
+
+[dependencies]
+notefy-dsp = { workspace = true }
+egui = { workspace = true }
+
+[dev-dependencies]
+# Only the preview example needs eframe.
+eframe = { workspace = true }

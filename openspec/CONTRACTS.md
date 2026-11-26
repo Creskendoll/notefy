@@ -25,6 +25,8 @@ This file is the **single source of truth** for everything the parallel agents (
 
 **All dependencies of all crates are declared in p0** (in `[workspace.dependencies]` and each crate's `Cargo.toml`) and `Cargo.lock` is committed by p0. Phase 1 agents (`p1a`/`p1b`/`p1c`) **must not edit any `Cargo.toml` or `Cargo.lock`** — this removes the biggest merge-conflict hotspot. If an agent truly needs a new dependency, it uses the Contract Bump Protocol.
 
+**p0 verification record (2026-11-26):** bootstrapped on Windows 10 x86_64-msvc with **rustc/cargo 1.100.0** (VS 2017 Build Tools, Windows SDK 10.0.17763). `nih_plug*` stayed at rev **`de421011f41a6d10fc8c7a6084e4f4dee0143683`** and built cleanly. The Linux package list below is scripted in `scripts/linux-deps.sh` for CI/`p3b`; it was not exercised on the Windows bootstrap machine.
+
 **Sanity checks p0 must pass** (also run in CI via `scripts/check-isolation.sh`):
 - `cargo tree -p notefy-dsp` contains **no** `nih_plug`, `egui`, `baseview`.
 - `cargo tree -p notefy-ui` contains **no** `nih_plug`.

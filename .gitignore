@@ -1,0 +1,16 @@
+# Rust build output
+/target
+
+# Test audio (fixtures under assets/ are tracked)
+*.wav
+!assets/**
+!assets/
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Cargo.lock is intentionally NOT ignored: Phase 1 must never regenerate it.
