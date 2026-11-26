@@ -17,7 +17,7 @@ The workspace SHALL separate `notefy-dsp` (no `nih_plug`, no `egui`, no `basevie
 - **THEN** `scripts/check-isolation.sh` exits non-zero
 
 ### Requirement: Shared Data Contracts and Signatures for Parallel Branches
-`crates/notefy-dsp/src/types.rs` SHALL define `PitchEstimate`, `NoteInfo`, `NoteEvent`, `AccidentalStyle` and the pure helpers `midi_octave`, `midi_to_name`, `midi_to_label`, `midi_to_hz`; `crates/notefy-ui/src/lib.rs` SHALL define `VisualizerSnapshot`, `UiActions`, `NotefyUi`, `apply_theme`; stubs for `PitchDetector`, `freq_to_note`, `NoteTracker`, `TrackerConfig`, `NoteHistory` SHALL exist with exactly the signatures in `openspec/CONTRACTS.md`, so `p1a`, `p1b`, and `p1c` compile independently without editing any shared file.
+`crates/notefy-dsp/src/types.rs` SHALL define `PitchEstimate`, `NoteInfo`, `NoteEvent`, `AccidentalStyle` and pure helpers (`midi_octave`, `midi_to_name`, `midi_to_label`, `midi_to_hz`); `notefy-ui` SHALL define `VisualizerSnapshot`, `UiActions`, `NotefyUi`, `apply_theme`; and `notefy-dsp` SHALL provide compiling stubs matching `openspec/CONTRACTS.md` so `p1a`–`p1c` need no shared-file edits.
 
 #### Scenario: Mock snapshot construction in UI tests
 - **WHEN** `p1c-visualizer-ui` constructs synthetic `PitchEstimate` and `NoteEvent` values and a `VisualizerSnapshot`

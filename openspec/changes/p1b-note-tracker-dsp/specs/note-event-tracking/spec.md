@@ -6,7 +6,7 @@ Defines temporal stabilization of `PitchEstimate` streams into discrete `NoteEve
 ## ADDED Requirements
 
 ### Requirement: Flicker-Free Note Stabilization and Lifecycle
-`NoteTracker::process` SHALL ignore frames below `min_confidence`, reject candidate notes shorter than `min_note_duration_ms` (default 40 ms) without emitting any event, hold a note across vibrato of up to ±25 cents (and across ±65 cents deviation before switching, via hysteresis), switch legato notes without a gap or overlap, backdate each event's `start_sec` to its first frame, bridge invalid gaps shorter than `release_hang_ms` (default 60 ms), and close the active note after `release_hang_ms` of invalid frames with `end_sec` at the last valid frame.
+`NoteTracker::process` SHALL ignore frames below `min_confidence`, reject candidates shorter than `min_note_duration_ms` (40 ms), hold notes across vibrato (±25 c) and hysteresis (±65 c), switch legato notes without gaps/overlaps while backdating `start_sec` to the candidate's first frame, bridge dropouts shorter than `release_hang_ms` (60 ms), and close notes after `release_hang_ms` at the last valid frame.
 
 #### Scenario: Pluck transient, vibrato, and legato transition
 - **WHEN** fed (at 5.33 ms frame period) 15 ms of transient frames (confidence 0.4), then 300 ms of `G3` (196 Hz) with ±25 cent 5.5 Hz vibrato at confidence 0.9, then 300 ms of `A3` (220 Hz) at confidence 0.9, then 200 ms of unvoiced frames

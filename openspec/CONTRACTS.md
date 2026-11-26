@@ -250,8 +250,8 @@ Arc<AtomicU32> reset_epoch       (bumped in reset()/initialize()) ─► UI: on 
 - The audio thread **never** allocates, locks, logs, or does I/O. `nih_plug`'s `assert_process_allocs` feature enforces this in debug builds.
 - `NoteTracker` and `NoteHistory` live **only** on the UI thread.
 - `rtrb::Consumer` is `Send` but **not `Sync`**; `nih_plug_egui::create_egui_editor` requires the user state to be `Send + Sync`, so wrap the consumer (and tracker/history) in a `parking_lot::Mutex` that only the UI thread locks.
-- The channel is created in `NotefyPlugin::default()` (the editor is requested before `initialize()` and `Plugin::editor` is called only once).
-- When the editor is closed (`EguiState::is_open() == false`) the audio thread **skips pitch detection** (saves CPU in projects with many instances). On re-open the UI discards stale ring contents and resets the tracker.
+- The channel is created in `NotefyPlugin::default()` (`consumer: Option<rtrb::Consumer<PitchEstimate>>` taken via `self.consumer.take()` in `Plugin::editor(&mut self, ...)`, which `nih-plug` queries once at startup).
+- When the editor is closed (`EguiState::is_open() == false`), the audio thread **skips pitch detection** (saves CPU in projects with many instances) and tracks `was_editor_open: bool` so on `false → true` reopen it resets the detector and bumps `reset_epoch`. Additionally, the editor `build` closure (run on every `Editor::spawn()`) marks `just_opened = true` on `UiPipeline` so the first `update` frame discards any stale ring items and resets tracker + history (note: `update` never runs while the window is closed, so do **not** try to detect reopen by polling `is_open()` inside `update`).
 - If no estimate arrived for > 250 ms of wall-clock time (FL Studio "smart disable" stops `process()` on silent effects), the UI calls `tracker.finish()` so no note stays "active" forever.
 
 ---

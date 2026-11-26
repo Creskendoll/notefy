@@ -16,7 +16,7 @@
 ## 3. Final Checkpoint
 
 - [ ] 3.1 `cargo test --workspace` and `cargo xtask bundle notefy-plugin --release` still pass (no Rust changes were made).
-- [ ] 3.2 **[USER]** Push to GitHub (create the remote; the repo currently has none), confirm the workflow is green on all three OSes, download `Notefy-Windows` (or macOS) and use it for the FL Studio test of p0/p2/p3a if not already done.
+- [ ] 3.2 **[USER]** Push to GitHub (`origin`), confirm the workflow is green on all three OSes, download `Notefy-Windows` (or macOS) and use it for the FL Studio test of p0/p2/p3a if not already done.
 
 ## 4. Definition of Done
 

@@ -32,4 +32,4 @@ Quickstart â†’ Test material & CLI (`gen_test_wav`, `analyze_wav`, `--notes`) â†
 ## Risks / Trade-offs
 - **README drift:** the verification task re-runs every documented command.
 - **CI cost/time:** first build on 3 OSes is slow; caching mitigates.
-- **No git remote yet:** CI only runs once the repo is pushed to GitHub; the user must create the remote (note this in the final report).
+- **GitHub Actions verification:** CI runs on GitHub once pushed to `origin` (`Creskendoll/notefy`), so the workflow's green run across all three OSes is verified after pushing.

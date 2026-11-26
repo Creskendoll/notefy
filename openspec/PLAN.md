@@ -43,7 +43,7 @@ All paths are relative to the repo root (crates live under `crates/`).
 
 ## Parallel Execution Protocol (how agents avoid colliding)
 
-The repo is **not yet a git repository**. p0's first task is `git init` + initial commit.
+The repo is initialized on `main` (remote `origin` = `Creskendoll/notefy`).
 
 1. **Branches / worktrees:** each parallel agent works in its own `git worktree` on a branch named after the change (`p1a-pitch-detection-dsp`, …) created from tag `checkpoint-0`. Phase 3 branches are created from tag `checkpoint-2`.
 2. **Tags:** p0 ends by tagging `checkpoint-0`; p2 ends by tagging `checkpoint-2`; p3 merges to `checkpoint-final`.

@@ -10,7 +10,7 @@ Before three agents can build pitch detection, note tracking and the visualizer 
 
 ## What Changes
 - Toolchain: `rust-toolchain.toml` (stable ≥ 1.85), documented Linux system packages.
-- `git init`, `.gitignore`, `LICENSE` (GPL-3.0-or-later), initial commit, tag `checkpoint-0` at the end.
+- `.gitignore`, `LICENSE` (GPL-3.0-or-later), commit, and tag `checkpoint-0` at the end.
 - Workspace with 3 crates + `xtask`, exactly as laid out in `CONTRACTS.md §2`:
   - `notefy-dsp`: `types.rs` (types **and** the pure helpers `midi_octave/midi_to_name/midi_to_label/midi_to_hz`, fully unit-tested), compiling no-op stubs for `PitchDetector`, `note::freq_to_note`, `NoteTracker`, `TrackerConfig`, `NoteHistory` with the **exact signatures** of `CONTRACTS.md §5`, and stub examples (`fn main() {}`).
   - `notefy-ui`: `VisualizerSnapshot`, `UiActions`, `NotefyUi` (placeholder `show()` that draws "Notefy v0.1 — Ready"), `apply_theme`, stub `examples/preview.rs` (a minimal `eframe` app).

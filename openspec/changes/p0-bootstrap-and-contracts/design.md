@@ -26,19 +26,23 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-nih_plug      = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "<PINNED>", default-features = false, features = ["assert_process_allocs", "standalone"] }
-nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "<PINNED>" }
-nih_plug_xtask= { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "<PINNED>" }
-egui          = { version = "0.31", default-features = false }
-eframe        = { version = "0.31" }        # dev-dependency of notefy-ui only
-realfft = "3"  rtrb = "0.3"  hound = "3.5"  assert_no_alloc = "1.1"  parking_lot = "0.12"
+nih_plug       = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "<PINNED>", default-features = false, features = ["vst3", "assert_process_allocs", "standalone"] }
+nih_plug_egui  = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "<PINNED>" }
+nih_plug_xtask = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "<PINNED>" }
+egui           = { version = "0.31", default-features = false }
+eframe         = { version = "0.31" }        # dev-dependency of notefy-ui only
+realfft        = "3"
+rtrb           = "0.3"
+hound          = "3.5"
+assert_no_alloc = "1.1"
+parking_lot    = "0.12"
 
 [profile.release]
 lto = "thin"
 strip = "symbols"
 codegen-units = 1
 ```
-`nih_plug` default features are only `vst3`; keep `vst3` enabled explicitly if `default-features = false` is used. Verify `nih_export_standalone` is available (needs the `standalone` feature).
+Keep `"vst3"` explicitly enabled in `nih_plug` features whenever `default-features = false` is set, alongside `"standalone"` (required for `nih_export_standalone`) and `"assert_process_allocs"`.
 
 ### Plugin crate details (the parts that usually break)
 - `crates/notefy-plugin/Cargo.toml`: `[lib] crate-type = ["cdylib", "lib"]` and a `src/main.rs` bin (`nih_export_standalone::<NotefyPlugin>()`), lib name `notefy_plugin`.

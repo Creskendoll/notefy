@@ -12,7 +12,7 @@
 - [ ] 2.1 Audio thread: `detector.set_noise_gate_db(params.noise_gate_db.value())` once per `process()`, and right after `prepare()` in `initialize()`.
 - [ ] 2.2 UI thread: `settings::tracker_config(&params)` → `tracker.set_config` when changed; `window_sec` into `VisualizerSnapshot`; remove p2's plugin-local style state.
 - [ ] 2.3 `settings.rs`: collapsible Settings panel with `ParamSlider`s; `editor.rs`: render it below `NotefyUi::show`; apply `UiActions.toggle_accidental_style` via `ParamSetter` (`begin_set_parameter` / `set_parameter` / `end_set_parameter`).
-- [ ] 2.4 Verify and test lifecycle: factor testable helpers; test that `initialize()` after `set_noise_gate` keeps the gate; editor close/reopen path (p2's epoch/was_open logic) still passes its unit tests.
+- [ ] 2.4 Verify and test lifecycle: factor testable helpers; test that `initialize()` after `set_noise_gate` keeps the gate; editor close/reopen path (p2's `reset_epoch`/`just_opened` logic) still passes its unit tests.
 
 ## 3. Final Checkpoint — Automated
 

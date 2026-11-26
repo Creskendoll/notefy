@@ -6,7 +6,7 @@
 
 - [ ] 0.1 Install a modern toolchain (`rustup toolchain install stable`; the machine has rustc 1.74 which is too old). Create `rust-toolchain.toml` pinning the exact stable version used (≥ 1.85) with `components = ["rustfmt", "clippy"]`.
 - [ ] 0.2 Install the Linux system packages listed in `CONTRACTS.md §1`; record the exact set that was needed as a comment block in `scripts/linux-deps.sh` (so p3b can reuse it for README/CI).
-- [ ] 0.3 `git init`, create `.gitignore` (`/target`, `*.wav` except `assets/**`, editor files; **do not ignore `Cargo.lock`**), add `LICENSE` (GPL-3.0-or-later full text).
+- [ ] 0.3 Create `.gitignore` (`/target`, `*.wav` except `assets/**`, editor files; **do not ignore `Cargo.lock`**) and add `LICENSE` (GPL-3.0-or-later full text).
 
 ## 1. Workspace & Shared Contracts
 
