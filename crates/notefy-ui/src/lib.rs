@@ -31,38 +31,102 @@ pub struct UiActions {
     pub toggle_accidental_style: bool,
 }
 
+pub(crate) struct NotefyViewState {
+    pub(crate) frozen: bool,
+    pub(crate) frozen_now_sec: f64,
+    pub(crate) view: (f32, f32),
+    pub(crate) manual_view: bool,
+}
+
+impl NotefyViewState {
+    fn new() -> Self {
+        Self {
+            frozen: false,
+            frozen_now_sec: 0.0,
+            view: theme::DEFAULT_VIEW_RANGE,
+            manual_view: false,
+        }
+    }
+
+    pub(crate) fn effective_now(&self, live_now: f64) -> f64 {
+        if self.frozen {
+            self.frozen_now_sec
+        } else {
+            live_now
+        }
+    }
+}
+
 /// UI-local view state. Freeze never leaves this struct.
 pub struct NotefyUi {
-    frozen: bool,
-    /// Read by the p1c timeline implementation.
-    #[allow(dead_code)]
-    frozen_now_sec: f64,
+    state: NotefyViewState,
+    #[cfg(test)]
+    last_hud_rects: hud::HudButtonRects,
+    #[cfg(test)]
+    last_render_now: f64,
 }
 
 impl NotefyUi {
     pub fn new() -> Self {
         Self {
-            frozen: false,
-            frozen_now_sec: 0.0,
+            state: NotefyViewState::new(),
+            #[cfg(test)]
+            last_hud_rects: hud::HudButtonRects::default(),
+            #[cfg(test)]
+            last_render_now: 0.0,
         }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, snapshot: &VisualizerSnapshot<'_>) -> UiActions {
-        // OWNER: p1c — replace this placeholder with the HUD + timeline.
-        let _ = snapshot;
-        ui.centered_and_justified(|ui| {
-            ui.label(
-                egui::RichText::new("Notefy v0.1 — Ready")
-                    .size(20.0)
-                    .strong(),
-            );
+        let dt = ui.input(|i| i.unstable_dt).clamp(0.0, 0.25);
+
+        let mut actions = UiActions::default();
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+        ui.vertical(|ui| {
+            #[cfg(not(test))]
+            {
+                actions = hud::show(
+                    ui,
+                    snapshot,
+                    &mut self.state.frozen,
+                    &mut self.state.frozen_now_sec,
+                );
+            }
+            #[cfg(test)]
+            {
+                let out = hud::show_with_rects(
+                    ui,
+                    snapshot,
+                    &mut self.state.frozen,
+                    &mut self.state.frozen_now_sec,
+                );
+                actions = out.actions;
+                self.last_hud_rects = out.rects;
+            }
+
+            // 1 px separator between HUD and timeline
+            let avail_w = ui.available_width();
+            if avail_w > 0.0 && ui.available_height() > 1.0 {
+                let (sep_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(avail_w, 1.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(sep_rect, egui::CornerRadius::ZERO, theme::GRID);
+            }
+
+            let render_now = self.state.effective_now(snapshot.now_sec);
+            #[cfg(test)]
+            {
+                self.last_render_now = render_now;
+            }
+            timeline::show(ui, snapshot, &mut self.state, render_now, dt);
         });
 
-        UiActions::default()
+        actions
     }
 
     pub fn is_frozen(&self) -> bool {
-        self.frozen
+        self.state.frozen
     }
 }
 
@@ -74,5 +138,286 @@ impl Default for NotefyUi {
 
 /// Dark theme; called once from the plugin `build` closure and from `preview.rs`.
 pub fn apply_theme(ctx: &egui::Context) {
-    ctx.set_visuals(egui::Visuals::dark());
+    theme::apply_theme(ctx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn run_frame(
+        ctx: &egui::Context,
+        ui_state: &mut NotefyUi,
+        snapshot: &VisualizerSnapshot<'_>,
+        screen_rect: egui::Rect,
+        events: Vec<egui::Event>,
+    ) -> UiActions {
+        let mut actions = UiActions::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    actions = ui_state.show(ui, snapshot);
+                });
+        });
+        actions
+    }
+
+    fn click_at(
+        ctx: &egui::Context,
+        ui_state: &mut NotefyUi,
+        snapshot: &VisualizerSnapshot<'_>,
+        screen_rect: egui::Rect,
+        pos: egui::Pos2,
+    ) -> UiActions {
+        // Move + press on frame A, release on frame B so egui registers a click.
+        let _ = run_frame(
+            ctx,
+            ui_state,
+            snapshot,
+            screen_rect,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(
+            ctx,
+            ui_state,
+            snapshot,
+            screen_rect,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        )
+    }
+
+    fn base_snapshot(now_sec: f64) -> VisualizerSnapshot<'static> {
+        VisualizerSnapshot {
+            current_pitch: Some(PitchEstimate {
+                frequency_hz: 440.76,
+                confidence: 0.92,
+                rms_db: -18.0,
+                is_voiced: true,
+                timestamp_samples: (now_sec * 48_000.0) as u64,
+            }),
+            active_note: Some(NoteInfo {
+                midi: 69,
+                name: "A",
+                octave: 4,
+                cents: 3.0,
+            }),
+            events: &[],
+            now_sec,
+            sample_rate: 48_000.0,
+            accidental_style: AccidentalStyle::Sharps,
+            window_sec: 10.0,
+        }
+    }
+
+    #[test]
+    fn freeze_uses_frozen_now() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+        // Initial frame at now = 12.0 to populate button rects
+        let snap12 = base_snapshot(12.0);
+        let act = run_frame(&ctx, &mut ui, &snap12, rect, vec![]);
+        assert_eq!(act, UiActions::default());
+        assert!(!ui.is_frozen());
+        assert_eq!(ui.last_render_now, 12.0);
+
+        // Click Freeze ON at now = 12.0
+        let freeze_pos = ui.last_hud_rects.freeze.center();
+        let act = click_at(&ctx, &mut ui, &snap12, rect, freeze_pos);
+        assert_eq!(
+            act,
+            UiActions::default(),
+            "freeze must never emit UiActions"
+        );
+        assert!(ui.is_frozen());
+
+        // Subsequent frame at now = 15.0 still renders timeline at frozen_now = 12.0
+        let snap15 = base_snapshot(15.0);
+        let _ = run_frame(&ctx, &mut ui, &snap15, rect, vec![]);
+        assert!(ui.is_frozen());
+        assert_eq!(ui.last_render_now, 12.0);
+    }
+
+    #[test]
+    fn unfreeze_resumes_live() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+        let snap12 = base_snapshot(12.0);
+        let _ = run_frame(&ctx, &mut ui, &snap12, rect, vec![]);
+        let freeze_pos = ui.last_hud_rects.freeze.center();
+        let _ = click_at(&ctx, &mut ui, &snap12, rect, freeze_pos);
+        assert!(ui.is_frozen());
+
+        // Click Freeze OFF at now = 15.0 -> resumes live 15.0
+        let snap15 = base_snapshot(15.0);
+        let _ = click_at(&ctx, &mut ui, &snap15, rect, freeze_pos);
+        assert!(!ui.is_frozen());
+        assert_eq!(ui.last_render_now, 15.0);
+    }
+
+    #[test]
+    fn actions_are_one_frame_pulses() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = base_snapshot(5.0);
+
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+
+        // Click Clear
+        let clear_pos = ui.last_hud_rects.clear.center();
+        let act = click_at(&ctx, &mut ui, &snap, rect, clear_pos);
+        assert!(act.clear_history);
+        assert!(!act.toggle_accidental_style);
+
+        // Next frame without click must reset
+        let next = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        assert_eq!(next, UiActions::default());
+
+        // Click #/b
+        let acc_pos = ui.last_hud_rects.accidental.center();
+        let act = click_at(&ctx, &mut ui, &snap, rect, acc_pos);
+        assert!(!act.clear_history);
+        assert!(act.toggle_accidental_style);
+
+        // Next frame without click must reset
+        let next = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        assert_eq!(next, UiActions::default());
+    }
+
+    #[test]
+    fn show_survives_hostile_snapshots() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let normal_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let zero_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(0.0, 0.0));
+
+        // 1. Empty snapshot + zero-size rect
+        let empty = VisualizerSnapshot {
+            current_pitch: None,
+            active_note: None,
+            events: &[],
+            now_sec: 0.0,
+            sample_rate: 0.0,
+            accidental_style: AccidentalStyle::Sharps,
+            window_sec: 0.0,
+        };
+        let _ = run_frame(&ctx, &mut ui, &empty, zero_rect, vec![]);
+        let _ = run_frame(&ctx, &mut ui, &empty, normal_rect, vec![]);
+
+        // 2. NaN / inf / end < start / out-of-range MIDI / negative window & sample_rate
+        let hostile_events = [
+            NoteEvent {
+                id: 1,
+                midi: 0,
+                start_sec: f64::NAN,
+                end_sec: f64::INFINITY,
+                avg_cents: f32::NAN,
+                confidence: f32::NEG_INFINITY,
+                is_active: false,
+            },
+            NoteEvent {
+                id: 2,
+                midi: 200,
+                start_sec: 8.0,
+                end_sec: 3.0, // end < start
+                avg_cents: f32::INFINITY,
+                confidence: 2.5,
+                is_active: false,
+            },
+            NoteEvent {
+                id: 3,
+                midi: 127,
+                start_sec: f64::NEG_INFINITY,
+                end_sec: 5.0,
+                avg_cents: -999.0,
+                confidence: -1.0,
+                is_active: true,
+            },
+        ];
+        let hostile = VisualizerSnapshot {
+            current_pitch: Some(PitchEstimate {
+                frequency_hz: f32::NAN,
+                confidence: f32::INFINITY,
+                rms_db: f32::NEG_INFINITY,
+                is_voiced: true,
+                timestamp_samples: u64::MAX,
+            }),
+            active_note: Some(NoteInfo {
+                midi: 200,
+                name: "C",
+                octave: 9,
+                cents: f32::NAN,
+            }),
+            events: &hostile_events,
+            now_sec: f64::NAN,
+            sample_rate: -48_000.0,
+            accidental_style: AccidentalStyle::Flats,
+            window_sec: -10.0,
+        };
+        let _ = run_frame(&ctx, &mut ui, &hostile, normal_rect, vec![]);
+
+        // 3. 100,000 chronological events + NaN window/time resilience & budget
+        let mut huge = Vec::with_capacity(100_000);
+        for i in 0..100_000u64 {
+            let start = i as f64 * 0.25;
+            huge.push(NoteEvent {
+                id: i + 1,
+                midi: (21 + (i % 88)) as u8,
+                start_sec: start,
+                end_sec: start + 0.20,
+                avg_cents: ((i % 21) as f32) - 10.0,
+                confidence: 0.9,
+                is_active: i == 99_999,
+            });
+        }
+        let huge_snap = VisualizerSnapshot {
+            current_pitch: None,
+            active_note: None,
+            events: &huge,
+            now_sec: 25_000.0,
+            sample_rate: 48_000.0,
+            accidental_style: AccidentalStyle::Sharps,
+            window_sec: 10.0,
+        };
+        let t0 = Instant::now();
+        let _ = run_frame(&ctx, &mut ui, &huge_snap, normal_rect, vec![]);
+        let elapsed = t0.elapsed();
+        // Generous ceiling in debug builds; release budget (< 100 ms) is checked easily too.
+        let budget_ms = if cfg!(debug_assertions) { 500 } else { 100 };
+        assert!(
+            elapsed.as_millis() < budget_ms,
+            "100k-event frame took {elapsed:?} (budget {budget_ms} ms)"
+        );
+    }
 }
