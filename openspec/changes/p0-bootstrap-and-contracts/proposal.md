@@ -9,7 +9,7 @@
 Before three agents can build pitch detection, note tracking and the visualizer in parallel, Notefy needs: a Cargo workspace that builds on this machine (the installed Rust 1.74 is too old), **every dependency pre-declared and locked** (so Phase 1 never touches `Cargo.toml`/`Cargo.lock`), a working `nih-plug` VST3/CLAP/standalone passthrough, a git repository with worktree-friendly structure, and the **frozen contracts** of `CONTRACTS.md` implemented as compiling code with stubs.
 
 ## What Changes
-- Toolchain: `rust-toolchain.toml` (stable ≥ 1.85), documented Linux system packages.
+- Toolchain: `rust-toolchain.toml` (stable ≥ 1.85), documented system packages (Windows primary; Linux for CI).
 - `.gitignore`, `LICENSE` (GPL-3.0-or-later), commit, and tag `checkpoint-0` at the end.
 - Workspace with 3 crates + `xtask`, exactly as laid out in `CONTRACTS.md §2`:
   - `notefy-dsp`: `types.rs` (types **and** the pure helpers `midi_octave/midi_to_name/midi_to_label/midi_to_hz`, fully unit-tested), compiling no-op stubs for `PitchDetector`, `note::freq_to_note`, `NoteTracker`, `TrackerConfig`, `NoteHistory` with the **exact signatures** of `CONTRACTS.md §5`, and stub examples (`fn main() {}`).

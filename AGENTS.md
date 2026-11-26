@@ -20,7 +20,7 @@ If a shared interface or `Cargo.toml` needs to change, stop and follow the *Cont
   - `crates/notefy-ui`: `egui 0.31` + `notefy-dsp` (`eframe 0.31` dev-dep for preview only) — NO `nih_plug`.
   - `crates/notefy-plugin`: `nih_plug` + `nih_plug_egui` (pinned git rev, never crates.io) + `notefy-dsp` + `notefy-ui`.
 - **Parallel ownership:** Phase 1 agents (`p1a`, `p1b`, `p1c`) work in their own git worktree/branch and MUST NOT edit `Cargo.toml`, `Cargo.lock`, `lib.rs`, or `types.rs`.
-- **Platform split:** Development and automated checks run on Linux; FL Studio acceptance tests run on the user's Windows/macOS machine. Label manual checks `[AGENT]` or `[USER]` accordingly, and never promise Linux-to-Windows VST3 cross-compilation.
+- **Platform split:** Development and automated checks run on Windows; FL Studio acceptance tests run on this Windows machine (and macOS via CI/separate machine). Linux is kept for CI/other hosts only and is not a dev priority. Label manual checks `[AGENT]` or `[USER]` accordingly, and never promise cross-compilation between OSes.
 
 ## 3. Verification & Definition of Done
 

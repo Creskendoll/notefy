@@ -39,7 +39,7 @@ All paths are relative to the repo root (crates live under `crates/`).
 | **1 (Parallel x3)** | `p1c-visualizer-ui` | `p0` | `crates/notefy-ui/src/*` (bodies only; keep `lib.rs` public signatures), `crates/notefy-ui/examples/preview.rs` | `cargo test -p notefy-ui` + interactive `eframe` preview |
 | **2 (Sync)** | `p2-plugin-integration` | `p1a`, `p1b`, `p1c` | `crates/notefy-plugin/src/{lib,editor,pipeline}.rs`, `crates/notefy-dsp/examples/analyze_wav.rs` (extend), `crates/notefy-dsp/tests/pipeline.rs`; may touch any file to fix interface mismatches (and must list each such fix) | Automated e2e test + end-to-end in FL Studio (user machine) |
 | **3 (Parallel x2)** | `p3a-host-parameters` | `p2` | `crates/notefy-plugin/src/{params,settings,lib,editor}.rs` | `.flp` save/reload + resize persistence (user machine) |
-| **3 (Parallel x2)** | `p3b-docs-and-packaging` | `p2` | `README.md`, `.github/workflows/ci.yml` (**no Rust source changes**) | CI green on Linux/Windows/macOS; every README command verified |
+| **3 (Parallel x2)** | `p3b-docs-and-packaging` | `p2` | `README.md`, `.github/workflows/ci.yml` (**no Rust source changes**) | CI green on Windows (primary) + Linux/macOS; every README command verified |
 
 ## Parallel Execution Protocol (how agents avoid colliding)
 
@@ -50,20 +50,20 @@ The repo is initialized on `main` (remote `origin` = `Creskendoll/notefy`).
 3. **No shared-file edits in Phase 1:** `Cargo.toml`, `Cargo.lock`, `lib.rs` files and `types.rs` are frozen by p0 (all dependencies pre-declared, all `pub mod` pre-declared, all stubs pre-created). If a Phase 1 agent edits any file outside its ownership row, that is a bug in the plan — stop and use the Contract Bump Protocol in `CONTRACTS.md`.
 4. **Merge order into main:** `p1a` → `p1b` → `p1c` (any order works because files are disjoint), then `p2`, then `p3a` and `p3b` (any order).
 5. **Each change is "done" only when** (a) every task checkbox is ticked, (b) `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass **on the branch**, (c) the agent's final report lists: files changed, deviations from `CONTRACTS.md` (should be none), workarounds that p2 must clean up, and which manual tests remain for the user.
-6. **Manual tests are labelled `[USER]` or `[AGENT]`.** Agents on this Linux box can run `[AGENT]` tests (CLI, headless, standalone if a display exists). `[USER]` tests need FL Studio or ears and are handed back to the user with exact steps. Every `[USER]` test has an automated stand-in so the agent can still gate on something.
+6. **Manual tests are labelled `[USER]` or `[AGENT]`.** Agents on this Windows box can run `[AGENT]` tests (CLI, headless, standalone if a display exists). `[USER]` tests need FL Studio or ears and are handed back to the user with exact steps. Every `[USER]` test has an automated stand-in so the agent can still gate on something.
 
 ## Test Environment (decided)
 
-- **Development machine:** Linux (this machine). Build/test/clippy/standalone/preview/WAV CLI all run here.
-- **FL Studio acceptance:** FL Studio has no Linux build. It runs on a **separate Windows or macOS machine/VM, where the user builds natively** (or downloads the CI artifacts produced by `p3b`'s workflow). Checkpoints 0, 2 and final contain `[USER]` FL Studio steps for that machine.
-- **Cross-compiling a Windows VST3 from Linux is not a supported workflow** (OpenGL/baseview + system libs). Do not promise it in docs.
+- **Development machine:** Windows (this machine). Build/test/clippy/standalone/preview/WAV CLI all run here.
+- **FL Studio acceptance:** FL Studio runs on Windows (this machine) and macOS. On Windows the user builds and tests natively here; macOS requires a separate machine/VM or the CI artifacts produced by `p3b`'s workflow. Checkpoints 0, 2 and final contain `[USER]` FL Studio steps. Linux has no FL Studio build and is kept only for CI/other hosts.
+- **Cross-compiling bundles for a different OS is not a supported workflow** (OpenGL/baseview + system libs). Use CI or native builds; do not promise cross-compilation in docs.
 - **Test audio:** no recordings are in the repo. `p1a` adds `gen_test_wav` (deterministic synthetic melodies: sine, sawtooth, Karplus-Strong pluck, piano-like decaying partials) so every test and manual check is reproducible. The user may additionally supply real recordings.
 
 ## Decision Log
 
 | # | Decision | Source |
 | :--- | :--- | :--- |
-| D1 | FL Studio is tested on a separate Windows/macOS machine; Linux is the dev box | user |
+| D1 | FL Studio is tested on this Windows machine (and macOS via CI/separate machine); Windows is the dev box | user |
 | D2 | Lowest required note **A0 (27.5 Hz)** → dual-window pitch detector (short 2048 + long 8192 @ 48 kHz) | user |
 | D3 | License **GPL-3.0-or-later** (VST3 bindings are GPLv3) | user |
 | D4 | CI workflow (Linux/Windows/macOS build+test+bundle+artifacts) is **required** in p3b | user |

@@ -9,7 +9,7 @@ context: |
     - Note detection and visualization ONLY. Required range A0 (27.5 Hz) to C7 (2093 Hz). Monophonic only.
     - Guitar tab / fretboard mapping is explicitly OUT OF SCOPE for Iteration 1 (future iteration).
   Target Platform:
-    - Development machine: Linux. FL Studio acceptance testing happens on a separate Windows/macOS machine operated by the user.
+    - Development machine: Windows. FL Studio acceptance testing runs on this Windows machine (and macOS via CI/a separate machine); Linux has no FL Studio build and is kept only for CI/other hosts.
     - Architecture MUST remain DAW-agnostic (standard VST3/CLAP via nih-plug, plus standalone binary) — no DAW-specific coupling.
   Technical Stack:
     - Language: Rust, Cargo workspace under crates/ (notefy-dsp, notefy-ui, notefy-plugin) + xtask. Toolchain pinned by rust-toolchain.toml (stable >= 1.85).
