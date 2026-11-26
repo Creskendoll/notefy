@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Build helper for Notefy (bundle VST3/CLAP)"
+
+[dependencies]
+nih_plug_xtask = { workspace = true }
