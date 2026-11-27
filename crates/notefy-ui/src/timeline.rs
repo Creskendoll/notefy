@@ -7,7 +7,7 @@
 use egui::{
     Align2, CornerRadius, FontId, Id, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind,
 };
-use notefy_dsp::{midi_to_label, NoteEvent};
+use notefy_dsp::{midi_to_label, NoteEvent, NoteInfo};
 use std::time::{Duration, Instant};
 
 use crate::{theme, NotefyViewState, VisualizerSnapshot};
@@ -648,6 +648,31 @@ pub(crate) fn midi_row_rect(midi: u8, lo: f32, hi: f32, rect: Rect) -> Rect {
     )
 }
 
+/// MIDI rows to highlight: every sounding note, or the primary note when `active_notes` is empty.
+fn active_row_midis<'a>(
+    active_notes: &'a [NoteInfo],
+    active_note: Option<NoteInfo>,
+) -> impl Iterator<Item = u8> + 'a {
+    active_notes.iter().map(|n| n.midi).chain(
+        active_note
+            .filter(|_| active_notes.is_empty())
+            .map(|n| n.midi),
+    )
+}
+
+/// Subtle background wash plus edge lines over one semitone row.
+fn paint_active_row(painter: &egui::Painter, midi: u8, lo: f32, hi: f32, rect: Rect) {
+    let row = midi_row_rect(midi, lo, hi, rect);
+    painter.rect_filled(
+        row,
+        CornerRadius::ZERO,
+        theme::ACTIVE_NOTE.gamma_multiply(0.10),
+    );
+    let edge = Stroke::new(1.0_f32, theme::ACTIVE_NOTE.gamma_multiply(0.25));
+    painter.line_segment([row.left_top(), row.right_top()], edge);
+    painter.line_segment([row.left_bottom(), row.right_bottom()], edge);
+}
+
 /// Note block geometry. The active note grows with its live `end_sec` (never to `rect.right()`).
 fn event_rect(
     ev: &NoteEvent,
@@ -1112,18 +1137,10 @@ pub(crate) fn show(
         }
     }
 
-    // The note being recorded highlights its whole semitone row, and is also drawn as a block
-    // that grows from `start_sec` to its live `end_sec`.
-    if let Some(note) = snapshot.active_note {
-        let row = midi_row_rect(note.midi, lo, hi, canvas_rect);
-        painter.rect_filled(
-            row,
-            CornerRadius::ZERO,
-            theme::ACTIVE_NOTE.gamma_multiply(0.18),
-        );
-        let edge = Stroke::new(1.0_f32, theme::ACTIVE_NOTE.gamma_multiply(0.55));
-        painter.line_segment([row.left_top(), row.right_top()], edge);
-        painter.line_segment([row.left_bottom(), row.right_bottom()], edge);
+    // Every sounding note highlights its whole semitone row; each block also grows from
+    // `start_sec` to its live `end_sec`.
+    for midi in active_row_midis(snapshot.active_notes, snapshot.active_note) {
+        paint_active_row(&painter, midi, lo, hi, canvas_rect);
     }
 
     // Visible note blocks (completed notes + the note being recorded)
@@ -1508,6 +1525,61 @@ mod tests {
         assert!((row.height() - row_height(lo, hi, r)).abs() < 1e-3);
         assert!(row.contains(Pos2::new(r.center().x, midi_to_y(69.0, lo, hi, r))));
         assert!(!row.contains(Pos2::new(r.center().x, midi_to_y(67.0, lo, hi, r))));
+    }
+
+    #[test]
+    fn active_rows_highlight_every_sounding_note() {
+        let chord = [
+            NoteInfo {
+                midi: 60,
+                name: "C",
+                octave: 4,
+                cents: 0.0,
+            },
+            NoteInfo {
+                midi: 64,
+                name: "E",
+                octave: 4,
+                cents: 0.0,
+            },
+            NoteInfo {
+                midi: 67,
+                name: "G",
+                octave: 4,
+                cents: 0.0,
+            },
+        ];
+        let poly = crate::VisualizerSnapshot {
+            current_pitch: None,
+            active_note: Some(chord[0]),
+            active_notes: &chord,
+            events: &[],
+            now_sec: 10.0,
+            sample_rate: 48_000.0,
+            accidental_style: notefy_dsp::AccidentalStyle::Sharps,
+            window_sec: 10.0,
+        };
+        let midis: Vec<u8> = active_row_midis(poly.active_notes, poly.active_note).collect();
+        assert_eq!(midis, vec![60, 64, 67], "all sounding rows light up");
+
+        // Empty `active_notes` falls back to the primary note.
+        let mono = crate::VisualizerSnapshot {
+            active_note: Some(chord[2]),
+            active_notes: &[],
+            ..poly
+        };
+        let midis: Vec<u8> = active_row_midis(mono.active_notes, mono.active_note).collect();
+        assert_eq!(midis, vec![67]);
+
+        // Silent board highlights nothing.
+        let silent = crate::VisualizerSnapshot {
+            active_note: None,
+            ..mono
+        };
+        assert_eq!(
+            active_row_midis(silent.active_notes, silent.active_note).count(),
+            0
+        );
     }
 
     // ---- P4B.6 required navigation tests ----
