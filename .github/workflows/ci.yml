@@ -8,14 +8,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: Build & Bundle (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-
+  check:
+    name: Check & Test (Linux)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -27,7 +22,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
         run: bash scripts/linux-deps.sh
 
       - name: Check formatting
@@ -40,8 +34,20 @@ jobs:
         run: cargo test --workspace
 
       - name: Check crate isolation
-        if: runner.os == 'Linux'
         run: bash scripts/check-isolation.sh
+
+  bundle-windows:
+    name: Bundle (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Bundle VST3 and CLAP plugins
         run: cargo xtask bundle notefy-plugin --release
@@ -49,6 +55,6 @@ jobs:
       - name: Upload plugin bundles
         uses: actions/upload-artifact@v4
         with:
-          name: Notefy-${{ runner.os }}
+          name: Notefy-Windows
           path: target/bundled/**
           if-no-files-found: error

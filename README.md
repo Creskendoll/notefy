@@ -9,7 +9,7 @@ A real-time monophonic note detection and visualization audio plugin (VST3 / CLA
 - **Rust**: toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`1.100.0`, installed automatically by `rustup`).
 - **Windows (primary dev platform)**: Visual Studio Build Tools with the C++ workload (`cl.exe` / `link.exe`).
 - **Linux (native / CI)**: install system packages once with `sudo bash scripts/linux-deps.sh`.
-- **macOS (native)**: Xcode Command Line Tools (`xcode-select --install`).
+- **macOS**: not supported yet (planned for later).
 
 ### Test & Build
 
@@ -58,11 +58,10 @@ Supported `--backend` values:
 
 - **Windows** *(verified)*: `auto` (default), `wasapi`, `jack`, `dummy` (opens the window without audio). Pass `--input-device ""` to list available input devices.
 - **Linux** *(from `crates/notefy-plugin/src/main.rs`; not verified on Windows)*: `auto` (default), `alsa`, `jack`, `dummy`.
-- **macOS** *(not verified on Windows)*: `auto` (default), `coreaudio`, `jack`, `dummy`.
 
 ## Building Plugin Bundles
 
-> **Cross-compilation is not supported** (OpenGL/`baseview` and OS audio libraries require native toolchains). Build natively on the target OS, or download pre-built artifacts (`Notefy-Windows`, `Notefy-macOS`, `Notefy-Linux`) from GitHub Actions CI.
+> **Cross-compilation is not supported** (OpenGL/`baseview` and OS audio libraries require native toolchains). Build natively on the target OS, or download the pre-built `Notefy-Windows` artifact from GitHub Actions CI.
 
 ### Windows
 
@@ -78,12 +77,10 @@ Or use the helper script, which locates Visual Studio Build Tools automatically 
 ./scripts/build.ps1 -Install
 ```
 
-### Linux & macOS (native)
+### Linux (native)
 
 ```sh
-# Linux only (once):
 sudo bash scripts/linux-deps.sh
-
 cargo xtask bundle notefy-plugin --release
 ```
 
@@ -95,7 +92,7 @@ powershell -ExecutionPolicy Bypass -File scripts/check-isolation.ps1
 ```
 
 ```sh
-# Linux / macOS
+# Linux
 bash scripts/check-isolation.sh
 ```
 
@@ -106,14 +103,7 @@ Copy `target/bundled/Notefy.vst3` (the entire `.vst3` folder) to your system VST
 | OS | VST3 Path |
 | :--- | :--- |
 | **Windows** | `C:\Program Files\Common Files\VST3\` |
-| **macOS** | `/Library/Audio/Plug-Ins/VST3/` (or `~/Library/Audio/Plug-Ins/VST3/`) |
 | **Linux** *(other hosts; FL Studio has no Linux build)* | `~/.vst3/` |
-
-**macOS Gatekeeper note** *(unverified locally)*: unsigned CI bundles may be quarantined by macOS. Clear the quarantine flag before scanning:
-
-```sh
-xattr -dr com.apple.quarantine /Library/Audio/Plug-Ins/VST3/Notefy.vst3
-```
 
 **Scanning and loading in FL Studio** *(menu names vary by FL Studio version; manual step)*:
 
@@ -129,7 +119,6 @@ Notefy is DAW-agnostic (standard VST3 and CLAP via `nih-plug`) and works in othe
 CLAP install paths (`target/bundled/Notefy.clap`):
 
 - **Windows**: `C:\Program Files\Common Files\CLAP\`
-- **macOS**: `/Library/Audio/Plug-Ins/CLAP/` (or `~/Library/Audio/Plug-Ins/CLAP/`)
 - **Linux**: `~/.clap/`
 
 ## Architecture
@@ -160,7 +149,6 @@ xtask/             # nih_plug_xtask bundler
 
 - **`link.exe` not found on Windows**: run from a Visual Studio Developer Prompt, or build with `./scripts/build.ps1`.
 - **Notefy missing from FL Studio Channel rack**: Notefy is an effect (`Fx|Analyzer`); add it to a **Mixer insert slot**.
-- **macOS refuses to load `Notefy.vst3`**: run `xattr -dr com.apple.quarantine` on the bundle (see above).
 
 ## License
 
