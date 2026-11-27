@@ -1,8 +1,8 @@
 # Notefy — Manual Testing Runbook
 
 This is the single source of truth for manual checks on the Windows development machine.
-Use it before archiving `p0`, `p1a`, `p1b`, `p1c`/`p1-fixes`, and after any change that
-touches the plugin wrapper, the UI or the installer instructions.
+Use it before archiving `p0`, `p1a`, `p1b`, `p1c`/`p1-fixes`, `p2`/`p2-fixes`, and after any
+change that touches the plugin wrapper, the UI or the installer instructions.
 
 - `[AGENT]` checks need a terminal and a display; an agent can run them.
 - `[USER]` checks need FL Studio, ears, or a real instrument; only the user can sign them off.
@@ -21,7 +21,7 @@ Run from the repository root before touching a DAW. All five must pass.
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-powershell -ExecutionPolicy Bypass -File scripts/check-isolation.ps1
+& "C:\Program Files\Git\bin\bash.exe" scripts/check-isolation.sh
 cargo test -p notefy-dsp --release -- --ignored --nocapture
 ```
 
@@ -32,15 +32,15 @@ Expected:
 | `cargo fmt --check` | exits 0, no output |
 | `cargo clippy …` | exits 0, no warnings |
 | `cargo test --workspace` | `0 failed`; the ignored `perf_budget` is the only ignored test |
-| `scripts/check-isolation.ps1` | `crate isolation OK (egui 0.31.1 only)` |
+| `check-isolation.sh` | `crate isolation OK (egui 0.31.1 only)` |
 | `perf_budget` | prints `…x real-time`, exits 0; must be under `0.5 s` for 10 s of A0 |
 
-> The `bash` on `PATH` is WSL on this machine and WSL has no distribution installed, so
-> `bash scripts/check-isolation.sh` fails. Use the PowerShell wrapper (it locates Git for
-> Windows). On Linux CI the `.sh` is still the entry point.
+> The `bash` on `PATH` is WSL on this machine and WSL has no distribution installed, so call Git
+> Bash explicitly as shown. On Linux CI `bash scripts/check-isolation.sh` is the entry point.
 >
-> Until `p1-fixes` adds the wrapper, run the same check with Git Bash directly:
-> `& "C:\Program Files\Git\bin\bash.exe" scripts/check-isolation.sh`.
+> `scripts/check-isolation.ps1` (a wrapper that finds Git Bash) is added by `p2-fixes` task 5.1;
+> after that lands, replace the `& "…\bash.exe" …` line with
+> `powershell -ExecutionPolicy Bypass -File scripts/check-isolation.ps1`.
 
 If any command fails: stop. Manual checks are not meaningful on a red build.
 
@@ -198,8 +198,71 @@ The preview loops a 16 s melody (walking line, vibrato note, legato run, rest, A
 
 1. Set Windows display scaling to **100 %**, open the preview, and judge readability.
 2. Set scaling to **200 %**, reopen, and judge readability (no clipped labels, no giant HUD).
-3. Send colour/size tweaks before `p2` if anything looks wrong. Aesthetic judgement is
+3. Send colour/size tweaks before `p3a` starts if anything looks wrong. Aesthetic judgement is
    explicitly the user's call.
+
+## M5 — Plugin pipeline end-to-end — `[AGENT]` + `[USER]`
+
+Source tasks: `p2-plugin-integration` 4.1 (done), 4.2 (optional), 4.3.
+
+### Automated note-event CLI — `[AGENT]`
+
+This is the automated stand-in for the live plugin scenario (p2 spec).
+
+```powershell
+$tmp = "$env:TEMP\notefy-manual"; New-Item -ItemType Directory -Force $tmp | Out-Null
+
+cargo run -p notefy-dsp --example gen_test_wav -- --kind melody --freq 440 --dur 2 --rate 48000 `
+  --melody "E2:0.5,G2:0.5,A2:0.5,R:0.3,A0:0.8,A4:0.5,C6:0.4" --out "$tmp\melody.wav"
+
+cargo run -p notefy-dsp --example analyze_wav -- --notes "$tmp\melody.wav"
+```
+
+Expected: header `start_sec end_sec label cents confidence`, exactly six events, `count=6`,
+each start within ±60 ms (E2/G2/A2/A4/C6) or ±100 ms (A0) of the script and end within ±100 ms.
+
+Verified on 2026-11-27 (`main @ ac539a1`):
+
+```text
+0.0427 0.5387 E2 -0.0 0.99
+0.5440 1.0293 G2 -0.0 0.99
+1.0347 1.5413 A2 +0.3 0.99
+1.8720 2.6187 A0 +0.6 0.97
+2.6240 3.1253 A4 +0.0 1.00
+3.1413 3.4987 C6 -0.1 1.00
+count=6
+```
+
+### Standalone smoke — `[AGENT, optional]`
+
+```powershell
+cargo run -p notefy-plugin --release -- --backend dummy
+```
+
+Expected: the editor window opens at 900 × 520, resizes to 480 × 300, and closes without a panic.
+With a working backend (`--backend wasapi`), play `$tmp\melody.wav` into the input and verify the
+HUD and timeline react. If no display/loopback is available, record “blocked: no display” — do not
+fabricate a pass.
+
+### FL Studio pipeline acceptance — `[USER]`
+
+Source task: p2 4.3. Build and install the bundle first (see M1).
+
+1. Put a plain monophonic instrument loop on a mixer track and insert **Notefy** on that insert.
+2. Play and verify:
+   - the HUD shows the stabilized note and a tuning cents bar that moves with the pitch;
+   - the timeline scrolls and draws note blocks matching what is played, smoothly (~60 fps);
+   - **Freeze** stops the timeline while the HUD stays live; **Clear** removes completed blocks but
+     keeps the active one; **`#` / `b`** flips the spelling everywhere;
+   - display latency feels below ~200 ms for notes from A2 upward.
+3. Play the same passage at **64-sample** and **1024-sample** buffer sizes; listen for glitches,
+   clicks or dropouts (there must be none — Notefy is a transparent effect).
+4. Close the editor during playback for > 2 s, reopen it: there must be no stale burst of old
+   notes; the timeline resumes from the current audio position.
+5. Stop and restart transport: no note stays stuck active; after ~250 ms the HUD shows `--`.
+6. Repeat in a 44.1 kHz project and a 48 kHz project (or change the device sample rate): detection
+   and note names stay correct.
+7. Report anything odd, including CPU usage and the host/buffer settings used.
 
 ---
 
@@ -209,20 +272,23 @@ Copy this table into the change's final report (one row per check):
 
 | Date | Machine / OS | Build (commit/tag) | Check | Result | Evidence |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| YYYY-MM-DD | Windows 11 (dev box) | `main @ abc1234` | M0 pre-flight | pass | `cargo test` log |
+| 2026-11-27 | Windows 11 (dev box) | `main @ ac539a1` | M0 pre-flight | pass | fmt/clippy/tests/isolation logs; see `p2-plugin-integration/VERIFICATION.md` |
+| 2026-11-27 | Windows 11 (dev box) | `main @ ac539a1` | M5 automated `--notes` | pass | six-event output, `count=6` (see M5) |
+| 2026-11-27 | Windows 11 (dev box) | `main @ ac539a1` | M5 bundle rebuild | pass | `Notefy.vst3`/`Notefy.clap` written 10:00 |
 | | | | M1 FL Studio | pass / fail / blocked | screenshot + master meter |
 | | | | M2 standalone/preview | pass / fail / blocked | window screenshot |
 | | | | M3 synthetic WAVs | pass / fail | four summary lines |
 | | | | M3 real recording | pass / fail / skipped | tuner comparison |
 | | | | M4 interaction | pass / fail / blocked | notes per row |
 | | | | M4 scaling 100/200 % | pass / fail | screenshots |
+| | | | M5 FL Studio pipeline | pass / fail / blocked | live screenshot + buffer/CPU notes |
 | | | | p1c 3.4 preview screenshot | attached / no display | |
 
 ## Reporting a failure
 
 Include, in this order:
 
-1. Check ID (M0–M4) and the exact step that failed.
+1. Check ID (M0–M5) and the exact step that failed.
 2. Build: `git rev-parse --short HEAD`, `cargo --version`, `rustc --version`, and whether the
    bundle was rebuilt after the last source change.
 3. Host details for M1: FL Studio version, plugin format (VST3), sample rate, buffer size, and
@@ -235,8 +301,7 @@ Open a new OpenSpec change for a failure; do **not** tick the failed source task
 
 ## Common pitfalls
 
-- **`bash` opens WSL instead of the script.** Use `scripts/check-isolation.ps1`, or call
-  `"C:\Program Files\Git\bin\bash.exe" scripts/check-isolation.sh`.
+- **`bash` opens WSL instead of the script.** Call `"C:\Program Files\Git\bin\bash.exe" scripts/check-isolation.sh` (or, after `p2-fixes` 5.1, `scripts/check-isolation.ps1`).
 - **Plugin missing in FL Studio.** Make sure the whole `Notefy.vst3` folder was copied, not the
   inner `.vst3` binary; rescan in the Plugin Manager and restart FL Studio if the cache is stale.
 - **First build is slow.** The pinned nih-plug / eframe dependencies take several minutes on a
