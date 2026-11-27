@@ -36,6 +36,8 @@ pub(crate) struct HudButtonRects {
     pub freeze: Rect,
     pub clear: Rect,
     pub accidental: Rect,
+    #[allow(dead_code)] // populated for tests; read by P4B Live-pill tests
+    pub live: Rect,
 }
 
 #[cfg(test)]
@@ -45,6 +47,7 @@ impl Default for HudButtonRects {
             freeze: Rect::NOTHING,
             clear: Rect::NOTHING,
             accidental: Rect::NOTHING,
+            live: Rect::NOTHING,
         }
     }
 }
@@ -62,8 +65,9 @@ pub(crate) fn show(
     snapshot: &VisualizerSnapshot<'_>,
     frozen: &mut bool,
     frozen_now_sec: &mut f64,
+    follow_live: &mut bool,
 ) -> UiActions {
-    show_inner(ui, snapshot, frozen, frozen_now_sec).0
+    show_inner(ui, snapshot, frozen, frozen_now_sec, follow_live).0
 }
 
 #[cfg(test)]
@@ -72,8 +76,9 @@ pub(crate) fn show_with_rects(
     snapshot: &VisualizerSnapshot<'_>,
     frozen: &mut bool,
     frozen_now_sec: &mut f64,
+    follow_live: &mut bool,
 ) -> HudOutput {
-    let (actions, rects) = show_inner(ui, snapshot, frozen, frozen_now_sec);
+    let (actions, rects) = show_inner(ui, snapshot, frozen, frozen_now_sec, follow_live);
     HudOutput {
         actions,
         rects: rects.into(),
@@ -85,10 +90,11 @@ fn show_inner(
     snapshot: &VisualizerSnapshot<'_>,
     frozen: &mut bool,
     frozen_now_sec: &mut f64,
-) -> (UiActions, [Rect; 3]) {
+    follow_live: &mut bool,
+) -> (UiActions, [Rect; 4]) {
     let avail = ui.available_size();
     let mut actions = UiActions::default();
-    let zero_rects = [Rect::NOTHING; 3];
+    let zero_rects = [Rect::NOTHING; 4];
 
     if avail.x <= 0.0 || avail.y <= 0.0 {
         return (actions, zero_rects);
@@ -132,6 +138,7 @@ fn show_inner(
         snapshot,
         frozen,
         frozen_now_sec,
+        follow_live,
         &mut actions,
     );
 
@@ -302,9 +309,10 @@ fn draw_right_controls(
     snapshot: &VisualizerSnapshot<'_>,
     frozen: &mut bool,
     frozen_now_sec: &mut f64,
+    follow_live: &mut bool,
     actions: &mut UiActions,
-) -> [Rect; 3] {
-    let mut rects = [Rect::NOTHING; 3];
+) -> [Rect; 4] {
+    let mut rects = [Rect::NOTHING; 4];
     if rect.width() < 40.0 || rect.height() < 24.0 {
         return rects;
     }
@@ -322,6 +330,25 @@ fn draw_right_controls(
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Live follow toggle pill (highlighted when follow_live active; snaps back to live when panned back)
+            let live_btn = egui::Button::new(RichText::new("Live").color(if *follow_live {
+                theme::BLOCK_LABEL_TEXT
+            } else {
+                theme::TEXT
+            }))
+            .fill(if *follow_live {
+                theme::TUNE_GREEN
+            } else {
+                ui.visuals().widgets.inactive.bg_fill
+            });
+            let live_resp = ui
+                .add_sized([44.0, 26.0], live_btn)
+                .on_hover_text("Follow live edge");
+            if live_resp.clicked() {
+                *follow_live = !*follow_live;
+            }
+            rects[3] = live_resp.rect;
+
             let acc_label = match snapshot.accidental_style {
                 AccidentalStyle::Sharps => "#",
                 AccidentalStyle::Flats => "b",
@@ -442,12 +469,13 @@ fn paint_signal_meters(painter: &egui::Painter, rect: Rect, snapshot: &Visualize
 }
 
 #[cfg(test)]
-impl From<[Rect; 3]> for HudButtonRects {
-    fn from(r: [Rect; 3]) -> Self {
+impl From<[Rect; 4]> for HudButtonRects {
+    fn from(r: [Rect; 4]) -> Self {
         Self {
             freeze: r[0],
             clear: r[1],
             accidental: r[2],
+            live: r[3],
         }
     }
 }
