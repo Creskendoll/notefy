@@ -4,6 +4,7 @@ use notefy_dsp::history::NoteHistory;
 use notefy_dsp::midi_to_hz;
 use notefy_dsp::pitch::PitchDetector;
 use notefy_dsp::tracker::{NoteTracker, TrackerConfig};
+use notefy_dsp::{PitchFrame, PitchVoice};
 use std::f64::consts::TAU;
 
 struct Segment {
@@ -143,4 +144,117 @@ fn scripted_melody_e2e_44k1_and_48k_block_64_and_512() {
             run_pipeline_case(rate, block);
         }
     }
+}
+
+const POLY_SR: f32 = 48_000.0;
+const POLY_HOP: u64 = 256;
+
+fn poly_frame(ts: u64, midis: &[u8]) -> PitchFrame {
+    let mut frame = PitchFrame {
+        timestamp_samples: ts,
+        rms_db: -20.0,
+        voice_count: midis.len() as u8,
+        ..PitchFrame::default()
+    };
+    for (i, &midi) in midis.iter().enumerate() {
+        frame.voices[i] = PitchVoice {
+            frequency_hz: midi_to_hz(midi as f32, 440.0),
+            confidence: 0.9,
+        };
+    }
+    frame
+}
+
+fn poly_config(max_voices: u8) -> TrackerConfig {
+    TrackerConfig {
+        max_voices,
+        ..TrackerConfig::default()
+    }
+}
+
+/// Feeds `ms` of frames carrying `midis`; returns the next timestamp.
+fn feed_poly(
+    tracker: &mut NoteTracker,
+    history: &mut NoteHistory,
+    midis: &[u8],
+    ms: f64,
+    start_ts: u64,
+) -> u64 {
+    let n = ((ms / 1000.0) * POLY_SR as f64 / POLY_HOP as f64)
+        .round()
+        .max(1.0) as usize;
+    let mut ts = start_ts;
+    for _ in 0..n {
+        tracker.process_frame(&poly_frame(ts, midis), history);
+        ts += POLY_HOP;
+    }
+    ts
+}
+
+fn active_midis(tracker: &NoteTracker) -> Vec<u8> {
+    tracker.active_notes().iter().map(|n| n.midi).collect()
+}
+
+#[test]
+fn poly_tracker_simultaneous_triad() {
+    let mut tracker = NoteTracker::new(POLY_SR, poly_config(4));
+    let mut history = NoteHistory::new(512, 60.0);
+
+    let ts = feed_poly(&mut tracker, &mut history, &[60, 64, 67], 100.0, 0);
+    assert_eq!(active_midis(&tracker), vec![60, 64, 67]);
+    let ids_before: Vec<(u8, u64)> = history.events().iter().map(|e| (e.midi, e.id)).collect();
+
+    feed_poly(&mut tracker, &mut history, &[60, 67], 100.0, ts);
+
+    assert_eq!(active_midis(&tracker), vec![60, 67]);
+    let evs = history.events();
+    assert_eq!(evs.len(), 3, "C4/G4 must not re-trigger");
+    assert!(!evs.iter().find(|e| e.midi == 64).unwrap().is_active);
+    for (midi, id) in ids_before.into_iter().filter(|(m, _)| *m != 64) {
+        let ev = evs.iter().find(|e| e.midi == midi).unwrap();
+        assert_eq!(ev.id, id, "midi {midi} changed id");
+        assert!(ev.is_active, "midi {midi} closed with the triad");
+    }
+}
+
+#[test]
+fn poly_tracker_independent_release_hang() {
+    let mut tracker = NoteTracker::new(POLY_SR, poly_config(4));
+    let mut history = NoteHistory::new(512, 60.0);
+
+    let ts = feed_poly(&mut tracker, &mut history, &[60, 67], 100.0, 0);
+    let c4_id = history.events().iter().find(|e| e.midi == 60).unwrap().id;
+
+    let ts = feed_poly(&mut tracker, &mut history, &[60], 50.0, ts);
+    assert_eq!(
+        active_midis(&tracker),
+        vec![60, 67],
+        "G4 must survive its 60 ms release hang"
+    );
+
+    feed_poly(&mut tracker, &mut history, &[60], 20.0, ts);
+    assert_eq!(active_midis(&tracker), vec![60]);
+    let evs = history.events();
+    assert_eq!(evs.len(), 2);
+    let c4 = evs.iter().find(|e| e.midi == 60).unwrap();
+    assert_eq!(c4.id, c4_id);
+    assert!(c4.is_active);
+    assert!(!evs.iter().find(|e| e.midi == 67).unwrap().is_active);
+}
+
+#[test]
+fn poly_tracker_shrinking_max_voices_closes_excess() {
+    let mut tracker = NoteTracker::new(POLY_SR, poly_config(4));
+    let mut history = NoteHistory::new(512, 60.0);
+
+    let ts = feed_poly(&mut tracker, &mut history, &[60, 64, 67], 100.0, 0);
+    assert_eq!(tracker.active_notes().len(), 3);
+
+    tracker.set_config(poly_config(1));
+    tracker.process_frame(&poly_frame(ts, &[60, 64, 67]), &mut history);
+
+    assert_eq!(tracker.active_notes().len(), 1);
+    let evs = history.events();
+    assert_eq!(evs.iter().filter(|e| e.is_active).count(), 1);
+    assert_eq!(evs.iter().filter(|e| !e.is_active).count(), 2);
 }

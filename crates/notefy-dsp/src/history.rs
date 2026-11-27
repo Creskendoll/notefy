@@ -29,8 +29,8 @@ impl NoteHistory {
         Self::new(usize::MAX, f64::INFINITY)
     }
 
-    /// Starts a new active event. If an event is already active, closes it at the
-    /// new event's `start_sec` first. Never evicts the active event.
+    /// Starts a new active event. Only an already-active event with the same `id`
+    /// is closed first; different active events coexist. Never evicts an active event.
     pub fn begin_event(&mut self, mut ev: NoteEvent) {
         ev.start_sec = if ev.start_sec.is_finite() {
             ev.start_sec
@@ -54,21 +54,67 @@ impl NoteHistory {
         };
         ev.is_active = true;
 
-        if let Some(prev) = self.events.back_mut() {
-            if prev.is_active {
-                prev.end_sec = ev.start_sec.max(prev.start_sec);
-                prev.is_active = false;
-            }
+        if let Some(prev) = self
+            .events
+            .iter_mut()
+            .rev()
+            .find(|p| p.id == ev.id && p.is_active)
+        {
+            prev.end_sec = ev.start_sec.max(prev.start_sec);
+            prev.is_active = false;
         }
 
         self.events.push_back(ev);
         self.evict_over_cap();
     }
 
-    /// Updates the currently active event. Returns `false` if none is active.
+    /// Updates the active event with `id`. Returns `false` if it is not active.
+    pub fn update_event(&mut self, id: u64, end_sec: f64, avg_cents: f32, confidence: f32) -> bool {
+        match self
+            .events
+            .iter_mut()
+            .rev()
+            .find(|ev| ev.id == id && ev.is_active)
+        {
+            Some(ev) => {
+                if end_sec.is_finite() {
+                    ev.end_sec = end_sec.max(ev.start_sec);
+                }
+                if avg_cents.is_finite() {
+                    ev.avg_cents = avg_cents;
+                }
+                if confidence.is_finite() {
+                    ev.confidence = confidence.clamp(0.0, 1.0);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Closes the active event with `id`. Returns `false` if it is not active.
+    pub fn close_event(&mut self, id: u64, end_sec: f64) -> bool {
+        match self
+            .events
+            .iter_mut()
+            .rev()
+            .find(|ev| ev.id == id && ev.is_active)
+        {
+            Some(ev) => {
+                if end_sec.is_finite() {
+                    ev.end_sec = end_sec.max(ev.start_sec);
+                }
+                ev.is_active = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Updates the most recently started active event. Returns `false` if none is active.
     pub fn update_active(&mut self, end_sec: f64, avg_cents: f32, confidence: f32) -> bool {
-        match self.events.back_mut() {
-            Some(ev) if ev.is_active => {
+        match self.events.iter_mut().rev().find(|ev| ev.is_active) {
+            Some(ev) => {
                 if end_sec.is_finite() {
                     ev.end_sec = end_sec.max(ev.start_sec);
                 }
@@ -84,20 +130,18 @@ impl NoteHistory {
         }
     }
 
-    /// Sets `is_active = false` and `end_sec` on the active event, if any.
+    /// Sets `is_active = false` and `end_sec` on every active event.
     pub fn close_active(&mut self, end_sec: f64) {
-        if let Some(ev) = self.events.back_mut() {
-            if ev.is_active {
-                if end_sec.is_finite() {
-                    ev.end_sec = end_sec.max(ev.start_sec);
-                }
-                ev.is_active = false;
+        for ev in self.events.iter_mut().filter(|ev| ev.is_active) {
+            if end_sec.is_finite() {
+                ev.end_sec = end_sec.max(ev.start_sec);
             }
+            ev.is_active = false;
         }
     }
 
     /// Drops completed events older than `max_age_sec`, then applies the FIFO cap.
-    /// The active event is never evicted.
+    /// Active events are never evicted.
     pub fn prune(&mut self, now_sec: f64) {
         let cutoff = if now_sec.is_finite() && self.max_age_sec.is_finite() {
             Some(now_sec - self.max_age_sec)
@@ -105,35 +149,24 @@ impl NoteHistory {
             None
         };
 
-        while let Some(front) = self.events.front() {
-            if front.is_active {
-                break;
-            }
-            let expired = cutoff.is_some_and(|c| front.end_sec < c);
-            let over_cap = self.events.len() > self.max_events;
-            if expired || over_cap {
-                self.events.pop_front();
-            } else {
-                break;
-            }
-        }
+        self.events
+            .retain(|ev| ev.is_active || !cutoff.is_some_and(|c| ev.end_sec < c));
+        self.evict_over_cap();
     }
 
     /// Truncates history for punch-in recording: drops events starting at or after
-    /// `time_sec` and trims an event spanning `time_sec` to end there (inactive).
+    /// `time_sec` and trims any event spanning `time_sec` to end there (inactive).
     /// Non-finite input is a no-op; negative input clamps to `0.0`.
     pub fn truncate_from(&mut self, time_sec: f64) {
         if !time_sec.is_finite() {
             return;
         }
         let t = time_sec.max(0.0);
-        while self.events.back().is_some_and(|ev| ev.start_sec >= t) {
-            self.events.pop_back();
-        }
-        if let Some(last) = self.events.back_mut() {
-            if last.is_active || last.end_sec > t {
-                last.end_sec = t.max(last.start_sec);
-                last.is_active = false;
+        self.events.retain(|ev| ev.start_sec < t);
+        for ev in self.events.iter_mut() {
+            if ev.is_active || ev.end_sec > t {
+                ev.end_sec = t.max(ev.start_sec);
+                ev.is_active = false;
             }
         }
     }
@@ -159,7 +192,7 @@ impl NoteHistory {
         self.events.clear();
     }
 
-    /// Chronological, contiguous; the active event (if any) is last.
+    /// Chronological, contiguous.
     pub fn events(&mut self) -> &[NoteEvent] {
         self.events.make_contiguous()
     }
@@ -172,16 +205,18 @@ impl NoteHistory {
         self.events.is_empty()
     }
 
+    /// Most recently started active event, if any.
     pub fn active(&self) -> Option<&NoteEvent> {
-        self.events.back().filter(|ev| ev.is_active)
+        self.events.iter().rev().find(|ev| ev.is_active)
     }
 
     fn evict_over_cap(&mut self) {
         while self.events.len() > self.max_events {
-            if self.events.front().is_some_and(|ev| !ev.is_active) {
-                self.events.pop_front();
-            } else {
-                break;
+            match self.events.iter().position(|ev| !ev.is_active) {
+                Some(idx) => {
+                    self.events.remove(idx);
+                }
+                None => break,
             }
         }
     }
@@ -461,11 +496,68 @@ mod tests {
         h.begin_event(mk_event(1, 0.5, 0.8));
         h.begin_event(mk_event(2, 1.2, 1.2));
 
+        // Different ids coexist; the first stays active.
         let evs = h.events();
         assert_eq!(evs.len(), 2);
-        assert!(!evs[0].is_active);
-        assert_eq!(evs[0].end_sec, 1.2);
+        assert!(evs[0].is_active);
         assert!(evs[1].is_active);
-        assert_eq!(evs[1].start_sec, 1.2);
+
+        // Re-beginning the same id closes the previous instance.
+        h.begin_event(mk_event(2, 1.5, 1.5));
+        let evs = h.events();
+        assert_eq!(evs.len(), 3);
+        assert!(evs[0].is_active);
+        assert!(!evs[1].is_active);
+        assert_eq!(evs[1].end_sec, 1.5);
+        assert!(evs[2].is_active);
+        assert_eq!(evs[2].start_sec, 1.5);
+    }
+
+    #[test]
+    fn multiple_active_events_coexist() {
+        let mut h = NoteHistory::new(512, 60.0);
+        h.begin_event(mk_event(1, 0.0, 0.0));
+        h.begin_event(mk_event(2, 0.1, 0.1));
+
+        assert_eq!(h.len(), 2);
+        assert!(h.events().iter().all(|ev| ev.is_active));
+        assert_eq!(h.active().unwrap().id, 2, "active() is the newest");
+
+        assert!(h.update_event(1, 0.5, 0.0, 0.9));
+        assert_eq!(h.events()[0].end_sec, 0.5);
+        assert_eq!(h.events()[1].end_sec, 0.1);
+    }
+
+    #[test]
+    fn close_event_by_id_leaves_others_active() {
+        let mut h = NoteHistory::new(512, 60.0);
+        h.begin_event(mk_event(1, 0.0, 0.0));
+        h.begin_event(mk_event(2, 0.1, 0.1));
+
+        assert!(h.close_event(1, 0.4));
+        assert!(!h.close_event(1, 0.4), "already closed");
+        assert!(!h.events()[0].is_active);
+        assert_eq!(h.events()[0].end_sec, 0.4);
+        assert!(h.events()[1].is_active);
+        assert_eq!(h.active().unwrap().id, 2);
+    }
+
+    #[test]
+    fn prune_preserves_mid_queue_active_event() {
+        let mut h = NoteHistory::new(2, 1.0);
+        h.begin_event(mk_event(1, 0.0, 0.0)); // stays active, mid-queue
+        for i in 2..=4u64 {
+            let t = i as f64;
+            h.begin_event(mk_event(i, t, t + 0.5));
+            h.close_event(i, t + 0.5);
+        }
+
+        h.prune(5.0);
+
+        let evs = h.events();
+        assert_eq!(evs.len(), 2, "cap still applies to completed events");
+        assert!(evs[0].is_active);
+        assert_eq!(evs[0].id, 1);
+        assert_eq!(evs[1].id, 4);
     }
 }

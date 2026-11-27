@@ -49,6 +49,24 @@ pub fn events_to_midi_bytes(events: &[NoteEvent], tempo_bpm: f64) -> Vec<u8> {
     }
     msgs.sort_unstable_by_key(|m| (m.0, m.1));
 
+    // Overlapping events on the same pitch merge into one NoteOn/NoteOff pair.
+    let mut active_count = [0u16; 128];
+    msgs.retain(|(_, _, msg)| {
+        let m = msg[1] as usize;
+        match msg[0] {
+            0x90 => {
+                let first = active_count[m] == 0;
+                active_count[m] = active_count[m].saturating_add(1);
+                first
+            }
+            0x80 => {
+                active_count[m] = active_count[m].saturating_sub(1);
+                active_count[m] == 0
+            }
+            _ => true,
+        }
+    });
+
     let mut track = Vec::with_capacity(16 + msgs.len() * 4);
     track.extend_from_slice(&[0x00, 0xFF, 0x51, 0x03]);
     let mpqn = (60_000_000.0 / bpm).round() as u32;
