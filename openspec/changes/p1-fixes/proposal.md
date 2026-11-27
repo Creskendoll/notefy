@@ -1,5 +1,10 @@
 # Proposal: P1-FIXES — Close the Verification Gaps of P0/P1
 
+> **Status 2026-11-27: superseded for implementation by `openspec/changes/p2-fixes`.** This change
+> merged as planning/docs only. Its tests/tooling tasks were carried into `p2-fixes`; the
+> `process_buffer` wording below describes the original intent, and the seam is implemented there
+> on top of p2's analysis wiring.
+
 - **Read first:** `openspec/PLAN.md` (dependency DAG, ownership, execution protocol), `openspec/CONTRACTS.md` (§1 toolchain/tooling, §3 conventions, §5 signatures).
 - **Depends on:** `p0`, `p1a`, `p1b`, `p1c` (all merged on `main`).
 - **Must merge before:** `p2-plugin-integration` (it edits the same `crates/notefy-plugin/src/lib.rs`).

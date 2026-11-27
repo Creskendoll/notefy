@@ -51,6 +51,16 @@ Same code path as the plugin: `PitchDetector::push_*` → `NoteTracker::process`
 ### Automated e2e test (`tests/pipeline.rs`)
 Generate in memory: pluck/saw melody `E2 0.5 s, G2 0.5 s, A2 0.5 s, silence 0.3 s, A0 0.8 s, A4 0.5 s, C6 0.4 s` at 44.1 **and** 48 kHz, push in blocks of 512 (and 64) → detector → tracker. Expect exactly 6 events with the right `midi` (40, 43, 45, 21, 69, 84), `start_sec` within ±60 ms for short-window notes (≥ 75 Hz) and ±100 ms for long-window notes (< 75 Hz, i.e. A0; matches `CONTRACTS.md §3` / `PLAN.md` ~85 ms long-window lag), `end_sec` within ±100 ms, and no extra events. This test is the gate for Checkpoint 2.
 
+## Implementation notes (verified 2026-11-27)
+
+`VERIFICATION.md` is the full report. Differences from the decisions above:
+
+- `UiPipeline` carries a `sample_rate: f32` field so `VisualizerSnapshot::sample_rate` can be built without reading the atomic every frame (the design omitted it).
+- The stall rule also clears `current_pitch` when no active note exists, so the HUD goes to `--` without waiting for the next frame.
+- The test seam is `process_block(&mut [f32], &mut [f32])` (`lib.rs`). The `process_buffer(&mut Buffer)` seam promised by `p1-fixes` was never created because that change merged as planning only; `p2-fixes` reconciles the two.
+- `SHORT_ACCEPT_MIN_HZ` in `crates/notefy-dsp/src/pitch.rs` was lowered from 110 Hz to 75 Hz so E2–A2 use the short window and meet the ±60 ms start tolerance in this change's spec. This is a cross-crate DSP change and must stay listed in the final report.
+- `pipeline.rs` has no public way to update `TrackerConfig` or `window_sec`. `p3a` assumes both, so `p2-fixes` adds and freezes that API before p3a starts.
+
 ## Risks / Trade-offs
 - **Interface mismatches between `p1a`/`p1b`/`p1c`** are resolved here; every fix must be reported so contracts stay truthful (update `CONTRACTS.md` if a signature changed).
 - **FL Studio smart-disable / transport behaviour:** handled by the 250 ms stall rule; must be verified by the user.

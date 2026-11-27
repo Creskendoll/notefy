@@ -18,7 +18,7 @@ context: |
     - License: GPL-3.0-or-later.
     - Real-time audio thread safety: NO heap allocations, NO locks/mutexes, NO blocking I/O, NO logging on process(). Use rtrb + atomics to reach the UI thread.
   Parallel Execution & Dependency Tree:
-    - p0 (root) -> p1a | p1b | p1c (parallel) -> p2 (sync) -> p3a | p3b (parallel). See openspec/PLAN.md.
+    - p0 (root) -> p1a | p1b | p1c (parallel) -> p2 -> p2-fixes (tags checkpoint-2) -> p3a | p3b (parallel). See openspec/PLAN.md.
     - Phase 1 agents MUST stay inside their owned files, MUST NOT edit any Cargo.toml / Cargo.lock / lib.rs / types.rs.
     - Manual test steps are labelled [USER] (needs FL Studio / ears) or [AGENT]; every [USER] step has an automated stand-in.
 

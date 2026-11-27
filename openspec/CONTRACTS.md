@@ -235,6 +235,31 @@ See `p2-plugin-integration/design.md` (message flow) and `p3a-host-parameters/de
 - `NotefyPlugin::VST3_CLASS_ID = *b"NotefyNotePlugin"` (exactly 16 bytes ✔), `CLAP_ID = "dev.notefy.notefy"`, `VST3_SUBCATEGORIES = [Vst3SubCategory::Fx, Vst3SubCategory::Analyzer]`, `CLAP_FEATURES = [ClapFeature::AudioEffect, ClapFeature::Analyzer]`, `AUDIO_IO_LAYOUTS = [stereo 2→2, mono 1→1]`, no MIDI, no sidechain, **latency 0**.
 - Default editor size 900×520 logical px, min 480×300.
 - Notefy is an **effect** (insert it on a mixer track in FL Studio, not on a channel-rack generator slot).
+- `pipeline.rs` public surface (p2; frozen for p3a — additive only):
+  ```rust
+  pub const RING_CAPACITY: usize = 256;
+  impl AudioShared {
+      pub fn new(initial_sample_rate: f32) -> Self;
+      pub fn sample_rate(&self) -> f32;
+      pub fn set_sample_rate(&self, sample_rate: f32);
+      pub fn bump_epoch(&self);
+      pub fn epoch(&self) -> u32;
+      pub fn record_drop(&self);
+      pub fn dropped_frames(&self) -> u32;
+  }
+  impl UiPipeline {
+      pub fn new(consumer: rtrb::Consumer<PitchEstimate>, shared: &AudioShared) -> Self;
+      pub fn mark_opened(&mut self);                 // called from every Editor::spawn() build closure
+      pub fn pump(&mut self, shared: &AudioShared);  // epoch/reopen reset, drain, prune, 250 ms stall
+      pub fn snapshot(&mut self) -> VisualizerSnapshot<'_>;
+      pub fn apply_actions(&mut self, actions: UiActions);
+      pub fn config(&self) -> TrackerConfig;         // p3a reads this each UI frame
+      pub fn set_config(&mut self, config: TrackerConfig);
+      pub fn window_sec(&self) -> f32;               // default 10.0
+      pub fn set_window_sec(&mut self, sec: f32);    // clamped 2.0..=30.0
+  }
+  ```
+  `set_config` forwards to `NoteTracker::set_config` and must not split the active note. `p3a` replaces the const `window_sec` default with the parameter value; it must not change these signatures.
 
 ---
 
@@ -255,6 +280,7 @@ Arc<AtomicU32> reset_epoch       (bumped in reset()/initialize()) ─► UI: on 
 - The channel is created in `NotefyPlugin::default()` (`consumer: Option<rtrb::Consumer<PitchEstimate>>` taken via `self.consumer.take()` in `Plugin::editor(&mut self, ...)`, which `nih-plug` queries once at startup).
 - When the editor is closed (`EguiState::is_open() == false`), the audio thread **skips pitch detection** (saves CPU in projects with many instances) and tracks `was_editor_open: bool` so on `false → true` reopen it resets the detector and bumps `reset_epoch`. Additionally, the editor `build` closure (run on every `Editor::spawn()`) marks `just_opened = true` on `UiPipeline` so the first `update` frame discards any stale ring items and resets tracker + history (note: `update` never runs while the window is closed, so do **not** try to detect reopen by polling `is_open()` inside `update`).
 - If no estimate arrived for > 250 ms of wall-clock time (FL Studio "smart disable" stops `process()` on silent effects), the UI calls `tracker.finish()` so no note stays "active" forever.
+- `Plugin::process` delegates to `process_buffer(&mut Buffer)` (p2-fixes seam); it reads `editor_state.is_open()` and calls `process_channels`. `nih_plug`'s `assert_process_allocs` wraps only the host-facing entry point, not unit-test calls, so the in-crate real-time test must wrap the seam in `assert_no_alloc` explicitly — using the **same git source** `nih_plug` pins (`feature/nested-permit-forbid`), never the crates.io copy used by `notefy-dsp`.
 
 ---
 
@@ -271,6 +297,7 @@ Arc<AtomicU32> reset_epoch       (bumped in reset()/initialize()) ─► UI: on 
 | `timeline_window_sec` | 10.0 | 2 … 30 | UI |
 | `accidental_style` | Sharps | Sharps / Flats | tracker + UI |
 | Pitch hop | 256 samples @ 44.1/48 kHz (≈5.3 ms), scaled by `sample_rate/48000` and rounded for other rates | | detector |
+| Short-window accept cutoff | 75 Hz (p2 lowered it from p1a's 110 Hz; below it the long window is used) | — (internal constant) | detector |
 | History | 512 events / 60 s | | history |
 | Ring buffer | 256 `PitchEstimate`s (≈1.4 s) | | plugin |
 

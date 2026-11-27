@@ -1,5 +1,12 @@
 # Tasks
 
+> **Status 2026-11-27: superseded for implementation by `openspec/changes/p2-fixes`.**
+> This change was merged as planning/docs only (PR #7) before `p2`; its implementation tasks never
+> ran and the `process_buffer` design predates p2's analysis wiring. Do not implement it here.
+> `p2-fixes` owns 1.1–1.3 (process seam + passthrough tests), 2.1–2.2 (double-click test,
+> `scripts/check-isolation.ps1`), and 3.2/3.3 (delta wording); 2.3 is covered by its 7.1 isolation
+> run. The boxes below stay unticked as the historical plan; `p1-fixes` is not archived.
+
 ## 1. Passthrough Regression Coverage
 
 - [ ] 1.1 In `crates/notefy-plugin/src/lib.rs`, add `fn process_buffer(&mut self, _buffer: &mut Buffer) -> ProcessStatus` returning `ProcessStatus::Normal`, and make `process()` delegate to it; verify `cargo check -p notefy-plugin` and that the diff touches no other production code.

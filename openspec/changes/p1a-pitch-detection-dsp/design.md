@@ -23,9 +23,9 @@ Runs in parallel with `p1b` and `p1c` after `p0` froze `PitchEstimate` and the `
 | Mode | Window length at 48 kHz | Max lag | Used when |
 | :--- | :--- | :--- | :--- |
 | Short | 2048 samples (~43 ms) | 1024 | always tried first |
-| Long | 8192 samples (~171 ms) | 4096 | short result is unvoiced, **or** short f0 < **110 Hz** (period would have < 4.5 cycles in the short window → unreliable) |
+| Long | 8192 samples (~171 ms) | 4096 | short result is unvoiced, **or** short f0 < **75 Hz** (E2 82.4 Hz has only ~3.5 short-window cycles; the 0.5 short-mode clarity threshold still rejects unreliable frames. p2 lowered this from 110 Hz to meet the ±60 ms start tolerance for E2–A2 — the shipped value wins) |
 
-Windows scale with sample rate: `len = next_pow2(round(sample_rate · 0.0427))` for short and `next_pow2(round(sample_rate · 0.171))` for long (→ 2048/8192 at 44.1 & 48 kHz, 4096/16384 at 88.2–96 kHz). Both windows are the **last N samples of one shared ring buffer** (length = long window). If short mode finds f ≥ 110 Hz with clarity ≥ 0.5, the long mode is skipped (CPU saving). A0 requires ≥ 2 periods: 2 × 1745 = 3490 < 8192 ✓ (period at 27.5 Hz @ 48 kHz = 1745 samples).
+Windows scale with sample rate: `len = next_pow2(round(sample_rate · 0.0427))` for short and `next_pow2(round(sample_rate · 0.171))` for long (→ 2048/8192 at 44.1 & 48 kHz, 4096/16384 at 88.2–96 kHz). Both windows are the **last N samples of one shared ring buffer** (length = long window). If short mode finds f ≥ 75 Hz with clarity ≥ 0.5, the long mode is skipped (CPU saving). A0–D2 still use the long window. A0 requires ≥ 2 periods: 2 × 1745 = 3490 < 8192 ✓ (period at 27.5 Hz @ 48 kHz = 1745 samples).
 - **Hop:** 256 samples at 44.1/48 kHz (≈ 5.3 ms), scaled by `sample_rate / 48000` and rounded otherwise (`CONTRACTS.md §7`). One `PitchEstimate` per hop; the first estimate is emitted once the *short* window is filled, before that nothing is emitted.
 - **Window function:** none for NSDF (the normalisation handles amplitude changes); apply no Hann.
 - **Octave-error guard:** if the chosen τ has a peak at τ/2 with nsdf ≥ 0.85·nsdf(τ), prefer τ/2 only when `frequency(τ/2) ≤ 4200 Hz`; (document the final rule in code comments and keep tests for sawtooth/pluck in all octaves).
