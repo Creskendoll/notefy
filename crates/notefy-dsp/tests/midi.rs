@@ -112,6 +112,34 @@ fn consecutive_notes_emit_note_off_before_note_on_on_same_tick() {
 }
 
 #[test]
+fn simultaneous_chord_exports_all_three_pairs() {
+    let bytes = events_to_midi_bytes(
+        &[note(60, 0.0, 1.0), note(64, 0.0, 1.0), note(67, 0.0, 1.0)],
+        120.0,
+    );
+    let (mut msgs, _) = parse(&bytes);
+    msgs.sort_unstable(); // equal ticks have no guaranteed order
+    assert_eq!(
+        msgs,
+        vec![
+            (0, 0x90, 60),
+            (0, 0x90, 64),
+            (0, 0x90, 67),
+            (960, 0x80, 60),
+            (960, 0x80, 64),
+            (960, 0x80, 67),
+        ]
+    );
+}
+
+#[test]
+fn overlapping_same_pitch_notes_pair_cleanly() {
+    let bytes = events_to_midi_bytes(&[note(60, 0.0, 1.0), note(60, 0.5, 1.5)], 120.0);
+    let (msgs, _) = parse(&bytes);
+    assert_eq!(msgs, vec![(0, 0x90, 60), (1440, 0x80, 60)]);
+}
+
+#[test]
 fn non_finite_and_out_of_range_inputs_are_sanitized() {
     let bytes = events_to_midi_bytes(
         &[
