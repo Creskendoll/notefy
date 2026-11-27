@@ -106,12 +106,15 @@ pub fn create(
     params: Arc<NotefyParams>,
     shared: Arc<AudioShared>,
     consumer: rtrb::Consumer<PitchEstimate>,
+    audition_tx: rtrb::Producer<f32>,
 ) -> Option<Box<dyn Editor>> {
     let egui_state = params.editor_state.clone();
     let drops: DropQueue = Arc::default();
+    let mut pipeline = UiPipeline::new(consumer, &shared);
+    pipeline.set_audition_tx(audition_tx);
     let user_state = EditorUserState {
         ui: NotefyUi::new(),
-        pipeline: Mutex::new(UiPipeline::new(consumer, &shared)),
+        pipeline: Mutex::new(pipeline),
         shared,
         params,
         dialogs: Arc::new(Dialogs::default()),
@@ -166,6 +169,11 @@ pub fn create(
                             ..Default::default()
                         });
                     }
+
+                    if let Some(ev) = actions.audition_note {
+                        pipeline.trigger_audition(ev);
+                    }
+                    pipeline.pump_audition();
 
                     let config = pipeline.config();
                     let noise_gate_db = state.params.noise_gate_db.value();

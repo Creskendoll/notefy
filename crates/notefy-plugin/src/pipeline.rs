@@ -4,11 +4,12 @@
 
 use notefy_dsp::history::NoteHistory;
 use notefy_dsp::tracker::{NoteTracker, TrackerConfig};
-use notefy_dsp::{AccidentalStyle, PitchEstimate};
+use notefy_dsp::{AccidentalStyle, NoteEvent, PitchEstimate};
 use notefy_ui::{UiActions, VisualizerSnapshot};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::audition::AuditionPlayer;
 use crate::clip::{AnalyzedClip, LoadedClip};
 
 pub const RING_CAPACITY: usize = 256;
@@ -86,6 +87,8 @@ pub struct UiPipeline {
     /// Clip loaded via drop/`Open`; live frames are ignored while this is `Some`.
     loaded_clip: Option<LoadedClip>,
     clip_duration_sec: Option<f64>,
+    audition_tx: Option<rtrb::Producer<f32>>,
+    audition_player: AuditionPlayer,
 }
 
 impl UiPipeline {
@@ -105,6 +108,8 @@ impl UiPipeline {
             window_sec: DEFAULT_WINDOW_SEC,
             loaded_clip: None,
             clip_duration_sec: None,
+            audition_tx: None,
+            audition_player: AuditionPlayer::new(),
         }
     }
 
@@ -190,6 +195,29 @@ impl UiPipeline {
     pub fn clear_clip(&mut self) {
         self.loaded_clip = None;
         self.clip_duration_sec = None;
+    }
+
+    /// Hand over the UI half of the audition ring (called once from `editor::create`).
+    pub fn set_audition_tx(&mut self, tx: rtrb::Producer<f32>) {
+        self.audition_tx = Some(tx);
+    }
+
+    /// Render the clicked note: the clip slice when a clip is loaded, else a
+    /// reference tone at the note's pitch.
+    pub fn trigger_audition(&mut self, event: NoteEvent) {
+        self.audition_player.trigger(
+            event,
+            self.loaded_clip.as_ref(),
+            self.sample_rate,
+            self.config.a4_hz,
+        );
+    }
+
+    /// Stream pending audition samples into the audio ring; called once per UI frame.
+    pub fn pump_audition(&mut self) {
+        if let Some(tx) = &mut self.audition_tx {
+            self.audition_player.pump(tx);
+        }
     }
 
     pub fn config(&self) -> TrackerConfig {
