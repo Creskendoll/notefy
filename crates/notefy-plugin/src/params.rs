@@ -127,7 +127,7 @@ impl NotefyParams {
             .with_unit(" ms")
             .with_value_to_string(formatters::v2s_f32_rounded(0)),
             accidental_style: EnumParam::new("Accidentals", accidental_style),
-            sync_transport: BoolParam::new("Sync Transport", true),
+            sync_transport: BoolParam::new("Follow Host", true),
             show_confidence_meter: BoolParam::new("Show Confidence Meter", false),
             max_voices: IntParam::new(
                 "Max Voices",
@@ -155,7 +155,7 @@ impl NotefyParams {
 
     #[cfg(test)]
     pub(crate) fn with_sync_transport(mut self, enabled: bool) -> Self {
-        self.sync_transport = BoolParam::new("Sync Transport", enabled);
+        self.sync_transport = BoolParam::new("Follow Host", enabled);
         self
     }
 
@@ -241,7 +241,7 @@ mod tests {
             .get("sync_transport")
             .expect("missing param id sync_transport");
         unsafe {
-            assert_eq!(sync_ptr.name(), "Sync Transport");
+            assert_eq!(sync_ptr.name(), "Follow Host");
             assert_eq!(sync_ptr.default_plain_value(), 1.0);
         }
         assert!(params.sync_transport.value());
