@@ -279,6 +279,9 @@ Copy this table into the change's final report (one row per check):
 | 2026-11-27 | Windows 10 (dev box) | `p1-fixes-from-main` | M3 real recording | blocked: `[USER]` | optional check, not run |
 | 2026-11-27 | Windows 10 (dev box) | `p1-fixes-from-main` | M4 interaction | pass (agent subset) | `Space`/`L`/`E` mode titles changed; edge-case snapshot stayed alive; mouse interactions covered by unit tests |
 | 2026-11-27 | Windows 10 (dev box) | `p1-fixes-from-main` | M4 scaling 100/200 % | blocked: `[USER]` | needs display-scaling review |
+| 2026-11-27 | Windows 10 (dev box) | `p2-fixes` branch | M0 pre-flight | pass | fmt/clippy/workspace tests/isolation clean; plugin 21 tests (incl. `assert_no_alloc` proofs) |
+| 2026-11-27 | Windows 10 (dev box) | `p2-fixes` branch | M5 automated `--notes` | pass | six events, `count=6`, identical to the p2 reference output |
+| 2026-11-27 | Windows 10 (dev box) | `p2-fixes` branch | M5 standalone `--backend dummy` | pass | window opened, title `Notefy`, no panic |
 | | | | M5 FL Studio pipeline | pass / fail / blocked | live screenshot + buffer/CPU notes |
 | 2026-11-27 | Windows 10 (dev box) | `p1-fixes-from-main` | p1c 3.4 preview screenshot | attached | [preview.png](preview.png) |
 

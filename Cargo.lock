@@ -2247,6 +2247,7 @@ dependencies = [
 name = "notefy-plugin"
 version = "0.1.0"
 dependencies = [
+ "assert_no_alloc 1.1.2 (git+https://github.com/robbert-vdh/rust-assert-no-alloc.git?branch=feature%2Fnested-permit-forbid)",
  "nih_plug",
  "nih_plug_egui",
  "notefy-dsp",
