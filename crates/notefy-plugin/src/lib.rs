@@ -44,15 +44,17 @@ impl Default for NotefyPlugin {
 impl NotefyPlugin {
     /// Called by `process()`. p2 extends the body with analysis; it must only read
     /// `buffer` and never write to it (nih-plug has already copied input to output).
-    fn process_buffer(&mut self, buffer: &mut Buffer) -> ProcessStatus {
+    fn process_buffer(&mut self, buffer: &mut Buffer, host_playing: bool) -> ProcessStatus {
         let is_open = self.params.editor_state.is_open();
-        self.process_channels(buffer.as_slice_immutable(), is_open);
+        self.process_channels(buffer.as_slice_immutable(), is_open, host_playing);
         ProcessStatus::Normal
     }
 
     /// Real-time-safe analysis step: skips when editor is closed, resets on reopen,
     /// and pushes estimates into the bounded ring without modifying samples.
-    fn process_channels(&mut self, channels: &[&mut [f32]], editor_open: bool) {
+    fn process_channels(&mut self, channels: &[&mut [f32]], editor_open: bool, host_playing: bool) {
+        self.shared.set_host_playing(host_playing);
+
         if !editor_open {
             self.was_editor_open = false;
             return;
@@ -62,6 +64,12 @@ impl NotefyPlugin {
             self.was_editor_open = true;
             self.detector.reset();
             self.shared.bump_epoch();
+        }
+
+        // Transport pause only stops new frames: no epoch bump and no history reset, so
+        // resuming continues the same audio timeline with all captured notes intact.
+        if self.params.sync_transport.value() && !host_playing {
+            return;
         }
 
         // Lock-free atomic read once per process() call; never call ParamSetter on audio thread.
@@ -95,7 +103,7 @@ impl NotefyPlugin {
 
     #[cfg(test)]
     pub(crate) fn process_block(&mut self, l: &mut [f32], r: &mut [f32]) {
-        self.process_channels(&[l, r], true);
+        self.process_channels(&[l, r], true, true);
     }
 }
 
@@ -154,9 +162,10 @@ impl Plugin for NotefyPlugin {
         &mut self,
         buffer: &mut Buffer,
         _aux: &mut AuxiliaryBuffers,
-        _context: &mut impl ProcessContext<Self>,
+        context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        self.process_buffer(buffer)
+        let host_playing = context.transport().playing;
+        self.process_buffer(buffer, host_playing)
     }
 }
 
@@ -220,25 +229,125 @@ mod tests {
         let epoch0 = plugin.shared.epoch();
 
         // Editor closed: detector does not run and samples stay bit-identical.
-        plugin.process_channels(&[&mut l, &mut r], false);
+        plugin.process_channels(&[&mut l, &mut r], false, true);
         assert_eq!(plugin.detector.samples_processed(), 0);
         assert_eq!(plugin.shared.epoch(), epoch0);
 
         // Editor opens: epoch bumps once and detector runs.
-        plugin.process_channels(&[&mut l, &mut r], true);
+        plugin.process_channels(&[&mut l, &mut r], true, true);
         assert_eq!(plugin.shared.epoch(), epoch0 + 1);
         assert_eq!(plugin.detector.samples_processed(), 512);
 
         // Staying open does not bump epoch again.
-        plugin.process_channels(&[&mut l, &mut r], true);
+        plugin.process_channels(&[&mut l, &mut r], true, true);
         assert_eq!(plugin.shared.epoch(), epoch0 + 1);
         assert_eq!(plugin.detector.samples_processed(), 1024);
 
         // Close then reopen resets detector and bumps epoch.
-        plugin.process_channels(&[&mut l, &mut r], false);
-        plugin.process_channels(&[&mut l, &mut r], true);
+        plugin.process_channels(&[&mut l, &mut r], false, true);
+        plugin.process_channels(&[&mut l, &mut r], true, true);
         assert_eq!(plugin.shared.epoch(), epoch0 + 2);
         assert_eq!(plugin.detector.samples_processed(), 512);
+    }
+
+    #[test]
+    fn process_channels_pauses_when_sync_transport_and_not_playing() {
+        let mut plugin = NotefyPlugin {
+            params: Arc::new(NotefyParams::default().with_sync_transport()),
+            ..Default::default()
+        };
+        plugin.detector.prepare(48_000.0);
+        let mut l = vec![0.5f32; 512];
+        let mut r = vec![0.5f32; 512];
+        let epoch0 = plugin.shared.epoch();
+
+        // First block after opening while paused: the open still bumps the epoch exactly once,
+        // but no samples reach the detector.
+        plugin.process_channels(&[&mut l, &mut r], true, false);
+        assert_eq!(plugin.shared.epoch(), epoch0 + 1);
+        assert_eq!(plugin.detector.samples_processed(), 0);
+        assert!(!plugin.shared.host_playing());
+
+        // Further paused blocks neither run the detector nor bump the epoch.
+        plugin.process_channels(&[&mut l, &mut r], true, false);
+        assert_eq!(plugin.shared.epoch(), epoch0 + 1);
+        assert_eq!(plugin.detector.samples_processed(), 0);
+
+        // Resuming continues the same epoch; the detector simply starts receiving samples.
+        plugin.process_channels(&[&mut l, &mut r], true, true);
+        assert_eq!(plugin.shared.epoch(), epoch0 + 1);
+        assert_eq!(plugin.detector.samples_processed(), 512);
+        assert!(plugin.shared.host_playing());
+    }
+
+    #[test]
+    fn process_channels_sync_disabled_captures_while_paused() {
+        let mut plugin = NotefyPlugin::default();
+        plugin.detector.prepare(48_000.0);
+        let mut l = vec![0.5f32; 512];
+        let mut r = vec![0.5f32; 512];
+
+        plugin.process_channels(&[&mut l, &mut r], true, false);
+        assert_eq!(plugin.detector.samples_processed(), 512);
+        assert!(!plugin.shared.host_playing());
+    }
+
+    #[test]
+    fn process_channels_resumes_without_clearing_history() {
+        const BLOCK: usize = 512;
+        let sample_rate = 48_000.0f32;
+        let mut plugin = NotefyPlugin {
+            params: Arc::new(NotefyParams::default().with_sync_transport()),
+            ..Default::default()
+        };
+        plugin.prepare_detector(sample_rate);
+        let mut l = vec![0.0f32; BLOCK];
+        let mut r = vec![0.0f32; BLOCK];
+
+        // First open bumps the epoch once; consume that block's ring items with a pump so the
+        // pipeline starts from the same epoch the following blocks use.
+        plugin.process_channels(&[&mut l, &mut r], true, true);
+        let mut pipe = UiPipeline::new(plugin.consumer.take().unwrap(), &plugin.shared);
+        pipe.pump(&plugin.shared);
+        let mut sample_idx = BLOCK;
+
+        // Play about 500 ms of a 440 Hz tone while the host is playing.
+        let mut push_blocks = |plugin: &mut NotefyPlugin, playing: bool, blocks: usize| {
+            for _ in 0..blocks {
+                for i in 0..BLOCK {
+                    let t = (sample_idx + i) as f32 / sample_rate;
+                    l[i] = 0.6 * (std::f32::consts::TAU * 440.0 * t).sin();
+                    r[i] = l[i];
+                }
+                plugin.process_channels(&[&mut l, &mut r], true, playing);
+                sample_idx += BLOCK;
+            }
+        };
+        push_blocks(&mut plugin, true, 47);
+        pipe.pump(&plugin.shared);
+
+        let epoch = plugin.shared.epoch();
+        let events_before = pipe.snapshot().events.len();
+        let now_before = pipe.snapshot().now_sec;
+        assert!(events_before > 0, "expected a note before pausing");
+
+        // Pause: capture stops, audio time stops, but epoch and history are untouched.
+        push_blocks(&mut plugin, false, 20);
+        pipe.pump(&plugin.shared);
+        let epoch_after_pause = plugin.shared.epoch();
+        let snap = pipe.snapshot();
+        assert_eq!(epoch_after_pause, epoch);
+        assert_eq!(snap.now_sec, now_before);
+        assert_eq!(snap.events.len(), events_before);
+
+        // Resume: no epoch bump, the earlier note is still on the board.
+        push_blocks(&mut plugin, true, 20);
+        pipe.pump(&plugin.shared);
+        let snap = pipe.snapshot();
+        assert_eq!(plugin.shared.epoch(), epoch_after_pause);
+        assert!(snap.events.len() >= events_before);
+        assert_eq!(snap.events[0].midi, 69);
+        assert!(snap.now_sec > now_before);
     }
 
     #[test]
@@ -259,6 +368,7 @@ mod tests {
         let mut received = 0usize;
         let mut sample_idx = 0usize;
         let mut passthrough_mismatch = false;
+        let mut last_playing = true;
         // Preallocated; wrap the whole block loop so any allocation (in nih_plug's
         // installed global allocator) aborts here in debug builds.
         assert_no_alloc(|| {
@@ -279,7 +389,9 @@ mod tests {
                     orig_r[i] = r[i];
                 }
 
-                plugin.process_block(&mut l[..n], &mut r[..n]);
+                // Toggle the host transport every 0.5 s; sync is off, so capture keeps running.
+                last_playing = (sample_idx / 24_000).is_multiple_of(2);
+                plugin.process_channels(&[&mut l[..n], &mut r[..n]], true, last_playing);
 
                 // Audio output must stay bit-identical to input.
                 for i in 0..n {
@@ -302,6 +414,7 @@ mod tests {
 
         assert!(!passthrough_mismatch, "processed audio differs from input");
         assert!(received > 1000, "expected >1000 estimates, got {received}");
+        assert_eq!(plugin.shared.host_playing(), last_playing);
         assert!(
             plugin.shared.dropped_frames() > 0,
             "expected ring overflow drop count when consumer stops draining"
@@ -314,10 +427,28 @@ mod tests {
         let mut channels: Vec<Vec<f32>> = vec![vec![0.3; 512], vec![0.3; 512]];
         let mut buffer = buffer_from(&mut channels);
 
-        let status = assert_no_alloc(|| plugin.process_buffer(&mut buffer));
+        let status = assert_no_alloc(|| plugin.process_buffer(&mut buffer, true));
 
         assert_eq!(status, ProcessStatus::Normal);
         assert_eq!(plugin.detector.samples_processed(), 0);
+    }
+
+    #[test]
+    fn paused_sync_process_allocates_nothing() {
+        let mut plugin = NotefyPlugin {
+            params: Arc::new(NotefyParams::default().with_sync_transport()),
+            ..Default::default()
+        };
+        plugin.prepare_detector(48_000.0);
+        let mut channels: Vec<Vec<f32>> = vec![vec![0.3; 512], vec![0.3; 512]];
+        let mut buffer = buffer_from(&mut channels);
+
+        // Goes through the same `process_buffer` seam as `Plugin::process`, with the host stopped.
+        let status = assert_no_alloc(|| plugin.process_buffer(&mut buffer, false));
+
+        assert_eq!(status, ProcessStatus::Normal);
+        assert_eq!(plugin.detector.samples_processed(), 0);
+        assert!(!plugin.shared.host_playing());
     }
 
     #[test]
@@ -391,7 +522,10 @@ mod tests {
             .collect();
         let mut plugin = NotefyPlugin::default();
         let mut buffer = buffer_from(channels);
-        assert_eq!(plugin.process_buffer(&mut buffer), ProcessStatus::Normal);
+        assert_eq!(
+            plugin.process_buffer(&mut buffer, true),
+            ProcessStatus::Normal
+        );
         drop(buffer);
 
         for (channel, expected_bits) in channels.iter().zip(expected) {
@@ -421,7 +555,10 @@ mod tests {
         let mut plugin = NotefyPlugin::default();
         let mut buffer = buffer_from(&mut channels);
         assert!(buffer.is_empty());
-        assert_eq!(plugin.process_buffer(&mut buffer), ProcessStatus::Normal);
+        assert_eq!(
+            plugin.process_buffer(&mut buffer, true),
+            ProcessStatus::Normal
+        );
         assert!(buffer.is_empty());
     }
 
