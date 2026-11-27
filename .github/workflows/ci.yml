@@ -7,6 +7,10 @@ on:
       - 'openspec/**'
       - '**/*.md'
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -14,6 +18,7 @@ jobs:
   check:
     name: Check & Test (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -42,6 +47,7 @@ jobs:
   bundle-windows:
     name: Bundle (Windows)
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
