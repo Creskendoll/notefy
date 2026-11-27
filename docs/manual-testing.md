@@ -1,0 +1,247 @@
+# Notefy — Manual Testing Runbook
+
+This is the single source of truth for manual checks on the Windows development machine.
+Use it before archiving `p0`, `p1a`, `p1b`, `p1c`/`p1-fixes`, and after any change that
+touches the plugin wrapper, the UI or the installer instructions.
+
+- `[AGENT]` checks need a terminal and a display; an agent can run them.
+- `[USER]` checks need FL Studio, ears, or a real instrument; only the user can sign them off.
+- Every `[USER]` check has an automated stand-in so the agent can still gate on something.
+
+Record every result in the [results table](#results). A check is only "passed" when the
+expected result was observed and evidence was attached.
+
+---
+
+## M0 — Pre-flight (automated gate) — `[AGENT]`
+
+Run from the repository root before touching a DAW. All five must pass.
+
+```powershell
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+powershell -ExecutionPolicy Bypass -File scripts/check-isolation.ps1
+cargo test -p notefy-dsp --release -- --ignored --nocapture
+```
+
+Expected:
+
+| Command | Expect |
+| :--- | :--- |
+| `cargo fmt --check` | exits 0, no output |
+| `cargo clippy …` | exits 0, no warnings |
+| `cargo test --workspace` | `0 failed`; the ignored `perf_budget` is the only ignored test |
+| `scripts/check-isolation.ps1` | `crate isolation OK (egui 0.31.1 only)` |
+| `perf_budget` | prints `…x real-time`, exits 0; must be under `0.5 s` for 10 s of A0 |
+
+> The `bash` on `PATH` is WSL on this machine and WSL has no distribution installed, so
+> `bash scripts/check-isolation.sh` fails. Use the PowerShell wrapper (it locates Git for
+> Windows). On Linux CI the `.sh` is still the entry point.
+>
+> Until `p1-fixes` adds the wrapper, run the same check with Git Bash directly:
+> `& "C:\Program Files\Git\bin\bash.exe" scripts/check-isolation.sh`.
+
+If any command fails: stop. Manual checks are not meaningful on a red build.
+
+---
+
+## M1 — FL Studio plugin acceptance — `[USER]`
+
+Source task: `p0-bootstrap-and-contracts` 4.3.
+
+### Build and install
+
+```powershell
+cargo xtask bundle notefy-plugin --release
+```
+
+Expected: `target\bundled\Notefy.vst3` (a folder) and `target\bundled\Notefy.clap` exist.
+
+Copy the **whole** `Notefy.vst3` folder to the system VST3 directory:
+
+```text
+C:\Program Files\Common Files\VST3\Notefy.vst3
+```
+
+In FL Studio:
+
+1. Open **Options → Manage plugins → Plugin Manager**.
+2. Make sure the standard VST3 folder is in the search paths, then click **Find more plugins**
+   (or **Scan for plugins**). `Notefy` should appear under **Installed → Effects**.
+3. Put a instrument loop on a mixer track, then add **Notefy** to an **insert slot** of that
+   mixer track.
+
+### Check A — transparent audio
+
+- Play the loudest part of the track with Notefy inserted and bypassed (FL plugin wrapper
+  power button). The level meters must be identical and the sound unchanged.
+- Optional null test: route the same source into two mixer inserts, insert Notefy on one, leave
+  the other empty, invert the phase on one insert and set both faders to 0 dB. The master meter
+  must read silence (or only converter noise). Anything audible is a bug.
+
+Expected: Notefy is a transparent effect in p0/p1 — no gain change, no latency, no colouring.
+
+### Check B — window
+
+1. Click the plugin slot to open the editor.
+2. Expected default size: **900 × 520**.
+3. Drag the window smaller; it must stop at **480 × 300** and must not glitch or overlap.
+4. Resize larger, then close and reopen the editor **five times in a row**.
+5. Expected: the host does not crash, the window reopens, and the last size is restored
+   (the size is persisted through `EguiState`).
+
+Leave the project playing while you resize/close/reopen so audio keeps flowing.
+
+---
+
+## M2 — Standalone and preview smoke test — `[AGENT]`
+
+Source tasks: `p0` 4.1 and 4.2; preview part of `p1c` 3.4.
+
+```powershell
+cargo run -p notefy-plugin -- --help
+cargo run -p notefy-plugin -- --backend dummy
+cargo run -p notefy-plugin -- --backend wasapi
+cargo run -p notefy-ui --example preview --release
+```
+
+Expected:
+
+- `--help` lists `auto`, `jack`, `wasapi`, `dummy` (Windows backend set for the pinned nih-plug).
+- `--backend dummy` opens the plugin editor without audio; the window opens, resizes and closes.
+- `--backend wasapi` opens with the default audio device; audio plays through the standalone.
+- The preview opens at 900 × 520 and stays alive (no panic) while it renders the scripted melody.
+
+If no display is available, mark M2 "blocked: no display" and leave it to the user; do not
+fabricate a pass.
+
+---
+
+## M3 — Pitch-detection CLI — `[AGENT]` + `[USER]`
+
+Source task: `p1a` 4.3.
+
+### Synthetic files (deterministic, repeatable)
+
+```powershell
+$tmp = "$env:TEMP\notefy-manual"; New-Item -ItemType Directory -Force $tmp | Out-Null
+
+cargo run -p notefy-dsp --example gen_test_wav -- --kind pluck --freq 82.41  --dur 2 --rate 48000 --out "$tmp\e2.wav"
+cargo run -p notefy-dsp --example gen_test_wav -- --kind piano --freq 27.5   --dur 2 --rate 48000 --out "$tmp\a0.wav"
+cargo run -p notefy-dsp --example gen_test_wav -- --kind saw   --freq 440    --dur 2 --rate 48000 --out "$tmp\a4.wav"
+cargo run -p notefy-dsp --example gen_test_wav -- --kind sine  --freq 2093   --dur 2 --rate 48000 --out "$tmp\c7.wav"
+
+cargo run -p notefy-dsp --example analyze_wav -- "$tmp\e2.wav"
+cargo run -p notefy-dsp --example analyze_wav -- "$tmp\a0.wav"
+cargo run -p notefy-dsp --example analyze_wav -- "$tmp\a4.wav"
+cargo run -p notefy-dsp --example analyze_wav -- "$tmp\c7.wav"
+```
+
+Expected summary lines (median within **±5 cents** of the true frequency):
+
+| File | Expected `median_freq_hz` |
+| :--- | :--- |
+| `e2.wav` (pluck, 82.41 Hz) | 82.41 |
+| `a0.wav` (piano, 27.5 Hz) | 27.50 |
+| `a4.wav` (saw, 440 Hz) | 440.00 |
+| `c7.wav` (sine, 2093 Hz) | 2093.00 |
+
+Also check:
+
+- Each output starts with `time_sec,freq_hz,confidence,rms_db,voiced`.
+- Running `gen_test_wav` twice produces **byte-identical** files.
+- `analyze_wav missing.wav` prints a readable error and exits with code **2**
+  (`$LASTEXITCODE` in PowerShell).
+
+### Real recording — `[USER]`
+
+1. Export a short solo recording of your instrument (16/24-bit int or 32-bit float WAV,
+   mono or stereo) or use an existing file.
+2. Run `cargo run -p notefy-dsp --example analyze_wav -- <file.wav>`.
+3. Compare the printed median frequency with a tuner app playing the same sustained note.
+4. A clean sustained note should agree within ±5 cents; a whole melody is expected to be a
+   median, so judge whether the displayed note names are plausible.
+
+This task is **optional** in `p1a`; if you skip it, say so explicitly and drop the task.
+
+---
+
+## M4 — Visualizer preview interaction — `[AGENT]` + `[USER]`
+
+Source tasks: `p1c` 3.4 (interaction) and 3.5 (scaling/aesthetics).
+
+```powershell
+cargo run -p notefy-ui --example preview --release
+```
+
+The preview loops a 16 s melody (walking line, vibrato note, legato run, rest, A0 and C7).
+
+### Interaction checklist — `[AGENT]`
+
+| Step | Expected |
+| :--- | :--- |
+| Watch for 30 s | Timeline scrolls smoothly, playhead at the right edge, no flicker |
+| Click **Freeze** | Timeline stops at the current `now`; HUD keeps showing the live note; button is highlighted |
+| Click **Freeze** again | Timeline resumes live scrolling |
+| Click **Clear** | Completed blocks disappear once; the active block stays; next frame the button does nothing |
+| Click **`#` / `b`** | Label spelling flips (C#/Db) everywhere, including gutter and HUD; active note is not split |
+| Hover a block | Tooltip shows label, relative start/end, duration in ms, signed cents, confidence % |
+| Mouse wheel over the timeline | Pitch range scrolls and auto-framing stops; range stays inside A0–C8 |
+| Double-click the timeline | Auto-framing resumes and the range animates back |
+| Resize to 480 × 300 | HUD and timeline remain readable, no panic, no clipping of the controls |
+| Press `Space` | Active note closes and new notes stop; press again to resume |
+| Press `L` | Long sustained note is held; press again to resume |
+| Press `E` | Hostile snapshot (NaN/inf, end < start, out-of-range MIDI, 100k events) renders without panic |
+
+### Scaling and aesthetics — `[USER]`
+
+1. Set Windows display scaling to **100 %**, open the preview, and judge readability.
+2. Set scaling to **200 %**, reopen, and judge readability (no clipped labels, no giant HUD).
+3. Send colour/size tweaks before `p2` if anything looks wrong. Aesthetic judgement is
+   explicitly the user's call.
+
+---
+
+## Results
+
+Copy this table into the change's final report (one row per check):
+
+| Date | Machine / OS | Build (commit/tag) | Check | Result | Evidence |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| YYYY-MM-DD | Windows 11 (dev box) | `main @ abc1234` | M0 pre-flight | pass | `cargo test` log |
+| | | | M1 FL Studio | pass / fail / blocked | screenshot + master meter |
+| | | | M2 standalone/preview | pass / fail / blocked | window screenshot |
+| | | | M3 synthetic WAVs | pass / fail | four summary lines |
+| | | | M3 real recording | pass / fail / skipped | tuner comparison |
+| | | | M4 interaction | pass / fail / blocked | notes per row |
+| | | | M4 scaling 100/200 % | pass / fail | screenshots |
+| | | | p1c 3.4 preview screenshot | attached / no display | |
+
+## Reporting a failure
+
+Include, in this order:
+
+1. Check ID (M0–M4) and the exact step that failed.
+2. Build: `git rev-parse --short HEAD`, `cargo --version`, `rustc --version`, and whether the
+   bundle was rebuilt after the last source change.
+3. Host details for M1: FL Studio version, plugin format (VST3), sample rate, buffer size, and
+   whether the project was playing.
+4. Expected vs actual, with the log line or screenshot.
+5. Reproduction steps, including the WAV file or a tiny project if relevant.
+
+Open a new OpenSpec change for a failure; do **not** tick the failed source task and do **not**
+"fix" it silently inside a docs-only change.
+
+## Common pitfalls
+
+- **`bash` opens WSL instead of the script.** Use `scripts/check-isolation.ps1`, or call
+  `"C:\Program Files\Git\bin\bash.exe" scripts/check-isolation.sh`.
+- **Plugin missing in FL Studio.** Make sure the whole `Notefy.vst3` folder was copied, not the
+  inner `.vst3` binary; rescan in the Plugin Manager and restart FL Studio if the cache is stale.
+- **First build is slow.** The pinned nih-plug / eframe dependencies take several minutes on a
+  cold target directory; do not interpret the delay as a hang.
+- **A stale bundle.** FL Studio loads the file from `C:\Program Files\Common Files\VST3`. After a
+  rebuild, close the project/editor and copy the bundle again — `target\bundled` is not what the
+  host loads.
+- **No display.** M2/M4 cannot be faked. Mark them blocked and hand them to the user.
