@@ -121,6 +121,25 @@ impl NoteHistory {
         }
     }
 
+    /// Truncates history for punch-in recording: drops events starting at or after
+    /// `time_sec` and trims an event spanning `time_sec` to end there (inactive).
+    /// Non-finite input is a no-op; negative input clamps to `0.0`.
+    pub fn truncate_from(&mut self, time_sec: f64) {
+        if !time_sec.is_finite() {
+            return;
+        }
+        let t = time_sec.max(0.0);
+        while self.events.back().is_some_and(|ev| ev.start_sec >= t) {
+            self.events.pop_back();
+        }
+        if let Some(last) = self.events.back_mut() {
+            if last.is_active || last.end_sec > t {
+                last.end_sec = t.max(last.start_sec);
+                last.is_active = false;
+            }
+        }
+    }
+
     /// Drops completed events only; keeps the active one.
     pub fn clear(&mut self) {
         self.events.retain(|ev| ev.is_active);
@@ -333,6 +352,76 @@ mod tests {
         assert!(h.is_empty()); // reset drops everything incl. active
         assert_eq!(h.len(), 0);
         assert!(h.active().is_none());
+    }
+
+    #[test]
+    fn truncate_from_drops_later_and_trims_spanning_event() {
+        let mut h = NoteHistory::new_permanent();
+        h.begin_event(mk_event(1, 0.0, 1.0));
+        h.close_active(1.0);
+        h.begin_event(mk_event(2, 1.5, 3.0));
+        h.close_active(3.0);
+        h.begin_event(mk_event(3, 3.5, 4.5));
+        h.close_active(4.5);
+
+        h.truncate_from(2.0);
+
+        let evs = h.events();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].id, 1);
+        assert_eq!(evs[0].end_sec, 1.0);
+        assert!(!evs[0].is_active);
+        assert_eq!(evs[1].id, 2);
+        assert_eq!(evs[1].end_sec, 2.0);
+        assert!(!evs[1].is_active);
+        assert!(h.active().is_none());
+    }
+
+    #[test]
+    fn truncate_from_closes_active_event() {
+        let mut h = NoteHistory::new_permanent();
+        h.begin_event(mk_event(1, 1.0, 1.0));
+        h.update_active(5.0, 0.0, 0.9);
+
+        h.truncate_from(2.0);
+
+        let evs = h.events();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].end_sec, 2.0);
+        assert!(!evs[0].is_active);
+        assert!(h.active().is_none());
+    }
+
+    #[test]
+    fn truncate_from_zero_and_negative_clears_all() {
+        for t in [0.0, -5.0] {
+            let mut h = NoteHistory::new_permanent();
+            for i in 1..=5u64 {
+                let start = i as f64;
+                h.begin_event(mk_event(i, start, start + 0.5));
+                h.close_active(start + 0.5);
+            }
+
+            h.truncate_from(t);
+
+            assert!(h.is_empty(), "truncate_from({t}) must clear all events");
+        }
+    }
+
+    #[test]
+    fn truncate_from_nan_is_noop() {
+        let mut h = NoteHistory::new_permanent();
+        h.begin_event(mk_event(1, 1.0, 2.0));
+        h.close_active(2.0);
+        h.begin_event(mk_event(2, 3.0, 4.0));
+        h.close_active(4.0);
+
+        h.truncate_from(f64::NAN);
+
+        let evs = h.events();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].end_sec, 2.0);
+        assert_eq!(evs[1].end_sec, 4.0);
     }
 
     #[test]
