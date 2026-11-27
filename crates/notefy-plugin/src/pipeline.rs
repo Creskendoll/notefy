@@ -84,9 +84,16 @@ pub struct UiPipeline {
     last_rx: Instant,
     config: TrackerConfig,
     window_sec: f32,
+    /// Current timeline position; recorded frames are anchored to it.
+    playhead_sec: f64,
+    /// Playhead when the current recording segment received its first frame.
+    record_anchor_playhead_sec: f64,
+    /// Raw `timestamp_samples` of that first frame; `None` between segments.
+    record_anchor_raw_samples: Option<u64>,
+    /// Set by `seek_to`; the next incoming frame truncates notes at the playhead.
+    pending_punch_in: bool,
     /// Clip loaded via drop/`Open`; live frames are ignored while this is `Some`.
     loaded_clip: Option<LoadedClip>,
-    clip_duration_sec: Option<f64>,
     audition_tx: Option<rtrb::Producer<f32>>,
     audition_player: AuditionPlayer,
 }
@@ -106,8 +113,11 @@ impl UiPipeline {
             last_rx: Instant::now(),
             config,
             window_sec: DEFAULT_WINDOW_SEC,
+            playhead_sec: 0.0,
+            record_anchor_playhead_sec: 0.0,
+            record_anchor_raw_samples: None,
+            pending_punch_in: false,
             loaded_clip: None,
-            clip_duration_sec: None,
             audition_tx: None,
             audition_player: AuditionPlayer::new(),
         }
@@ -126,11 +136,13 @@ impl UiPipeline {
     pub(crate) fn pump_at(&mut self, shared: &AudioShared, now: Instant) {
         let epoch = shared.epoch();
         if epoch != self.epoch_seen || std::mem::take(&mut self.just_opened) {
+            // Mute/bypass/reopen: drop stale frames and close the active note, but keep
+            // recorded notes and the playhead. The next segment re-anchors here.
             while self.consumer.pop().is_ok() {}
+            self.tracker.finish(&mut self.history);
             self.sample_rate = shared.sample_rate();
             self.tracker.set_sample_rate(self.sample_rate);
-            self.history.reset();
-            self.clear_clip();
+            self.record_anchor_raw_samples = None;
             self.current_pitch = None;
             self.epoch_seen = epoch;
             self.last_rx = now;
@@ -146,17 +158,42 @@ impl UiPipeline {
         }
 
         while let Ok(est) = self.consumer.pop() {
-            self.tracker.process(&est, &mut self.history);
+            if std::mem::take(&mut self.pending_punch_in) {
+                self.history.truncate_from(self.playhead_sec);
+            }
+            if self.record_anchor_raw_samples.is_none() {
+                self.record_anchor_raw_samples = Some(est.timestamp_samples);
+                self.record_anchor_playhead_sec = self.playhead_sec;
+            }
+            let remapped = self.remap(est);
+            self.tracker.process(&remapped, &mut self.history);
             self.current_pitch = est.is_voiced.then_some(est);
+            self.playhead_sec = self.tracker.now_sec().max(self.playhead_sec);
             self.last_rx = now;
         }
         self.history.prune(self.tracker.now_sec());
 
-        if now.saturating_duration_since(self.last_rx) > STALL_TIMEOUT
-            && (self.tracker.active_note().is_some() || self.current_pitch.is_some())
-        {
-            self.tracker.finish(&mut self.history);
-            self.current_pitch = None;
+        if now.saturating_duration_since(self.last_rx) > STALL_TIMEOUT {
+            if self.tracker.active_note().is_some() || self.current_pitch.is_some() {
+                self.tracker.finish(&mut self.history);
+                self.current_pitch = None;
+            }
+            // Playback resumes relative to the playhead, not the detector's raw clock.
+            self.record_anchor_raw_samples = None;
+        }
+    }
+
+    /// Map a detector timestamp onto the timeline, anchored at the current segment start.
+    fn remap(&self, est: PitchEstimate) -> PitchEstimate {
+        let anchor = self
+            .record_anchor_raw_samples
+            .unwrap_or(est.timestamp_samples);
+        let delta = est.timestamp_samples.saturating_sub(anchor);
+        let sr = self.sample_rate.max(1.0) as f64;
+        let timeline_sec = self.record_anchor_playhead_sec + delta as f64 / sr;
+        PitchEstimate {
+            timestamp_samples: (timeline_sec * sr).round().max(0.0) as u64,
+            ..est
         }
     }
 
@@ -165,7 +202,7 @@ impl UiPipeline {
             current_pitch: self.current_pitch,
             active_note: self.tracker.active_note(),
             events: self.history.events(),
-            now_sec: self.clip_duration_sec.unwrap_or(self.tracker.now_sec()),
+            now_sec: self.playhead_sec,
             sample_rate: self.sample_rate,
             accidental_style: self.config.accidental_style,
             window_sec: self.window_sec,
@@ -184,7 +221,23 @@ impl UiPipeline {
             self.history.close_active(end_sec);
         }
         self.loaded_clip = Some(analyzed.clip);
-        self.clip_duration_sec = Some(analyzed.duration_sec);
+        self.playhead_sec = 0.0;
+        self.record_anchor_raw_samples = None;
+        self.pending_punch_in = false;
+    }
+
+    /// Move the playhead without erasing notes; the next incoming frame punches in:
+    /// notes at or after the target are truncated and recording starts there.
+    pub fn seek_to(&mut self, target_sec: f64) {
+        if !target_sec.is_finite() {
+            return;
+        }
+        self.tracker.finish(&mut self.history);
+        self.tracker.reset();
+        self.current_pitch = None;
+        self.playhead_sec = target_sec.max(0.0);
+        self.record_anchor_raw_samples = None;
+        self.pending_punch_in = true;
     }
 
     pub fn loaded_clip(&self) -> Option<&LoadedClip> {
@@ -194,7 +247,6 @@ impl UiPipeline {
     /// Drop the loaded clip so live detection resumes at the current board.
     pub fn clear_clip(&mut self) {
         self.loaded_clip = None;
-        self.clip_duration_sec = None;
     }
 
     /// Hand over the UI half of the audition ring (called once from `editor::create`).
@@ -244,8 +296,12 @@ impl UiPipeline {
 
     pub fn apply_actions(&mut self, actions: UiActions) {
         if actions.clear_history {
-            self.history.clear();
+            self.history.reset();
+            self.tracker.reset();
             self.clear_clip();
+            self.playhead_sec = 0.0;
+            self.record_anchor_raw_samples = None;
+            self.pending_punch_in = false;
         }
         if actions.toggle_accidental_style {
             self.config.accidental_style = match self.config.accidental_style {
@@ -308,6 +364,7 @@ mod tests {
         pipe.pump_at(&shared, t0);
         assert!(pipe.snapshot().active_note.is_some());
         assert_eq!(pipe.snapshot().events.len(), 1);
+        let playhead = pipe.snapshot().now_sec;
 
         // Simulate host re-init at 96 kHz + epoch bump, with a leftover stale frame in the ring.
         prod.push(voiced(69, 21)).unwrap();
@@ -319,9 +376,12 @@ mod tests {
         assert_eq!(snap.sample_rate, 96_000.0);
         assert!(snap.active_note.is_none());
         assert!(snap.current_pitch.is_none());
-        assert!(snap.events.is_empty());
+        // The active note is closed, the recorded notes and playhead survive.
+        assert_eq!(snap.events.len(), 1);
+        assert!(!snap.events[0].is_active);
+        assert_eq!(snap.now_sec, playhead);
 
-        // New epoch frames starting from sample 0 work cleanly.
+        // New epoch frames (timestamps restart at 0) continue from the playhead.
         for i in 1..=30 {
             prod.push(PitchEstimate {
                 frequency_hz: 440.0,
@@ -335,17 +395,20 @@ mod tests {
         pipe.pump_at(&shared, t0 + Duration::from_millis(32));
         let snap = pipe.snapshot();
         assert_eq!(snap.active_note.map(|n| n.midi), Some(69));
-        assert_eq!(snap.events.len(), 1);
+        assert_eq!(snap.events.len(), 2);
+        assert!(snap.events[1].start_sec >= playhead);
+        assert!(snap.now_sec > playhead);
     }
 
     #[test]
-    fn reopen_discards_stale_frames() {
+    fn mute_reset_and_reopen_preserve_recorded_notes() {
         let (mut prod, shared, mut pipe) = make_pipeline();
         let t0 = Instant::now();
 
         push_note(&mut prod, 60, 1, 20);
         pipe.pump_at(&shared, t0);
         assert_eq!(pipe.snapshot().events.len(), 1);
+        let playhead = pipe.snapshot().now_sec;
 
         // Editor closes and reopens (`build` calls `mark_opened`), with stale items queued.
         push_note(&mut prod, 64, 21, 15);
@@ -353,9 +416,123 @@ mod tests {
         pipe.pump_at(&shared, t0 + Duration::from_millis(50));
 
         let snap = pipe.snapshot();
-        assert!(snap.events.is_empty());
+        assert_eq!(snap.events.len(), 1, "reopen must not wipe recorded notes");
+        assert_eq!(snap.events[0].midi, 60);
         assert!(snap.active_note.is_none());
         assert!(snap.current_pitch.is_none());
+        assert_eq!(snap.now_sec, playhead);
+
+        // Playback after reopening records from the playhead, not the stale frames.
+        push_note(&mut prod, 64, 100, 20);
+        pipe.pump_at(&shared, t0 + Duration::from_millis(66));
+        let snap = pipe.snapshot();
+        assert_eq!(snap.events.len(), 2);
+        assert_eq!(snap.events[1].midi, 64);
+        assert!(snap.events[1].start_sec >= playhead);
+    }
+
+    #[test]
+    fn recording_starts_at_zero_even_after_idle_or_reset() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let t0 = Instant::now();
+
+        // Detector timestamps already advanced 5 s into silence before playback starts.
+        let idle_frames = (SR as u64 * 5) / HOP;
+        push_note(&mut prod, 69, idle_frames, 20);
+        pipe.pump_at(&shared, t0);
+
+        let snap = pipe.snapshot();
+        assert_eq!(snap.events.len(), 1);
+        assert!(
+            snap.events[0].start_sec < 0.15,
+            "note started at {}",
+            snap.events[0].start_sec
+        );
+        assert!(snap.now_sec > 0.0 && snap.now_sec < 1.0);
+
+        // Clear + reset to 0 s, then playback after an epoch bump starts at 0 s again.
+        pipe.apply_actions(UiActions {
+            clear_history: true,
+            ..Default::default()
+        });
+        shared.bump_epoch();
+        pipe.pump_at(&shared, t0 + Duration::from_millis(10));
+        push_note(&mut prod, 69, 21, 20);
+        pipe.pump_at(&shared, t0 + Duration::from_millis(16));
+        let snap = pipe.snapshot();
+        assert_eq!(snap.events.len(), 1);
+        assert!(
+            snap.events[0].start_sec < 0.15,
+            "post-reset note started at {}",
+            snap.events[0].start_sec
+        );
+    }
+
+    fn recorded_notes_pipe() -> (rtrb::Producer<PitchEstimate>, AudioShared, UiPipeline) {
+        let (prod, shared, mut pipe) = make_pipeline();
+
+        // C4 [0.0, 2.0], E4 [3.0, 5.0] as if recorded earlier; playhead at 5.0.
+        for ev in [
+            NoteEvent {
+                id: 1,
+                midi: 60,
+                start_sec: 0.0,
+                end_sec: 2.0,
+                avg_cents: 0.0,
+                confidence: 0.9,
+                is_active: true,
+            },
+            NoteEvent {
+                id: 2,
+                midi: 64,
+                start_sec: 3.0,
+                end_sec: 5.0,
+                avg_cents: 0.0,
+                confidence: 0.9,
+                is_active: true,
+            },
+        ] {
+            pipe.history.begin_event(ev);
+            let end = ev.end_sec;
+            pipe.history.close_active(end);
+        }
+        pipe.playhead_sec = 5.0;
+        (prod, shared, pipe)
+    }
+
+    #[test]
+    fn seek_to_moves_playhead_without_erasing_until_playback() {
+        let (_prod, _shared, mut pipe) = recorded_notes_pipe();
+
+        pipe.seek_to(1.5);
+
+        let snap = pipe.snapshot();
+        assert_eq!(snap.now_sec, 1.5);
+        assert_eq!(snap.events.len(), 2, "seek alone must not erase notes");
+        assert_eq!(snap.events[0].midi, 60);
+        assert_eq!(snap.events[1].midi, 64);
+    }
+
+    #[test]
+    fn seek_to_and_record_punches_in_at_target_time() {
+        let (mut prod, shared, mut pipe) = recorded_notes_pipe();
+        let t0 = Instant::now();
+        pipe.seek_to(1.5);
+
+        push_note(&mut prod, 69, 1000, 20);
+        pipe.pump_at(&shared, t0);
+
+        let snap = pipe.snapshot();
+        assert_eq!(
+            snap.events.len(),
+            2,
+            "C4 remains trimmed, E4 is gone, A4 added"
+        );
+        assert_eq!(snap.events[0].midi, 60);
+        assert!((snap.events[0].end_sec - 1.5).abs() < 1e-9);
+        assert_eq!(snap.events[1].midi, 69);
+        assert!((snap.events[1].start_sec - 1.5).abs() < 0.05);
+        assert!(snap.now_sec > 1.5);
     }
 
     #[test]
@@ -437,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_history_keeps_active_note() {
+    fn clear_history_resets_board_and_playhead() {
         let (mut prod, shared, mut pipe) = make_pipeline();
         let t0 = Instant::now();
 
@@ -457,9 +634,9 @@ mod tests {
         });
 
         let snap = pipe.snapshot();
-        assert_eq!(snap.events.len(), 1);
-        assert_eq!(snap.events[0].midi, 64);
-        assert!(snap.events[0].is_active);
+        assert!(snap.events.is_empty());
+        assert!(snap.active_note.is_none());
+        assert_eq!(snap.now_sec, 0.0, "next take starts at 0 s");
     }
 
     fn analyzed_a4_clip() -> AnalyzedClip {
@@ -496,7 +673,7 @@ mod tests {
         assert_eq!(snap.events.len(), 1, "previous C4 must be cleared");
         assert_eq!(snap.events[0].midi, 69);
         assert!(!snap.events[0].is_active);
-        assert_eq!(snap.now_sec, 1.0);
+        assert_eq!(snap.now_sec, 0.0, "playhead starts at the clip's beginning");
         assert_eq!(
             pipe.loaded_clip().map(|c| c.name.as_str()),
             Some("clip.wav")
@@ -509,7 +686,7 @@ mod tests {
         assert_eq!(snap.events.len(), 1);
         assert_eq!(snap.events[0].midi, 69);
         assert!(snap.current_pitch.is_none());
-        assert_eq!(snap.now_sec, 1.0);
+        assert_eq!(snap.now_sec, 0.0);
 
         // Clear drops the clip and live notes appear again.
         pipe.apply_actions(UiActions {

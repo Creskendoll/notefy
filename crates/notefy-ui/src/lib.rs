@@ -193,19 +193,6 @@ impl NotefyUi {
         actions
     }
 
-    /// Compatibility shim for `notefy-plugin` (`p7c` removes the call): freeze was removed from the UI.
-    pub fn is_frozen(&self) -> bool {
-        false
-    }
-
-    /// Compatibility shim for `notefy-plugin` (`p7c` removes the call): no-op.
-    pub fn set_frozen(&mut self, _frozen: bool, _now_sec: f64) {}
-
-    /// Enable/disable playhead following (the `Live` toggle was removed from the HUD).
-    pub fn set_follow_live(&mut self, follow: bool) {
-        self.state.follow_live = follow;
-    }
-
     pub fn set_show_confidence_meter(&mut self, show: bool) {
         self.state.show_confidence_meter = show;
     }
@@ -518,40 +505,6 @@ mod tests {
             target.1
         );
         assert!(ui.state.view.1 - ui.state.view.0 >= theme::MIN_VISIBLE_SEMITONES);
-    }
-
-    #[test]
-    fn freeze_shims_are_inert() {
-        let ctx = egui::Context::default();
-        apply_theme(&ctx);
-        let mut ui = NotefyUi::new();
-        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
-        ui.set_frozen(true, 12.0);
-        assert!(!ui.is_frozen());
-        let snap = base_snapshot(12.0);
-        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
-        assert_eq!(ui.last_render_now, 12.0);
-    }
-
-    #[test]
-    fn external_set_follow_live_toggles_tracking() {
-        let ctx = egui::Context::default();
-        apply_theme(&ctx);
-        let mut ui = NotefyUi::new();
-        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
-        let snap = base_snapshot(10.0);
-        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
-
-        ui.set_follow_live(false);
-        let snap = base_snapshot(50.0);
-        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
-        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
-        // not snapped to live edge; view stays clamped to retained range
-        // (re-enable -> snap back to live)
-        ui.set_follow_live(true);
-        let snap = base_snapshot(60.0);
-        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
-        assert_eq!(ui.last_render_now, 60.0);
     }
 
     // Regression: real egui 0.31 Ctrl+wheel goes through the zoom channel (`zoom_delta`), not
