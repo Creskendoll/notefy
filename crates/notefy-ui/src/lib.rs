@@ -36,6 +36,11 @@ pub(crate) struct NotefyViewState {
     pub(crate) frozen_now_sec: f64,
     pub(crate) view: (f32, f32),
     pub(crate) manual_view: bool,
+    // P4B timeline navigation
+    pub(crate) view_start_sec: f64,
+    pub(crate) view_span_sec: f32,
+    pub(crate) follow_live: bool,
+    pub(crate) last_param_window_sec: f32,
 }
 
 impl NotefyViewState {
@@ -45,6 +50,10 @@ impl NotefyViewState {
             frozen_now_sec: 0.0,
             view: theme::DEFAULT_VIEW_RANGE,
             manual_view: false,
+            view_start_sec: 0.0,
+            view_span_sec: theme::DEFAULT_WINDOW_SEC,
+            follow_live: true,
+            last_param_window_sec: theme::DEFAULT_WINDOW_SEC,
         }
     }
 
@@ -91,6 +100,7 @@ impl NotefyUi {
                     snapshot,
                     &mut self.state.frozen,
                     &mut self.state.frozen_now_sec,
+                    &mut self.state.follow_live,
                 );
             }
             #[cfg(test)]
@@ -100,6 +110,7 @@ impl NotefyUi {
                     snapshot,
                     &mut self.state.frozen,
                     &mut self.state.frozen_now_sec,
+                    &mut self.state.follow_live,
                 );
                 actions = out.actions;
                 self.last_hud_rects = out.rects;
@@ -127,6 +138,20 @@ impl NotefyUi {
 
     pub fn is_frozen(&self) -> bool {
         self.state.frozen
+    }
+
+    /// Externally lock/unlock the rendered time (`render_now`) without mutating `VisualizerSnapshot`.
+    /// Freezing captures `now_sec` (non-finite -> 0.0); `render_now` stays there until `set_frozen(false, _)`.
+    pub fn set_frozen(&mut self, frozen: bool, now_sec: f64) {
+        self.state.frozen = frozen;
+        if frozen {
+            self.state.frozen_now_sec = if now_sec.is_finite() { now_sec } else { 0.0 };
+        }
+    }
+
+    /// Enable/disable live-edge tracking (`follow_live`); re-enabling snaps back to `render_now - view_span_sec`.
+    pub fn set_follow_live(&mut self, follow: bool) {
+        self.state.follow_live = follow;
     }
 }
 
@@ -353,6 +378,65 @@ mod tests {
         let _ = run_frame(&ctx, &mut ui, &snap15, rect, vec![]);
         assert!(ui.is_frozen());
         assert_eq!(ui.last_render_now, 12.0);
+    }
+
+    #[test]
+    fn external_set_frozen_locks_render_now() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+        // live at 12.5
+        let snap12 = base_snapshot(12.5);
+        let _ = run_frame(&ctx, &mut ui, &snap12, rect, vec![]);
+        assert!(!ui.is_frozen());
+        assert_eq!(ui.last_render_now, 12.5);
+
+        // external freeze locks render_now at 12.5 even as snapshot advances to 20.0
+        ui.set_frozen(true, 12.5);
+        assert!(ui.is_frozen());
+        let snap20 = base_snapshot(20.0);
+        let _ = run_frame(&ctx, &mut ui, &snap20, rect, vec![]);
+        assert!(ui.is_frozen());
+        assert_eq!(ui.last_render_now, 12.5);
+
+        // ...and stays locked across further live frames
+        let snap25 = base_snapshot(25.0);
+        let _ = run_frame(&ctx, &mut ui, &snap25, rect, vec![]);
+        assert_eq!(ui.last_render_now, 12.5);
+
+        // external unfreeze resumes live at the supplied now
+        ui.set_frozen(false, 20.0);
+        assert!(!ui.is_frozen());
+        let _ = run_frame(&ctx, &mut ui, &snap20, rect, vec![]);
+        assert_eq!(ui.last_render_now, 20.0);
+
+        // NaN now_sec on freeze is sanitized
+        ui.set_frozen(true, f64::NAN);
+        let _ = run_frame(&ctx, &mut ui, &snap20, rect, vec![]);
+        assert_eq!(ui.last_render_now, 0.0);
+    }
+
+    #[test]
+    fn external_set_follow_live_toggles_tracking() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = base_snapshot(10.0);
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+
+        ui.set_follow_live(false);
+        let snap = base_snapshot(50.0);
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        // not snapped to live edge; view stays clamped to retained range
+        // (re-enable -> snap back to live)
+        ui.set_follow_live(true);
+        let snap = base_snapshot(60.0);
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        assert_eq!(ui.last_render_now, 60.0);
     }
 
     #[test]

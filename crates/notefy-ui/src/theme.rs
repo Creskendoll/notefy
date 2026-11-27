@@ -28,9 +28,18 @@ pub const MIN_LABEL_WIDTH: f32 = 28.0;
 
 // Pitch / time defaults
 pub const DEFAULT_WINDOW_SEC: f32 = 10.0;
+// FL Studio navigation (openspec/changes/p4b-timeline-navigation/design.md)
+pub const MIN_WINDOW_SEC: f32 = 0.5;
+pub const MAX_WINDOW_SEC: f32 = 3600.0;
+pub const AUTO_FRAME_MIN_SEMITONES: f32 = 24.0; // auto-frame min span (MIN_VISIBLE_SEMITONES=8 for manual zoom)
+pub const H_ZOOM_IN_FACTOR: f32 = 0.85;
+pub const H_ZOOM_OUT_FACTOR: f32 = 1.18;
+pub const H_SCROLL_FRACTION: f64 = 0.10;
+pub const SCROLLBAR_HEIGHT: f32 = 12.0;
 pub const MIDI_MIN: f32 = 21.0; // A0
 pub const MIDI_MAX: f32 = 108.0; // C8
-pub const MIN_VISIBLE_SEMITONES: f32 = 24.0;
+pub const MIN_VISIBLE_SEMITONES: f32 = 8.0; // lowered for vertical zoom
+pub const MAX_VISIBLE_SEMITONES: f32 = MIDI_MAX - MIDI_MIN; // 87.0
 pub const DEFAULT_VIEW_RANGE: (f32, f32) = (48.0, 72.0); // C3..=C5
 pub const AUTO_FRAME_PAD: f32 = 2.0;
 pub const AUTO_FRAME_TAU: f32 = 0.15;

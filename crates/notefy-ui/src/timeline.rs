@@ -1,9 +1,17 @@
 //! Scrolling real-time piano-roll note timeline canvas and pure coordinate/state math.
+//!
+//! P4B timeline navigation: growing board + FL Studio Piano Roll shortcuts.
+//! Coordinate mapping uses `view_end_sec = view_start_sec + view_span_sec` (not `render_now`),
+//! so the viewport can be panned back across `[0.0, total_duration_sec]`.
 
-use egui::{Align2, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind};
+use egui::{
+    Align2, CornerRadius, FontId, Id, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind,
+};
 use notefy_dsp::{midi_to_label, NoteEvent};
 
 use crate::{theme, NotefyViewState, VisualizerSnapshot};
+
+// ---- span / time sanitizing -------------------------------------------------
 
 pub(crate) fn sanitize_window_sec(window_sec: f32) -> f32 {
     if window_sec.is_finite() && window_sec > 0.0 {
@@ -13,14 +21,20 @@ pub(crate) fn sanitize_window_sec(window_sec: f32) -> f32 {
     }
 }
 
+/// Clamp horizontal span to `[MIN_WINDOW_SEC, MAX_WINDOW_SEC]`; invalid -> default.
+pub(crate) fn clamp_span(span: f32) -> f32 {
+    if span.is_finite() {
+        span.clamp(theme::MIN_WINDOW_SEC, theme::MAX_WINDOW_SEC)
+    } else {
+        theme::DEFAULT_WINDOW_SEC
+    }
+}
+
 fn sanitize_range(lo: f32, hi: f32) -> (f32, f32) {
     if !lo.is_finite() || !hi.is_finite() || hi <= lo {
         return theme::DEFAULT_VIEW_RANGE;
     }
-    let span = (hi - lo).clamp(
-        theme::MIN_VISIBLE_SEMITONES,
-        theme::MIDI_MAX - theme::MIDI_MIN,
-    );
+    let span = (hi - lo).clamp(theme::MIN_VISIBLE_SEMITONES, theme::MAX_VISIBLE_SEMITONES);
     let lo = lo.clamp(theme::MIDI_MIN, theme::MIDI_MAX - span);
     (lo, lo + span)
 }
@@ -33,13 +47,70 @@ pub(crate) fn row_height(lo: f32, hi: f32, rect: Rect) -> f32 {
     rect.height() / ((hi - lo) + 1.0)
 }
 
-/// Map audio timestamp `t` (seconds) to canvas X; `t == now` maps exactly to `rect.right()`.
-pub(crate) fn time_to_x(t: f64, now: f64, window_sec: f32, rect: Rect) -> f32 {
-    if !t.is_finite() || !now.is_finite() || rect.width() <= 0.0 {
+// ---- growing board ----------------------------------------------------------
+
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+/// Largest event end on a chronological slice; `render_now` for the active event.
+pub(crate) fn max_event_end(events: &[NoteEvent], render_now: f64) -> f64 {
+    let render_now = finite_or(render_now, 0.0);
+    let Some(last) = events.last() else {
+        return 0.0;
+    };
+    if last.is_active {
+        render_now
+    } else {
+        let end = finite_or(last.end_sec, 0.0);
+        let start = finite_or(last.start_sec, 0.0);
+        end.max(start).max(0.0)
+    }
+}
+
+/// `total_duration_sec = max(render_now, max_event_end_sec, view_span_sec)`, always finite & >= span.
+pub(crate) fn total_duration_sec(
+    render_now: f64,
+    max_event_end_sec: f64,
+    view_span_sec: f32,
+) -> f64 {
+    let span = clamp_span(view_span_sec) as f64;
+    let render_now = finite_or(render_now, 0.0);
+    let max_event_end_sec = finite_or(max_event_end_sec, 0.0);
+    render_now.max(max_event_end_sec).max(span).max(0.0)
+}
+
+/// `max_start_sec = (total_duration_sec - view_span_sec).max(0)`.
+pub(crate) fn max_start_sec(view_span_sec: f32, total_duration_sec: f64) -> f64 {
+    let span = clamp_span(view_span_sec) as f64;
+    let total = finite_or(total_duration_sec, span);
+    (total - span).max(0.0)
+}
+
+/// Clamp `view_start_sec` to `[0.0, max_start_sec]`, NaN-safe.
+pub(crate) fn clamp_view_start(
+    view_start_sec: f64,
+    view_span_sec: f32,
+    total_duration_sec: f64,
+) -> f64 {
+    let max_start = max_start_sec(view_span_sec, total_duration_sec);
+    finite_or(view_start_sec, 0.0).clamp(0.0, max_start)
+}
+
+// ---- coordinate mapping -----------------------------------------------------
+
+/// Map audio timestamp `t` (seconds) to canvas X; `t == view_end` maps to `rect.right()`,
+/// `t == view_end - view_span_sec` maps to `rect.left()`.
+pub(crate) fn time_to_x(t: f64, view_end_sec: f64, view_span_sec: f32, rect: Rect) -> f32 {
+    if !t.is_finite() || !view_end_sec.is_finite() || rect.width() <= 0.0 {
         return rect.left();
     }
-    let w = sanitize_window_sec(window_sec) as f64;
-    let x = rect.right() as f64 - ((now - t) / w) * rect.width() as f64;
+    let w = clamp_span(view_span_sec) as f64;
+    let x = rect.right() as f64 - ((view_end_sec - t) / w) * rect.width() as f64;
     x as f32
 }
 
@@ -54,13 +125,17 @@ pub(crate) fn midi_to_y(midi: f32, lo: f32, hi: f32, rect: Rect) -> f32 {
     rect.bottom() - t * rect.height()
 }
 
-/// Return the contiguous chronological subslice overlapping `[now - window_sec, now]` in O(log N).
-pub(crate) fn visible_events(ev: &[NoteEvent], now: f64, window_sec: f32) -> &[NoteEvent] {
-    if ev.is_empty() || !now.is_finite() {
+/// Return the contiguous chronological subslice overlapping `[view_end - view_span, view_end]` in O(log N).
+pub(crate) fn visible_events(
+    ev: &[NoteEvent],
+    view_end_sec: f64,
+    view_span_sec: f32,
+) -> &[NoteEvent] {
+    if ev.is_empty() || !view_end_sec.is_finite() {
         return &[];
     }
-    let t_min = now - sanitize_window_sec(window_sec) as f64;
-    let end_idx = ev.partition_point(|e| e.start_sec.is_finite() && e.start_sec <= now);
+    let t_min = view_end_sec - clamp_span(view_span_sec) as f64;
+    let end_idx = ev.partition_point(|e| e.start_sec.is_finite() && e.start_sec <= view_end_sec);
     let start_idx = ev[..end_idx].partition_point(|e| {
         if e.is_active {
             false
@@ -73,21 +148,359 @@ pub(crate) fn visible_events(ev: &[NoteEvent], now: f64, window_sec: f32) -> &[N
     &ev[start_idx..end_idx]
 }
 
-/// Smoothly frame the vertical MIDI range around visible events (min 24 semitones, ±2 pad, clamped A0..C8).
+// ---- pure navigation helpers ------------------------------------------------
+
+/// Horizontal zoom keeping the timestamp at `cursor_frac_x` (0..=1 across canvas) anchored at
+/// the same screen X. `factor` < 1 zooms in, > 1 zooms out. Returns `(new_view_start, new_span)`;
+/// span clamped `[MIN_WINDOW_SEC, MAX_WINDOW_SEC]`. Caller re-clamps `view_start` to `[0, max_start]`.
+pub(crate) fn zoom_horizontal_at(
+    view_start_sec: f64,
+    view_span_sec: f32,
+    cursor_frac_x: f32,
+    factor: f32,
+) -> (f64, f32) {
+    let span = clamp_span(view_span_sec);
+    let start = finite_or(view_start_sec, 0.0);
+    if !factor.is_finite() || factor <= 0.0 {
+        return (start, span);
+    }
+    let frac = if cursor_frac_x.is_finite() {
+        cursor_frac_x.clamp(0.0, 1.0)
+    } else {
+        0.5
+    } as f64;
+    let new_span = clamp_span(span * factor);
+    let t_cursor = start + frac * span as f64;
+    let new_start = t_cursor - frac * new_span as f64;
+    (new_start, new_span)
+}
+
+/// Vertical zoom keeping the MIDI pitch at `cursor_frac_y` (0..=1 down canvas) anchored at
+/// the same screen Y. Span clamped `[MIN_VISIBLE_SEMITONES, MAX_VISIBLE_SEMITONES]`, A0..C8.
+pub(crate) fn zoom_vertical_at(view: (f32, f32), cursor_frac_y: f32, factor: f32) -> (f32, f32) {
+    let (lo, hi) = sanitize_range(view.0, view.1);
+    if !factor.is_finite() || factor <= 0.0 {
+        return (lo, hi);
+    }
+    let span = hi - lo;
+    let frac = if cursor_frac_y.is_finite() {
+        cursor_frac_y.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let midi_at_cursor = hi - frac * span; // top row = hi
+    let new_span =
+        (span * factor).clamp(theme::MIN_VISIBLE_SEMITONES, theme::MAX_VISIBLE_SEMITONES);
+    let new_hi = midi_at_cursor + frac * new_span;
+    let new_lo = new_hi - new_span;
+    sanitize_range(new_lo, new_hi)
+}
+
+/// Horizontal pan by `delta_sec`, clamped to `[0.0, max_start_sec]`, NaN-safe.
+pub(crate) fn pan_horizontal(view_start_sec: f64, delta_sec: f64, max_start_sec: f64) -> f64 {
+    let start = finite_or(view_start_sec, 0.0);
+    let delta = finite_or(delta_sec, 0.0);
+    let max_start = finite_or(max_start_sec, 0.0).max(0.0);
+    (start + delta).clamp(0.0, max_start)
+}
+
+/// Zoom-to-fit result for `Ctrl + Right-Click`.
+pub(crate) struct FitView {
+    pub view_start_sec: f64,
+    pub view_span_sec: f32,
+    pub view: (f32, f32),
+}
+
+/// Frame all finite captured notes: `[min_start, max_end]` horizontal with 5% padding (span
+/// clamped `[MIN_WINDOW_SEC, MAX_WINDOW_SEC]`); `[min_midi - 2, max_midi + 2]` vertical
+/// (`MIN_VISIBLE_SEMITONES` min span, A0..C8). `None` when no finite notes.
+pub(crate) fn zoom_to_fit(events: &[NoteEvent]) -> Option<FitView> {
+    let mut min_start = f64::INFINITY;
+    let mut max_end = f64::NEG_INFINITY;
+    let mut min_m = f32::INFINITY;
+    let mut max_m = f32::NEG_INFINITY;
+
+    for e in events {
+        if !e.start_sec.is_finite() {
+            continue;
+        }
+        let start = e.start_sec;
+        let end = if e.end_sec.is_finite() {
+            e.end_sec.max(start)
+        } else {
+            start
+        };
+        min_start = min_start.min(start);
+        max_end = max_end.max(end);
+        let m = (e.midi as f32).clamp(theme::MIDI_MIN, theme::MIDI_MAX);
+        min_m = min_m.min(m);
+        max_m = max_m.max(m);
+    }
+
+    if !min_start.is_finite() || !max_end.is_finite() || !min_m.is_finite() {
+        return None;
+    }
+
+    // Horizontal: [min_start, max_end] with 5% padding.
+    let span_time = (max_end - min_start).max(0.0);
+    let pad = span_time * 0.05;
+    let view_start_sec = (min_start - pad).max(0.0);
+    let view_span_sec = clamp_span((span_time + 2.0 * pad) as f32);
+
+    // Vertical: [min_midi - 2, max_midi + 2].
+    let pad_m = theme::AUTO_FRAME_PAD;
+    let mut lo = min_m - pad_m;
+    let mut hi = max_m + pad_m;
+    if hi - lo < theme::MIN_VISIBLE_SEMITONES {
+        let mid = 0.5 * (lo + hi);
+        lo = mid - 0.5 * theme::MIN_VISIBLE_SEMITONES;
+        hi = mid + 0.5 * theme::MIN_VISIBLE_SEMITONES;
+    }
+    let view = sanitize_range(lo, hi);
+
+    Some(FitView {
+        view_start_sec,
+        view_span_sec,
+        view,
+    })
+}
+
+// ---- input application (pure; called from `show`, unit-testable) ------------
+
+fn reclamp_start(state: &mut NotefyViewState, render_now: f64, max_event_end_sec: f64) {
+    let total = total_duration_sec(render_now, max_event_end_sec, state.view_span_sec);
+    state.view_start_sec = clamp_view_start(state.view_start_sec, state.view_span_sec, total);
+}
+
+/// Mouse-wheel handling. FL Studio defaults:
+/// Ctrl=horizontal zoom@cursor, Alt=vertical zoom@cursor, Shift=horizontal pan, none=vertical scroll.
+/// `scroll_y` in points; one notch ~= `theme::SCROLL_PX_PER_SEMITONE`.
+pub(crate) fn apply_scroll(
+    state: &mut NotefyViewState,
+    scroll_y: f32,
+    modifiers: egui::Modifiers,
+    cursor_frac_x: f32,
+    cursor_frac_y: f32,
+    render_now: f64,
+    max_event_end_sec: f64,
+) {
+    if !scroll_y.is_finite() || scroll_y == 0.0 {
+        return;
+    }
+    let steps = scroll_y / theme::SCROLL_PX_PER_SEMITONE;
+    let zoom_in = scroll_y > 0.0;
+
+    if modifiers.ctrl {
+        // base.powf(steps) keeps one notch == one factor application, robust to egui scroll smoothing
+        let base = if zoom_in {
+            theme::H_ZOOM_IN_FACTOR
+        } else {
+            theme::H_ZOOM_OUT_FACTOR
+        };
+        let factor = base.powf(steps.abs());
+        let (new_start, new_span) = zoom_horizontal_at(
+            state.view_start_sec,
+            state.view_span_sec,
+            cursor_frac_x,
+            factor,
+        );
+        state.view_span_sec = new_span;
+        state.view_start_sec = new_start;
+        // manual horizontal control drops live-follow so cursor anchoring isn't overridden
+        state.follow_live = false;
+        reclamp_start(state, render_now, max_event_end_sec);
+    } else if modifiers.alt {
+        let base = if zoom_in {
+            theme::H_ZOOM_IN_FACTOR
+        } else {
+            theme::H_ZOOM_OUT_FACTOR
+        };
+        let factor = base.powf(steps.abs());
+        state.view = zoom_vertical_at(state.view, cursor_frac_y, factor);
+        state.manual_view = true;
+    } else if modifiers.shift {
+        let total = total_duration_sec(render_now, max_event_end_sec, state.view_span_sec);
+        let max_start = max_start_sec(state.view_span_sec, total);
+        let delta = -steps as f64 * theme::H_SCROLL_FRACTION * state.view_span_sec as f64;
+        state.view_start_sec = pan_horizontal(state.view_start_sec, delta, max_start);
+        state.follow_live = false;
+    } else {
+        state.view = apply_vertical_scroll(state.view, scroll_y);
+        state.manual_view = true;
+    }
+}
+
+/// Middle-mouse drag: simultaneous 2D pan. `drag_delta` in canvas pixels.
+/// Horizontal `-dx / canvas_width * view_span_sec`; vertical `drag_delta.y / row_h`.
+pub(crate) fn apply_middle_drag(
+    state: &mut NotefyViewState,
+    drag_delta: egui::Vec2,
+    canvas_width: f32,
+    row_h: f32,
+    render_now: f64,
+    max_event_end_sec: f64,
+) {
+    if !drag_delta.x.is_finite() || !drag_delta.y.is_finite() {
+        return;
+    }
+    // Horizontal pan (drops live-follow), clamped.
+    if canvas_width > 0.0 {
+        let total = total_duration_sec(render_now, max_event_end_sec, state.view_span_sec);
+        let max_start = max_start_sec(state.view_span_sec, total);
+        let dt_sec = -drag_delta.x as f64 / canvas_width as f64 * state.view_span_sec as f64;
+        state.view_start_sec = pan_horizontal(state.view_start_sec, dt_sec, max_start);
+        state.follow_live = false;
+    }
+    // Vertical pan (drag_delta.y / row_h is already in semitones; don't re-scale).
+    if row_h > 0.0 {
+        let (lo, hi) = sanitize_range(state.view.0, state.view.1);
+        let span = hi - lo;
+        let new_lo = (lo + drag_delta.y / row_h).clamp(theme::MIDI_MIN, theme::MIDI_MAX - span);
+        state.view = (new_lo, new_lo + span);
+        state.manual_view = true;
+    }
+}
+
+/// Ctrl + Right-Click zoom-to-fit. Empty/unfittable -> reset to 10 s live view.
+pub(crate) fn apply_zoom_to_fit(
+    state: &mut NotefyViewState,
+    events: &[NoteEvent],
+    render_now: f64,
+) {
+    match zoom_to_fit(events) {
+        Some(fit) => {
+            state.view_span_sec = fit.view_span_sec;
+            state.view_start_sec = fit.view_start_sec;
+            state.view = fit.view;
+            state.manual_view = true;
+            state.follow_live = false;
+            let max_ev_end = max_event_end(events, render_now);
+            reclamp_start(state, render_now, max_ev_end);
+        }
+        None => {
+            state.view_span_sec = clamp_span(theme::DEFAULT_WINDOW_SEC);
+            state.follow_live = true;
+        }
+    }
+}
+
+/// Keyboard navigation (caller checks focus / no active text input).
+pub(crate) fn apply_key(
+    state: &mut NotefyViewState,
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+    render_now: f64,
+    max_event_end_sec: f64,
+) {
+    match key {
+        egui::Key::Home => {
+            // jump to start
+            state.view_start_sec = 0.0;
+            state.follow_live = false;
+        }
+        egui::Key::End => {
+            // snap to live edge
+            state.follow_live = true;
+        }
+        egui::Key::ArrowLeft | egui::Key::ArrowRight => {
+            let total = total_duration_sec(render_now, max_event_end_sec, state.view_span_sec);
+            let max_start = max_start_sec(state.view_span_sec, total);
+            let step = 0.05 * state.view_span_sec as f64;
+            let delta = if key == egui::Key::ArrowLeft {
+                -step
+            } else {
+                step
+            };
+            state.view_start_sec = pan_horizontal(state.view_start_sec, delta, max_start);
+            state.follow_live = false;
+        }
+        egui::Key::Equals | egui::Key::Plus if modifiers.ctrl => {
+            horizontal_zoom_center(
+                state,
+                theme::H_ZOOM_IN_FACTOR,
+                render_now,
+                max_event_end_sec,
+            );
+        }
+        egui::Key::Minus if modifiers.ctrl => {
+            horizontal_zoom_center(
+                state,
+                theme::H_ZOOM_OUT_FACTOR,
+                render_now,
+                max_event_end_sec,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn horizontal_zoom_center(
+    state: &mut NotefyViewState,
+    factor: f32,
+    render_now: f64,
+    max_event_end_sec: f64,
+) {
+    let (new_start, new_span) =
+        zoom_horizontal_at(state.view_start_sec, state.view_span_sec, 0.5, factor);
+    state.view_span_sec = new_span;
+    state.view_start_sec = new_start;
+    state.follow_live = false;
+    reclamp_start(state, render_now, max_event_end_sec);
+}
+
+// ---- scrollbar --------------------------------------------------------------
+
+/// Horizontal scrollbar thumb rect within `track`, representing `[view_start, view_end]` in `[0, total]`.
+pub(crate) fn scrollbar_thumb_rect(
+    track: Rect,
+    view_start_sec: f64,
+    view_span_sec: f32,
+    total_duration_sec: f64,
+) -> Rect {
+    let span = clamp_span(view_span_sec);
+    let total = if total_duration_sec.is_finite() {
+        total_duration_sec.max(span as f64).max(0.0)
+    } else {
+        span as f64
+    };
+    let track_w = track.width().max(0.0);
+    let min_thumb = 8.0_f32.min(track_w);
+    let thumb_w = if total > 0.0 {
+        (track_w * (span as f64 / total) as f32).clamp(min_thumb, track_w.max(min_thumb))
+    } else {
+        track_w
+    };
+    let max_start = (total - span as f64).max(0.0);
+    let pos_frac = if max_start > 0.0 {
+        (finite_or(view_start_sec, 0.0) / max_start).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let thumb_x = track.left() + pos_frac * (track_w - thumb_w).max(0.0);
+    Rect::from_min_size(
+        Pos2::new(thumb_x, track.top()),
+        egui::vec2(thumb_w, track.height()),
+    )
+}
+
+// ---- vertical auto-framing --------------------------------------------------
+
+/// Smoothly frame the vertical MIDI range around visible events (min `AUTO_FRAME_MIN_SEMITONES`, ±2 pad, clamped A0..C8).
 pub(crate) fn auto_frame(
     current: (f32, f32),
     events: &[NoteEvent],
-    now: f64,
-    window_sec: f32,
+    view_end_sec: f64,
+    view_span_sec: f32,
     dt: f32,
 ) -> (f32, f32) {
     let (cur_lo, cur_hi) = sanitize_range(current.0, current.1);
-    let vis = visible_events(events, now, window_sec);
-    if vis.is_empty() || !now.is_finite() {
+    let view_span_sec = clamp_span(view_span_sec);
+    let vis = visible_events(events, view_end_sec, view_span_sec);
+    if vis.is_empty() || !view_end_sec.is_finite() {
         return (cur_lo, cur_hi);
     }
 
-    let t_min = now - sanitize_window_sec(window_sec) as f64;
+    let t_min = view_end_sec - view_span_sec as f64;
     let mut min_m = f32::INFINITY;
     let mut max_m = f32::NEG_INFINITY;
     for e in vis {
@@ -95,11 +508,11 @@ pub(crate) fn auto_frame(
             continue;
         }
         let eff_end = if e.is_active {
-            now
+            view_end_sec
         } else {
             e.end_sec.max(e.start_sec)
         };
-        if e.start_sec > now || eff_end < t_min {
+        if e.start_sec > view_end_sec || eff_end < t_min {
             continue;
         }
         let m = (e.midi as f32).clamp(theme::MIDI_MIN, theme::MIDI_MAX);
@@ -113,10 +526,10 @@ pub(crate) fn auto_frame(
 
     let mut t_lo = min_m - theme::AUTO_FRAME_PAD;
     let mut t_hi = max_m + theme::AUTO_FRAME_PAD;
-    if t_hi - t_lo < theme::MIN_VISIBLE_SEMITONES {
+    if t_hi - t_lo < theme::AUTO_FRAME_MIN_SEMITONES {
         let mid = 0.5 * (t_lo + t_hi);
-        t_lo = mid - 0.5 * theme::MIN_VISIBLE_SEMITONES;
-        t_hi = mid + 0.5 * theme::MIN_VISIBLE_SEMITONES;
+        t_lo = mid - 0.5 * theme::AUTO_FRAME_MIN_SEMITONES;
+        t_hi = mid + 0.5 * theme::AUTO_FRAME_MIN_SEMITONES;
     }
     if t_lo < theme::MIDI_MIN {
         let shift = theme::MIDI_MIN - t_lo;
@@ -148,35 +561,39 @@ pub(crate) fn apply_vertical_scroll(view: (f32, f32), scroll_y: f32) -> (f32, f3
     (new_lo, new_lo + span)
 }
 
-/// Shared geometry for both painting and hit-testing a single `NoteEvent` block.
+// ---- shared geometry for painting & hit-testing a single `NoteEvent` block ---
+
 fn event_rect(
     ev: &NoteEvent,
-    now: f64,
-    window_sec: f32,
+    view_end_sec: f64,
+    view_span_sec: f32,
     lo: f32,
     hi: f32,
     rect: Rect,
 ) -> Option<Rect> {
-    if !now.is_finite() || !ev.start_sec.is_finite() || rect.width() <= 0.0 || rect.height() <= 0.0
+    if !view_end_sec.is_finite()
+        || !ev.start_sec.is_finite()
+        || rect.width() <= 0.0
+        || rect.height() <= 0.0
     {
         return None;
     }
     if !ev.is_active && !ev.end_sec.is_finite() {
         return None;
     }
-    let w = sanitize_window_sec(window_sec);
-    let t_min = now - w as f64;
+    let w = clamp_span(view_span_sec);
+    let t_min = view_end_sec - w as f64;
     let eff_end = if ev.is_active {
-        now
+        view_end_sec
     } else {
         ev.end_sec.max(ev.start_sec)
     };
-    if ev.start_sec > now || eff_end < t_min {
+    if ev.start_sec > view_end_sec || eff_end < t_min {
         return None;
     }
 
-    let mut x0 = time_to_x(ev.start_sec, now, w, rect).clamp(rect.left(), rect.right());
-    let mut x1 = time_to_x(eff_end, now, w, rect).clamp(rect.left(), rect.right());
+    let mut x0 = time_to_x(ev.start_sec, view_end_sec, w, rect).clamp(rect.left(), rect.right());
+    let mut x1 = time_to_x(eff_end, view_end_sec, w, rect).clamp(rect.left(), rect.right());
     if x1 - x0 < theme::MIN_BLOCK_WIDTH {
         if ev.is_active {
             x1 = rect.right();
@@ -202,8 +619,8 @@ fn event_rect(
 pub(crate) fn hit_test(
     events: &[NoteEvent],
     pos: Pos2,
-    now: f64,
-    window_sec: f32,
+    view_end_sec: f64,
+    view_span_sec: f32,
     lo: f32,
     hi: f32,
     rect: Rect,
@@ -212,7 +629,7 @@ pub(crate) fn hit_test(
         return None;
     }
     for (i, ev) in events.iter().enumerate().rev() {
-        if let Some(block) = event_rect(ev, now, window_sec, lo, hi, rect) {
+        if let Some(block) = event_rect(ev, view_end_sec, view_span_sec, lo, hi, rect) {
             if block.contains(pos) {
                 return Some(i);
             }
@@ -225,7 +642,9 @@ fn is_black_key(midi: i32) -> bool {
     matches!(midi.rem_euclid(12), 1 | 3 | 6 | 8 | 10)
 }
 
-/// Render the scrolling piano-roll timeline (gutter + grid + blocks + playhead + hover tooltip).
+// ---- main widget ------------------------------------------------------------
+
+/// Render the scrolling piano-roll timeline (gutter + grid + blocks + playhead + hover tooltip + scrollbar).
 pub(crate) fn show(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
@@ -234,12 +653,19 @@ pub(crate) fn show(
     dt: f32,
 ) {
     let avail = ui.available_size();
-    if avail.x <= 0.0 || avail.y <= 0.0 {
+    if avail.x <= 0.0 || avail.y <= 1.0 {
         return;
     }
 
-    let (full_rect, response) = ui.allocate_exact_size(avail, Sense::click());
+    // Reserve bottom strip for the horizontal scrollbar.
+    let scrollbar_h = theme::SCROLLBAR_HEIGHT.min(avail.y - 1.0).max(0.0);
+    let canvas_h = (avail.y - scrollbar_h).max(1.0);
+
+    let (full_rect, response) =
+        ui.allocate_exact_size(egui::vec2(avail.x, canvas_h), Sense::click_and_drag());
     if full_rect.width() <= theme::GUTTER_WIDTH + 1.0 || full_rect.height() <= 1.0 {
+        // still allocate scrollbar space to keep layout stable
+        ui.allocate_exact_size(egui::vec2(avail.x, scrollbar_h), Sense::hover());
         return;
     }
 
@@ -252,25 +678,116 @@ pub(crate) fn show(
         full_rect.max,
     );
 
-    let window_sec = sanitize_window_sec(snapshot.window_sec);
-
-    // Interaction: mouse wheel overrides auto-framing; double-click restores it.
-    if response.double_clicked() {
-        state.manual_view = false;
+    // --- sync `snapshot.window_sec` -> `view_span_sec` (don't clobber interactive zoom) ---
+    let param_window = clamp_span(sanitize_window_sec(snapshot.window_sec));
+    if (param_window - state.last_param_window_sec).abs() > 1e-3 {
+        state.view_span_sec = param_window;
+        state.last_param_window_sec = param_window;
     }
+    state.view_span_sec = clamp_span(state.view_span_sec);
+
+    // --- growing board ---
+    let render_now_safe = finite_or(render_now, 0.0);
+    let max_ev_end = max_event_end(snapshot.events, render_now_safe);
+    let canvas_w = canvas_rect.width().max(1.0);
+    let canvas_h_px = canvas_rect.height().max(1.0);
+
+    // cursor fractions over canvas for cursor-anchored zoom
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let cursor_frac_x = hover_pos
+        .map(|p| ((p.x - canvas_rect.left()) / canvas_w).clamp(0.0, 1.0))
+        .unwrap_or(0.5);
+    let cursor_frac_y = hover_pos
+        .map(|p| ((p.y - canvas_rect.top()) / canvas_h_px).clamp(0.0, 1.0))
+        .unwrap_or(0.5);
+
+    // --- FL Studio input handling ---
+    let canvas_or_window_focused = !ui.ctx().wants_keyboard_input();
+
+    // Mouse wheel (only when pointer over canvas)
     if response.hovered() {
-        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        let (scroll_y, modifiers) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers));
         if scroll_y.is_finite() && scroll_y.abs() > 0.0 {
-            state.view = apply_vertical_scroll(state.view, scroll_y);
-            state.manual_view = true;
+            apply_scroll(
+                state,
+                scroll_y,
+                modifiers,
+                cursor_frac_x,
+                cursor_frac_y,
+                render_now_safe,
+                max_ev_end,
+            );
         }
     }
 
-    if !state.manual_view {
-        state.view = auto_frame(state.view, snapshot.events, render_now, window_sec, dt);
+    // Middle-mouse drag -> 2D pan
+    if response.dragged_by(PointerButton::Middle) {
+        let drag_delta = response.drag_delta();
+        let row_h_now = row_height(state.view.0, state.view.1, canvas_rect);
+        apply_middle_drag(
+            state,
+            drag_delta,
+            canvas_w,
+            row_h_now,
+            render_now_safe,
+            max_ev_end,
+        );
     }
 
-    let (lo, hi) = sanitize_range(state.view.0, state.view.1);
+    // Ctrl + Right-Click -> zoom to fit
+    let modifiers_now = ui.input(|i| i.modifiers);
+    if response.clicked_by(PointerButton::Secondary) && modifiers_now.ctrl {
+        apply_zoom_to_fit(state, snapshot.events, render_now_safe);
+    }
+
+    // Keyboard
+    if canvas_or_window_focused {
+        let keys = ui.input(|i| {
+            let m = i.modifiers;
+            let mut pressed = Vec::new();
+            for k in [
+                egui::Key::Home,
+                egui::Key::End,
+                egui::Key::ArrowLeft,
+                egui::Key::ArrowRight,
+                egui::Key::Equals,
+                egui::Key::Plus,
+                egui::Key::Minus,
+            ] {
+                if i.key_pressed(k) {
+                    pressed.push((k, m));
+                }
+            }
+            pressed
+        });
+        for (k, m) in keys {
+            apply_key(state, k, m, render_now_safe, max_ev_end);
+        }
+    }
+
+    // --- resolve viewport ---
+    state.view_span_sec = clamp_span(state.view_span_sec);
+    let span = state.view_span_sec;
+    let total_duration_sec = total_duration_sec(render_now_safe, max_ev_end, span);
+
+    if state.follow_live && !state.frozen {
+        state.view_start_sec = (render_now_safe - span as f64).max(0.0);
+    } else {
+        state.view_start_sec = clamp_view_start(state.view_start_sec, span, total_duration_sec);
+    }
+    let view_start_sec = state.view_start_sec;
+    let view_end_sec = view_start_sec + span as f64;
+
+    // --- vertical framing ---
+    if response.double_clicked() {
+        state.manual_view = false;
+    }
+    let (lo, hi) = {
+        if !state.manual_view {
+            state.view = auto_frame(state.view, snapshot.events, view_end_sec, span, dt);
+        }
+        sanitize_range(state.view.0, state.view.1)
+    };
     let row_h = row_height(lo, hi, canvas_rect);
 
     let gutter_painter = ui.painter_at(gutter_rect);
@@ -335,15 +852,14 @@ pub(crate) fn show(
     );
 
     // Subtle vertical time grid lines every 1 or 2 seconds
-    if render_now.is_finite() {
-        let step = if window_sec > 15.0 { 2.0 } else { 1.0 };
-        let t_min = render_now - window_sec as f64;
-        let first_tick = (t_min / step).ceil() * step;
+    if view_end_sec.is_finite() {
+        let step = if span > 15.0 { 2.0 } else { 1.0 };
+        let first_tick = (view_start_sec / step).ceil() * step;
         let mut t = first_tick;
         let tick_stroke = Stroke::new(1.0_f32, theme::GRID.gamma_multiply(0.55));
         let mut guard = 0;
-        while t < render_now && guard < 64 {
-            let x = time_to_x(t, render_now, window_sec, canvas_rect);
+        while t < view_end_sec && guard < 256 {
+            let x = time_to_x(t, view_end_sec, span, canvas_rect);
             painter.line_segment(
                 [
                     Pos2::new(x, canvas_rect.top()),
@@ -357,11 +873,11 @@ pub(crate) fn show(
     }
 
     // Visible note blocks
-    let vis = visible_events(snapshot.events, render_now, window_sec);
+    let vis = visible_events(snapshot.events, view_end_sec, span);
     let block_rounding = CornerRadius::same(theme::BLOCK_ROUNDING);
 
     for ev in vis {
-        let Some(block) = event_rect(ev, render_now, window_sec, lo, hi, canvas_rect) else {
+        let Some(block) = event_rect(ev, view_end_sec, span, lo, hi, canvas_rect) else {
             continue;
         };
         let fill = if ev.is_active {
@@ -394,7 +910,7 @@ pub(crate) fn show(
         }
     }
 
-    // Playhead at right edge
+    // Playhead at right edge (live edge of the viewport)
     painter.line_segment(
         [
             Pos2::new(canvas_rect.right() - 1.0, canvas_rect.top()),
@@ -405,16 +921,16 @@ pub(crate) fn show(
 
     // Hover tooltip inspection
     if response.hovered() {
-        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-            if let Some(idx) = hit_test(vis, pos, render_now, window_sec, lo, hi, canvas_rect) {
+        if let Some(pos) = hover_pos {
+            if let Some(idx) = hit_test(vis, pos, view_end_sec, span, lo, hi, canvas_rect) {
                 let ev = &vis[idx];
                 let eff_end = if ev.is_active {
-                    render_now
+                    view_end_sec
                 } else {
                     ev.end_sec.max(ev.start_sec)
                 };
-                let rel_start = ev.start_sec - render_now;
-                let rel_end = eff_end - render_now;
+                let rel_start = ev.start_sec - view_end_sec;
+                let rel_end = eff_end - view_end_sec;
                 let dur_ms = ((eff_end - ev.start_sec).max(0.0) * 1000.0).round() as u64;
                 let cents = if ev.avg_cents.is_finite() {
                     ev.avg_cents
@@ -441,6 +957,53 @@ pub(crate) fn show(
             }
         }
     }
+
+    // --- bottom horizontal scrollbar ---
+    let scrollbar_outer_h = scrollbar_h;
+    let (scrollbar_rect, scrollbar_resp) =
+        ui.allocate_exact_size(egui::vec2(avail.x, scrollbar_outer_h), Sense::drag());
+    // scrollbar track aligns with canvas (after gutter)
+    let track = Rect::from_min_max(
+        Pos2::new(
+            scrollbar_rect.left() + theme::GUTTER_WIDTH,
+            scrollbar_rect.top(),
+        ),
+        scrollbar_rect.max,
+    );
+    if scrollbar_h > 0.0 && track.width() > 0.0 {
+        let scrollbar_painter = ui.painter_at(scrollbar_rect);
+        scrollbar_painter.rect_filled(scrollbar_rect, CornerRadius::ZERO, theme::PANEL_BG);
+        scrollbar_painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(scrollbar_rect.left(), scrollbar_rect.top()),
+                egui::vec2(track.left() - scrollbar_rect.left(), scrollbar_h),
+            ),
+            CornerRadius::ZERO,
+            theme::PANEL_BG,
+        );
+        // track
+        scrollbar_painter.rect_filled(track, CornerRadius::same(2), theme::BG);
+        let thumb = scrollbar_thumb_rect(track, view_start_sec, span, total_duration_sec);
+        let thumb_color = if scrollbar_resp.dragged() || scrollbar_resp.hovered() {
+            theme::ACCENT.gamma_multiply(0.8)
+        } else {
+            theme::GRID
+        };
+        scrollbar_painter.rect_filled(thumb, CornerRadius::same(2), thumb_color);
+
+        // drag thumb / track to scrub time
+        if scrollbar_resp.dragged_by(PointerButton::Primary) {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                let max_start = max_start_sec(span, total_duration_sec);
+                let track_w = track.width().max(1.0);
+                let thumb_w = thumb.width().min(track_w);
+                let denom = (track_w - thumb_w).max(1.0);
+                let frac = ((pos.x - track.left() - thumb_w * 0.5) / denom).clamp(0.0, 1.0);
+                state.view_start_sec = pan_horizontal(0.0, frac as f64 * max_start, max_start);
+                state.follow_live = false;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -463,13 +1026,19 @@ mod tests {
         Rect::from_min_size(Pos2::new(48.0, 120.0), egui::vec2(800.0, 400.0))
     }
 
+    fn test_state() -> NotefyViewState {
+        NotefyViewState::new()
+    }
+
+    // ---- pre-existing pure-math tests ----
+
     #[test]
     fn time_to_x_right_edge_is_now() {
         let r = test_rect();
         assert_eq!(time_to_x(10.0, 10.0, 10.0, r), r.right());
         assert!((time_to_x(0.0, 10.0, 10.0, r) - r.left()).abs() < 1e-4);
         assert!((time_to_x(5.0, 10.0, 10.0, r) - r.center().x).abs() < 1e-4);
-        // Invalid window falls back to default 10s without NaN
+        // Invalid span falls back to default 10s without NaN
         assert_eq!(time_to_x(10.0, 10.0, -5.0, r), r.right());
         assert!(time_to_x(f64::NAN, 10.0, 10.0, r).is_finite());
     }
@@ -499,7 +1068,7 @@ mod tests {
             mk_event(1, 40, 0.0, 1.5, false),   // old (ended before t_min=2.0)
             mk_event(2, 43, 1.5, 3.0, false),   // overlaps left edge
             mk_event(3, 45, 5.0, 6.0, false),   // inside window
-            mk_event(4, 48, 12.5, 13.0, false), // future (starts after now=12.0)
+            mk_event(4, 48, 12.5, 13.0, false), // future (starts after view_end=12.0)
         ];
         let vis = visible_events(&events, 12.0, 10.0);
         let ids: Vec<u64> = vis.iter().map(|e| e.id).collect();
@@ -512,16 +1081,14 @@ mod tests {
 
     #[test]
     fn auto_frame_bass_to_treble_converges() {
-        // Start framed around E2 (MIDI 40), then play E5 (MIDI 76) alongside E2
         let mut range = (28.0_f32, 52.0_f32);
         let events = [
             mk_event(1, 40, 2.0, 4.0, false),
             mk_event(2, 76, 8.0, 10.0, true),
         ];
-        // Target should cover [40-2, 76+2] = [38, 78]
         for _ in 0..60 {
             range = auto_frame(range, &events, 10.0, 10.0, 1.0 / 60.0);
-            assert!(range.1 - range.0 >= theme::MIN_VISIBLE_SEMITONES - 1e-4);
+            assert!(range.1 - range.0 >= theme::AUTO_FRAME_MIN_SEMITONES - 1e-4);
         }
         assert!((range.0 - 38.0).abs() < 0.5, "lo={}", range.0);
         assert!((range.1 - 78.0).abs() < 0.5, "hi={}", range.1);
@@ -530,7 +1097,6 @@ mod tests {
 
     #[test]
     fn auto_frame_min_span_24_and_clamped_a0_c8() {
-        // Extreme low note A0 (21)
         let low_ev = [mk_event(1, 21, 9.0, 10.0, true)];
         let mut range = theme::DEFAULT_VIEW_RANGE;
         for _ in 0..120 {
@@ -538,17 +1104,16 @@ mod tests {
         }
         assert!(range.0 >= theme::MIDI_MIN - 1e-4);
         assert!(range.1 <= theme::MIDI_MAX + 1e-4);
-        assert!(range.1 - range.0 >= theme::MIN_VISIBLE_SEMITONES - 1e-4);
+        assert!(range.1 - range.0 >= theme::AUTO_FRAME_MIN_SEMITONES - 1e-4);
         assert!((range.0 - 21.0).abs() < 0.1 && (range.1 - 45.0).abs() < 0.1);
 
-        // Extreme high note C8 (108)
         let high_ev = [mk_event(2, 108, 9.0, 10.0, true)];
         for _ in 0..120 {
             range = auto_frame(range, &high_ev, 10.0, 10.0, 1.0 / 60.0);
         }
         assert!(range.0 >= theme::MIDI_MIN - 1e-4);
         assert!(range.1 <= theme::MIDI_MAX + 1e-4);
-        assert!(range.1 - range.0 >= theme::MIN_VISIBLE_SEMITONES - 1e-4);
+        assert!(range.1 - range.0 >= theme::AUTO_FRAME_MIN_SEMITONES - 1e-4);
         assert!((range.0 - 84.0).abs() < 0.1 && (range.1 - 108.0).abs() < 0.1);
     }
 
@@ -557,21 +1122,22 @@ mod tests {
         let r = test_rect();
         let lo = 48.0;
         let hi = 72.0;
-        let now = 10.0;
+        let view_end = 10.0;
         let w = 10.0;
-        // Three overlapping-in-time, different-pitch events
         let events = [
             mk_event(1, 55, 4.0, 8.0, false),
             mk_event(2, 60, 4.0, 8.0, false),
             mk_event(3, 65, 4.0, 8.0, false),
         ];
 
-        let pos_second = Pos2::new(time_to_x(6.0, now, w, r), midi_to_y(60.0, lo, hi, r));
-        assert_eq!(hit_test(&events, pos_second, now, w, lo, hi, r), Some(1));
+        let pos_second = Pos2::new(time_to_x(6.0, view_end, w, r), midi_to_y(60.0, lo, hi, r));
+        assert_eq!(
+            hit_test(&events, pos_second, view_end, w, lo, hi, r),
+            Some(1)
+        );
 
-        // Empty time space
-        let pos_empty = Pos2::new(time_to_x(1.0, now, w, r), midi_to_y(60.0, lo, hi, r));
-        assert_eq!(hit_test(&events, pos_empty, now, w, lo, hi, r), None);
+        let pos_empty = Pos2::new(time_to_x(1.0, view_end, w, r), midi_to_y(60.0, lo, hi, r));
+        assert_eq!(hit_test(&events, pos_empty, view_end, w, lo, hi, r), None);
     }
 
     #[test]
@@ -588,5 +1154,330 @@ mod tests {
         let tiny = mk_event(1, 60, 5.0, 5.005, false); // 5 ms -> ~0.4 px raw
         let block = event_rect(&tiny, 10.0, 10.0, 48.0, 72.0, r).expect("visible");
         assert!(block.width() >= theme::MIN_BLOCK_WIDTH - 1e-4);
+    }
+
+    // ---- P4B.6 required navigation tests ----
+
+    #[test]
+    fn ctrl_wheel_zoom_anchors_cursor_timestamp() {
+        let start = 10.0_f64;
+        let span = 10.0_f32;
+        let cursor_frac = 0.25_f32;
+        let t_cursor_before = start + cursor_frac as f64 * span as f64;
+
+        // zoom in
+        let (new_start, new_span) =
+            zoom_horizontal_at(start, span, cursor_frac, theme::H_ZOOM_IN_FACTOR);
+        assert!(new_span < span, "zoom in shrinks span");
+        let t_cursor_after = new_start + cursor_frac as f64 * new_span as f64;
+        assert!(
+            (t_cursor_before - t_cursor_after).abs() < 1e-6,
+            "cursor timestamp must stay anchored: before={t_cursor_before} after={t_cursor_after}"
+        );
+
+        // zoom out
+        let (new_start, new_span) =
+            zoom_horizontal_at(start, span, cursor_frac, theme::H_ZOOM_OUT_FACTOR);
+        assert!(new_span > span, "zoom out grows span");
+        let t_cursor_after = new_start + cursor_frac as f64 * new_span as f64;
+        assert!((t_cursor_before - t_cursor_after).abs() < 1e-6);
+
+        // span clamped
+        let (_, clamped) = zoom_horizontal_at(start, theme::MIN_WINDOW_SEC, cursor_frac, 0.01);
+        assert_eq!(clamped, theme::MIN_WINDOW_SEC);
+        let (_, clamped) = zoom_horizontal_at(start, theme::MAX_WINDOW_SEC, cursor_frac, 100.0);
+        assert_eq!(clamped, theme::MAX_WINDOW_SEC);
+
+        // apply_scroll wiring (Ctrl)
+        let mut state = test_state();
+        state.view_start_sec = start;
+        state.view_span_sec = span;
+        state.follow_live = true;
+        apply_scroll(
+            &mut state,
+            theme::SCROLL_PX_PER_SEMITONE, // one notch up
+            egui::Modifiers::CTRL,
+            cursor_frac,
+            0.5,
+            100.0, // render_now (total >= render_now keeps clamp room)
+            100.0, // max_event_end_sec
+        );
+        let t_cursor_after = state.view_start_sec + cursor_frac as f64 * state.view_span_sec as f64;
+        assert!((t_cursor_before - t_cursor_after).abs() < 1e-4);
+        assert!(state.view_span_sec < span);
+        assert!(!state.follow_live);
+    }
+
+    #[test]
+    fn shift_wheel_pans_horizontally_and_disables_follow_live() {
+        let mut state = test_state();
+        state.view_start_sec = 5.0;
+        state.view_span_sec = 10.0;
+        state.follow_live = true;
+        let render_now = 50.0; // total=50, max_start=40
+        let max_ev_end = 0.0;
+
+        // Shift + scroll (positive scroll_y) -> pan backwards in time by 10% of span
+        apply_scroll(
+            &mut state,
+            theme::SCROLL_PX_PER_SEMITONE,
+            egui::Modifiers::SHIFT,
+            0.5,
+            0.5,
+            render_now,
+            max_ev_end,
+        );
+        // -steps * H_SCROLL_FRACTION * span = -1 * 0.10 * 10 = -1.0
+        assert!(
+            (state.view_start_sec - 4.0).abs() < 1e-6,
+            "view_start={}",
+            state.view_start_sec
+        );
+        assert!(!state.follow_live, "shift+wheel disables follow_live");
+
+        // clamp at 0
+        apply_scroll(
+            &mut state,
+            1e6,
+            egui::Modifiers::SHIFT,
+            0.5,
+            0.5,
+            render_now,
+            max_ev_end,
+        );
+        assert_eq!(state.view_start_sec, 0.0);
+
+        // pure pan_horizontal clamp
+        assert_eq!(pan_horizontal(5.0, 100.0, 40.0), 40.0);
+        assert_eq!(pan_horizontal(5.0, -100.0, 40.0), 0.0);
+        assert!((pan_horizontal(5.0, 1.0, 40.0) - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn alt_wheel_zooms_vertically_within_bounds() {
+        let view = (48.0_f32, 72.0_f32); // span 24
+
+        // zoom in reduces span, keeps pitch at cursor anchored
+        let (lo, hi) = zoom_vertical_at(view, 0.5, theme::H_ZOOM_IN_FACTOR);
+        assert!(hi - lo < 24.0);
+        assert!(lo >= theme::MIDI_MIN && hi <= theme::MIDI_MAX);
+        let center_before = 0.5 * (view.0 + view.1);
+        let center_after = 0.5 * (lo + hi);
+        assert!((center_before - center_after).abs() < 1e-3);
+
+        // zoom out grows span, bounded [8, 87]
+        let mut v = view;
+        for _ in 0..200 {
+            v = zoom_vertical_at(v, 0.5, theme::H_ZOOM_OUT_FACTOR);
+        }
+        assert!(v.1 - v.0 <= theme::MAX_VISIBLE_SEMITONES + 1e-3);
+        assert!(v.0 >= theme::MIDI_MIN - 1e-3 && v.1 <= theme::MIDI_MAX + 1e-3);
+        let mut v = view;
+        for _ in 0..200 {
+            v = zoom_vertical_at(v, 0.5, theme::H_ZOOM_IN_FACTOR);
+        }
+        assert!(v.1 - v.0 >= theme::MIN_VISIBLE_SEMITONES - 1e-3);
+
+        // apply_scroll wiring (Alt) sets manual_view
+        let mut state = test_state();
+        state.view = view;
+        apply_scroll(&mut state, 40.0, egui::Modifiers::ALT, 0.5, 0.5, 0.0, 0.0);
+        assert!(state.manual_view);
+        assert!(state.view.1 - state.view.0 < 24.0);
+    }
+
+    #[test]
+    fn middle_drag_pans_2d() {
+        let mut state = test_state();
+        state.view_start_sec = 10.0;
+        state.view_span_sec = 10.0;
+        state.view = (48.0, 72.0);
+        let render_now = 100.0;
+        let max_ev_end = 100.0;
+
+        // drag right 100px on 800px canvas -> view_start -= 100/800 * span = 1.25
+        apply_middle_drag(
+            &mut state,
+            egui::vec2(100.0, 0.0),
+            800.0,
+            10.0,
+            render_now,
+            max_ev_end,
+        );
+        assert!(
+            (state.view_start_sec - 8.75).abs() < 1e-6,
+            "h-pan {}",
+            state.view_start_sec
+        );
+        assert!(!state.follow_live);
+
+        // drag down -> vertical pan (apply_vertical_scroll adds dy/row_h to lo)
+        let lo_before = state.view.0;
+        apply_middle_drag(
+            &mut state,
+            egui::vec2(0.0, 10.0),
+            800.0,
+            10.0,
+            render_now,
+            max_ev_end,
+        );
+        assert!(
+            (state.view.0 - (lo_before + 1.0)).abs() < 1e-3,
+            "v-pan {}",
+            state.view.0
+        );
+        assert!(state.manual_view);
+
+        // combined 2D
+        let vs_before = state.view_start_sec;
+        let lo_before = state.view.0;
+        apply_middle_drag(
+            &mut state,
+            egui::vec2(80.0, -10.0),
+            800.0,
+            10.0,
+            render_now,
+            max_ev_end,
+        );
+        assert!((state.view_start_sec - (vs_before - 1.0)).abs() < 1e-6); // -dx/w*span = -80/800*10
+        assert!((state.view.0 - (lo_before - 1.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ctrl_right_click_zooms_to_fit_notes() {
+        // notes spanning [2,45]s, MIDI 48..=72 -> frame [2,45] w/ padding, vertical [46,74]
+        let events = [
+            mk_event(1, 48, 2.0, 10.0, false),
+            mk_event(2, 60, 12.0, 30.0, false),
+            mk_event(3, 72, 31.0, 45.0, false),
+        ];
+        let fit = zoom_to_fit(&events).expect("fittable");
+        // horizontal [2,45] + 5% padding
+        assert!(
+            fit.view_start_sec < 2.0,
+            "view_start={}",
+            fit.view_start_sec
+        );
+        let view_end = fit.view_start_sec + fit.view_span_sec as f64;
+        assert!(view_end > 45.0, "view_end={view_end}");
+        assert!(fit.view_start_sec >= 0.0 && fit.view_span_sec >= (45.0 - 2.0) as f32);
+        // vertical [min_midi-2, max_midi+2]
+        assert!((fit.view.0 - 46.0).abs() < 1e-3, "lo={}", fit.view.0);
+        assert!((fit.view.1 - 74.0).abs() < 1e-3, "hi={}", fit.view.1);
+
+        // apply wiring
+        let mut state = test_state();
+        state.follow_live = true;
+        apply_zoom_to_fit(&mut state, &events, 50.0);
+        assert!(!state.follow_live);
+        assert!(state.manual_view);
+        assert!((state.view.0 - 46.0).abs() < 1e-3 && (state.view.1 - 74.0).abs() < 1e-3);
+
+        // empty -> None; apply resets to 10s live
+        assert!(zoom_to_fit(&[]).is_none());
+        let mut state = test_state();
+        state.follow_live = false;
+        state.view_span_sec = 99.0;
+        apply_zoom_to_fit(&mut state, &[], 50.0);
+        assert!(state.follow_live);
+        assert_eq!(state.view_span_sec, theme::DEFAULT_WINDOW_SEC);
+    }
+
+    #[test]
+    fn home_and_end_keys_jump_start_and_live() {
+        let mut state = test_state();
+        state.view_start_sec = 20.0;
+        state.view_span_sec = 10.0;
+        state.follow_live = true;
+        let render_now = 100.0;
+        let max_ev_end = 100.0;
+
+        // Home -> view_start=0, follow_live=false
+        apply_key(
+            &mut state,
+            egui::Key::Home,
+            egui::Modifiers::NONE,
+            render_now,
+            max_ev_end,
+        );
+        assert_eq!(state.view_start_sec, 0.0);
+        assert!(!state.follow_live);
+
+        // End -> follow_live=true (viewport snaps to [render_now-span, render_now] in `show`)
+        apply_key(
+            &mut state,
+            egui::Key::End,
+            egui::Modifiers::NONE,
+            render_now,
+            max_ev_end,
+        );
+        assert!(state.follow_live);
+
+        // Ctrl+= / Ctrl+- horizontal zoom in/out
+        let span_before = state.view_span_sec;
+        apply_key(
+            &mut state,
+            egui::Key::Equals,
+            egui::Modifiers::CTRL,
+            render_now,
+            max_ev_end,
+        );
+        assert!(state.view_span_sec < span_before);
+        let span_after = state.view_span_sec;
+        apply_key(
+            &mut state,
+            egui::Key::Minus,
+            egui::Modifiers::CTRL,
+            render_now,
+            max_ev_end,
+        );
+        assert!(state.view_span_sec > span_after);
+    }
+
+    // ---- P4B growing board + scrollbar ----
+
+    #[test]
+    fn total_duration_grows_and_pans_back() {
+        // total = max(render_now, max_event_end, view_span)
+        assert_eq!(total_duration_sec(120.0, 100.0, 10.0), 120.0);
+        assert_eq!(total_duration_sec(5.0, 0.0, 10.0), 10.0);
+        assert_eq!(total_duration_sec(50.0, 45.0, 10.0), 50.0);
+        assert!(total_duration_sec(f64::NAN, 0.0, 10.0).is_finite());
+
+        // note at 5..6 visible when panned back in a 120s board
+        let ev = [mk_event(1, 60, 5.0, 6.0, false)];
+        let total = total_duration_sec(120.0, max_event_end(&ev, 120.0), 10.0);
+        assert_eq!(total, 120.0);
+        let vis = visible_events(&ev, 10.0, 10.0);
+        assert_eq!(vis.len(), 1);
+
+        // max_start clamp
+        assert_eq!(max_start_sec(10.0, 120.0), 110.0);
+        assert_eq!(max_start_sec(10.0, 5.0), 0.0);
+        assert_eq!(clamp_view_start(1000.0, 10.0, 120.0), 110.0);
+        assert_eq!(clamp_view_start(-5.0, 10.0, 120.0), 0.0);
+    }
+
+    #[test]
+    fn scrollbar_thumb_positions_and_scrubs() {
+        let track = Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(100.0, 12.0));
+        // view [0,10] of total 100 -> thumb 10% width at left
+        let thumb = scrollbar_thumb_rect(track, 0.0, 10.0, 100.0);
+        assert!(
+            (thumb.width() - 10.0).abs() < 1e-3,
+            "thumb_w={}",
+            thumb.width()
+        );
+        assert!((thumb.left() - 0.0).abs() < 1e-3);
+        // midpoint -> thumb centered
+        let thumb = scrollbar_thumb_rect(track, 45.0, 10.0, 100.0);
+        assert!(
+            (thumb.center().x - track.center().x).abs() < 1.0,
+            "center={}",
+            thumb.center().x
+        );
+        // scrolled fully right
+        let thumb = scrollbar_thumb_rect(track, 90.0, 10.0, 100.0);
+        assert!((thumb.right() - track.right()).abs() < 1e-3);
     }
 }
