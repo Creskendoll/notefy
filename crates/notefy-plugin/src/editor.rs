@@ -10,7 +10,7 @@ use nih_plug::prelude::{GuiContext, ParentWindowHandle};
 use nih_plug_egui::egui::{self, Vec2};
 use nih_plug_egui::{create_egui_editor, resizable_window::ResizableWindow};
 use notefy_dsp::tracker::TrackerConfig;
-use notefy_dsp::PitchEstimate;
+use notefy_dsp::PitchFrame;
 use notefy_ui::{NotefyUi, UiActions};
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
@@ -105,7 +105,7 @@ struct EditorUserState {
 pub fn create(
     params: Arc<NotefyParams>,
     shared: Arc<AudioShared>,
-    consumer: rtrb::Consumer<PitchEstimate>,
+    consumer: rtrb::Consumer<PitchFrame>,
     audition_tx: rtrb::Producer<f32>,
 ) -> Option<Box<dyn Editor>> {
     let egui_state = params.editor_state.clone();

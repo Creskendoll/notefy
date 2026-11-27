@@ -4,7 +4,7 @@
 
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
-use notefy_dsp::AccidentalStyle;
+use notefy_dsp::{AccidentalStyle, MAX_VOICES};
 use std::sync::Arc;
 
 /// Mirror of `notefy_dsp::AccidentalStyle` deriving `nih_plug::Enum` so
@@ -63,6 +63,10 @@ pub struct NotefyParams {
     /// Show the live confidence meter in the HUD.
     #[id = "show_confidence"]
     pub show_confidence_meter: BoolParam,
+
+    /// Simultaneous notes detected and tracked; `1` keeps monophonic MPM.
+    #[id = "max_voices"]
+    pub max_voices: IntParam,
 }
 
 impl Default for NotefyParams {
@@ -125,7 +129,28 @@ impl NotefyParams {
             accidental_style: EnumParam::new("Accidentals", accidental_style),
             sync_transport: BoolParam::new("Sync Transport", true),
             show_confidence_meter: BoolParam::new("Show Confidence Meter", false),
+            max_voices: IntParam::new(
+                "Max Voices",
+                1,
+                IntRange::Linear {
+                    min: 1,
+                    max: MAX_VOICES as i32,
+                },
+            ),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_voices(mut self, max_voices: i32) -> Self {
+        self.max_voices = IntParam::new(
+            "Max Voices",
+            max_voices,
+            IntRange::Linear {
+                min: 1,
+                max: MAX_VOICES as i32,
+            },
+        );
+        self
     }
 
     #[cfg(test)]
@@ -166,7 +191,7 @@ mod tests {
             .map(|(id, ptr, _group)| (id, ptr))
             .collect();
 
-        assert_eq!(map.len(), 7, "expected exactly 7 host parameters");
+        assert_eq!(map.len(), 8, "expected exactly 8 host parameters");
 
         // (id, display_name, default, min, max, unit)
         let float_specs = [
@@ -229,6 +254,15 @@ mod tests {
             assert_eq!(conf_ptr.default_plain_value(), 0.0);
         }
         assert!(!params.show_confidence_meter.value());
+
+        let voices_ptr = map.get("max_voices").expect("missing param id max_voices");
+        unsafe {
+            assert_eq!(voices_ptr.name(), "Max Voices");
+            assert_eq!(voices_ptr.default_plain_value(), 1.0);
+            assert_eq!(voices_ptr.preview_plain(0.0), 1.0);
+            assert_eq!(voices_ptr.preview_plain(1.0), 8.0);
+        }
+        assert_eq!(params.max_voices.value(), 1);
     }
 
     #[test]
@@ -269,6 +303,7 @@ mod tests {
             ("sync_transport", 0.0),  // Off
             ("show_confidence", 0.0), // Off
             ("show_confidence", 1.0), // On
+            ("max_voices", 4.0),
         ];
         for (id, plain) in target_values {
             let ptr = map[id];
