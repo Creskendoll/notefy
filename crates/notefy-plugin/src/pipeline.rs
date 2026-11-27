@@ -2,7 +2,7 @@
 
 use notefy_dsp::history::NoteHistory;
 use notefy_dsp::tracker::{NoteTracker, TrackerConfig};
-use notefy_dsp::{AccidentalStyle, NoteEvent, PitchEstimate};
+use notefy_dsp::{AccidentalStyle, NoteEvent, NoteInfo, PitchEstimate, PitchFrame};
 use notefy_ui::{UiActions, VisualizerSnapshot};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -67,15 +67,17 @@ impl AudioShared {
     }
 }
 
-/// UI-thread pipeline: drains `rtrb::Consumer<PitchEstimate>` into `NoteTracker` + `NoteHistory`.
+/// UI-thread pipeline: drains `rtrb::Consumer<PitchFrame>` into `NoteTracker` + `NoteHistory`.
 ///
 /// Wrapped in a `parking_lot::Mutex` inside the editor user state solely to satisfy
 /// `create_egui_editor`'s `Sync` bound; the audio thread never locks it.
 pub struct UiPipeline {
-    consumer: rtrb::Consumer<PitchEstimate>,
+    consumer: rtrb::Consumer<PitchFrame>,
     tracker: NoteTracker,
     history: NoteHistory,
     current_pitch: Option<PitchEstimate>,
+    /// Cache of `tracker.active_notes()` so the snapshot can borrow it.
+    active_notes: Vec<NoteInfo>,
     sample_rate: f32,
     epoch_seen: u32,
     just_opened: bool,
@@ -97,7 +99,7 @@ pub struct UiPipeline {
 }
 
 impl UiPipeline {
-    pub fn new(consumer: rtrb::Consumer<PitchEstimate>, shared: &AudioShared) -> Self {
+    pub fn new(consumer: rtrb::Consumer<PitchFrame>, shared: &AudioShared) -> Self {
         let sample_rate = shared.sample_rate();
         let config = TrackerConfig::default();
         Self {
@@ -105,6 +107,7 @@ impl UiPipeline {
             tracker: NoteTracker::new(sample_rate, config),
             history: NoteHistory::new_permanent(),
             current_pitch: None,
+            active_notes: Vec::new(),
             sample_rate,
             epoch_seen: shared.epoch(),
             just_opened: false,
@@ -138,6 +141,7 @@ impl UiPipeline {
             // recorded notes and the playhead. The next segment re-anchors here.
             while self.consumer.pop().is_ok() {}
             self.tracker.finish(&mut self.history);
+            self.active_notes.clear();
             self.sample_rate = shared.sample_rate();
             self.tracker.set_sample_rate(self.sample_rate);
             self.record_anchor_raw_samples = None;
@@ -151,30 +155,33 @@ impl UiPipeline {
         if self.loaded_clip.is_some() {
             while self.consumer.pop().is_ok() {}
             self.current_pitch = None;
+            self.active_notes.clear();
             self.last_rx = now;
             return;
         }
 
-        while let Ok(est) = self.consumer.pop() {
+        while let Ok(frame) = self.consumer.pop() {
             if std::mem::take(&mut self.pending_punch_in) {
                 self.history.truncate_from(self.playhead_sec);
             }
             if self.record_anchor_raw_samples.is_none() {
-                self.record_anchor_raw_samples = Some(est.timestamp_samples);
+                self.record_anchor_raw_samples = Some(frame.timestamp_samples);
                 self.record_anchor_playhead_sec = self.playhead_sec;
             }
-            let remapped = self.remap(est);
-            self.tracker.process(&remapped, &mut self.history);
-            self.current_pitch = est.is_voiced.then_some(est);
+            let remapped = self.remap(frame);
+            self.tracker.process_frame(&remapped, &mut self.history);
+            self.current_pitch = (frame.voice_count > 0).then(|| frame.primary_estimate());
+            self.active_notes = self.tracker.active_notes();
             self.playhead_sec = self.tracker.now_sec().max(self.playhead_sec);
             self.last_rx = now;
         }
         self.history.prune(self.tracker.now_sec());
 
         if now.saturating_duration_since(self.last_rx) > STALL_TIMEOUT {
-            if self.tracker.active_note().is_some() || self.current_pitch.is_some() {
+            if !self.active_notes.is_empty() || self.current_pitch.is_some() {
                 self.tracker.finish(&mut self.history);
                 self.current_pitch = None;
+                self.active_notes.clear();
             }
             // Playback resumes relative to the playhead, not the detector's raw clock.
             self.record_anchor_raw_samples = None;
@@ -182,24 +189,24 @@ impl UiPipeline {
     }
 
     /// Map a detector timestamp onto the timeline, anchored at the current segment start.
-    fn remap(&self, est: PitchEstimate) -> PitchEstimate {
+    fn remap(&self, frame: PitchFrame) -> PitchFrame {
         let anchor = self
             .record_anchor_raw_samples
-            .unwrap_or(est.timestamp_samples);
-        let delta = est.timestamp_samples.saturating_sub(anchor);
+            .unwrap_or(frame.timestamp_samples);
+        let delta = frame.timestamp_samples.saturating_sub(anchor);
         let sr = self.sample_rate.max(1.0) as f64;
         let timeline_sec = self.record_anchor_playhead_sec + delta as f64 / sr;
-        PitchEstimate {
+        PitchFrame {
             timestamp_samples: (timeline_sec * sr).round().max(0.0) as u64,
-            ..est
+            ..frame
         }
     }
 
     pub fn snapshot(&mut self) -> VisualizerSnapshot<'_> {
         VisualizerSnapshot {
             current_pitch: self.current_pitch,
-            active_note: self.tracker.active_note(),
-            active_notes: &[],
+            active_note: self.active_notes.first().copied(),
+            active_notes: &self.active_notes,
             events: self.history.events(),
             now_sec: self.playhead_sec,
             sample_rate: self.sample_rate,
@@ -214,6 +221,7 @@ impl UiPipeline {
         self.history.reset();
         self.tracker.reset();
         self.current_pitch = None;
+        self.active_notes.clear();
         for ev in analyzed.events {
             let end_sec = ev.end_sec;
             self.history.begin_event(ev);
@@ -234,6 +242,7 @@ impl UiPipeline {
         self.tracker.finish(&mut self.history);
         self.tracker.reset();
         self.current_pitch = None;
+        self.active_notes.clear();
         self.playhead_sec = target_sec.max(0.0);
         self.record_anchor_raw_samples = None;
         self.pending_punch_in = true;
@@ -279,6 +288,7 @@ impl UiPipeline {
     pub fn set_config(&mut self, config: TrackerConfig) {
         self.config = config;
         self.tracker.set_config(config);
+        self.active_notes = self.tracker.active_notes();
     }
 
     pub fn window_sec(&self) -> f32 {
@@ -297,17 +307,24 @@ impl UiPipeline {
         if actions.clear_history {
             self.history.reset();
             self.tracker.reset();
+            self.active_notes.clear();
             self.clear_clip();
             self.playhead_sec = 0.0;
             self.record_anchor_raw_samples = None;
             self.pending_punch_in = false;
         }
         if let Some(id) = actions.delete_note_id {
-            let was_active = self.history.active().is_some_and(|ev| ev.id == id);
+            // `history.active()` only inspects the newest event, so scan every active one.
+            let was_active = self
+                .history
+                .events()
+                .iter()
+                .any(|ev| ev.is_active && ev.id == id);
             self.history.remove_by_id(id);
             // The tracker would otherwise keep updating the deleted event.
             if was_active {
                 self.tracker.reset();
+                self.active_notes.clear();
             }
         }
         if actions.toggle_accidental_style {
@@ -316,6 +333,7 @@ impl UiPipeline {
                 AccidentalStyle::Flats => AccidentalStyle::Sharps,
             };
             self.tracker.set_config(self.config);
+            self.active_notes = self.tracker.active_notes();
         }
     }
 }
@@ -328,34 +346,50 @@ mod tests {
     const SR: f32 = 48_000.0;
     const HOP: u64 = 256;
 
-    fn voiced(midi: u8, frame_idx: u64) -> PitchEstimate {
-        PitchEstimate {
+    fn voiced(midi: u8, frame_idx: u64) -> PitchFrame {
+        PitchFrame::from_mono(PitchEstimate {
             frequency_hz: midi_to_hz(midi as f32, 440.0),
             confidence: 0.95,
             rms_db: -18.0,
             is_voiced: true,
             timestamp_samples: frame_idx * HOP,
-        }
+        })
     }
 
-    fn unvoiced(frame_idx: u64) -> PitchEstimate {
-        PitchEstimate {
+    fn unvoiced(frame_idx: u64) -> PitchFrame {
+        PitchFrame::from_mono(PitchEstimate {
             frequency_hz: 0.0,
             confidence: 0.0,
             rms_db: -120.0,
             is_voiced: false,
             timestamp_samples: frame_idx * HOP,
-        }
+        })
     }
 
-    fn make_pipeline() -> (rtrb::Producer<PitchEstimate>, AudioShared, UiPipeline) {
+    fn chord(midis: &[u8], frame_idx: u64) -> PitchFrame {
+        let mut frame = PitchFrame {
+            rms_db: -18.0,
+            timestamp_samples: frame_idx * HOP,
+            ..PitchFrame::default()
+        };
+        for (voice, &midi) in frame.voices.iter_mut().zip(midis) {
+            *voice = notefy_dsp::PitchVoice {
+                frequency_hz: midi_to_hz(midi as f32, 440.0),
+                confidence: 0.95,
+            };
+            frame.voice_count += 1;
+        }
+        frame
+    }
+
+    fn make_pipeline() -> (rtrb::Producer<PitchFrame>, AudioShared, UiPipeline) {
         let (prod, cons) = rtrb::RingBuffer::new(RING_CAPACITY);
         let shared = AudioShared::new(SR);
         let pipe = UiPipeline::new(cons, &shared);
         (prod, shared, pipe)
     }
 
-    fn push_note(prod: &mut rtrb::Producer<PitchEstimate>, midi: u8, start_frame: u64, count: u64) {
+    fn push_note(prod: &mut rtrb::Producer<PitchFrame>, midi: u8, start_frame: u64, count: u64) {
         for i in 0..count {
             prod.push(voiced(midi, start_frame + i)).unwrap();
         }
@@ -390,13 +424,13 @@ mod tests {
 
         // New epoch frames (timestamps restart at 0) continue from the playhead.
         for i in 1..=30 {
-            prod.push(PitchEstimate {
+            prod.push(PitchFrame::from_mono(PitchEstimate {
                 frequency_hz: 440.0,
                 confidence: 0.95,
                 rms_db: -18.0,
                 is_voiced: true,
                 timestamp_samples: i * 512,
-            })
+            }))
             .unwrap();
         }
         pipe.pump_at(&shared, t0 + Duration::from_millis(32));
@@ -475,7 +509,7 @@ mod tests {
         );
     }
 
-    fn recorded_notes_pipe() -> (rtrb::Producer<PitchEstimate>, AudioShared, UiPipeline) {
+    fn recorded_notes_pipe() -> (rtrb::Producer<PitchFrame>, AudioShared, UiPipeline) {
         let (prod, shared, mut pipe) = make_pipeline();
 
         // C4 [0.0, 2.0], E4 [3.0, 5.0] as if recorded earlier; playhead at 5.0.
@@ -611,10 +645,10 @@ mod tests {
         // Consumer receives the oldest RING_CAPACITY frames (1..=256).
         let mut count = 0usize;
         let mut last_ts = 0u64;
-        while let Ok(est) = pipe.consumer.pop() {
+        while let Ok(frame) = pipe.consumer.pop() {
             count += 1;
-            assert_eq!(est.timestamp_samples, count as u64 * HOP);
-            last_ts = est.timestamp_samples;
+            assert_eq!(frame.timestamp_samples, count as u64 * HOP);
+            last_ts = frame.timestamp_samples;
         }
         assert_eq!(count, RING_CAPACITY);
         assert_eq!(last_ts, RING_CAPACITY as u64 * HOP);
@@ -644,6 +678,28 @@ mod tests {
         assert!(snap.events.is_empty());
         assert!(snap.active_note.is_none());
         assert_eq!(snap.now_sec, 0.0, "next take starts at 0 s");
+    }
+
+    #[test]
+    fn pipeline_poly_chord_updates_active_notes() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let t0 = Instant::now();
+        pipe.set_config(TrackerConfig {
+            max_voices: 4,
+            ..TrackerConfig::default()
+        });
+
+        for i in 1..=20 {
+            prod.push(chord(&[60, 64, 67], i)).unwrap();
+        }
+        pipe.pump_at(&shared, t0);
+
+        let snap = pipe.snapshot();
+        let active: Vec<u8> = snap.active_notes.iter().map(|n| n.midi).collect();
+        assert_eq!(active, vec![60, 64, 67], "active_notes");
+        assert_eq!(snap.active_note.map(|n| n.midi), Some(60));
+        let events: Vec<u8> = snap.events.iter().map(|e| e.midi).collect();
+        assert_eq!(events, vec![60, 64, 67], "events");
     }
 
     #[test]

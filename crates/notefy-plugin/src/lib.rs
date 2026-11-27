@@ -5,7 +5,7 @@
 
 use nih_plug::prelude::*;
 use notefy_dsp::pitch::PitchDetector;
-use notefy_dsp::PitchEstimate;
+use notefy_dsp::{PitchFrame, MAX_VOICES};
 use std::sync::Arc;
 
 pub mod audition;
@@ -25,8 +25,8 @@ pub struct NotefyPlugin {
     params: Arc<NotefyParams>,
     shared: Arc<AudioShared>,
     detector: PitchDetector,
-    producer: rtrb::Producer<PitchEstimate>,
-    consumer: Option<rtrb::Consumer<PitchEstimate>>,
+    producer: rtrb::Producer<PitchFrame>,
+    consumer: Option<rtrb::Consumer<PitchFrame>>,
     audition_rx: rtrb::Consumer<f32>,
     audition_tx: Option<rtrb::Producer<f32>>,
     was_editor_open: bool,
@@ -97,21 +97,23 @@ impl NotefyPlugin {
             return;
         }
 
-        // Lock-free atomic read once per process() call; never call ParamSetter on audio thread.
+        // Lock-free atomic reads once per process() call; never call ParamSetter on audio thread.
         self.detector
             .set_noise_gate_db(self.params.noise_gate_db.value());
+        let voices = self.params.max_voices.value().clamp(1, MAX_VOICES as i32) as u8;
+        self.detector.set_max_voices(voices);
 
         let producer = &mut self.producer;
         let shared = &self.shared;
-        let mut on_estimate = |est: PitchEstimate| {
-            if producer.push(est).is_err() {
+        let mut on_frame = |frame: PitchFrame| {
+            if producer.push(frame).is_err() {
                 shared.record_drop();
             }
         };
 
         match channels {
-            [left, right, ..] => self.detector.push_stereo(left, right, &mut on_estimate),
-            [mono] => self.detector.push_samples(mono, &mut on_estimate),
+            [left, right, ..] => self.detector.push_stereo_poly(left, right, &mut on_frame),
+            [mono] => self.detector.push_samples_poly(mono, &mut on_frame),
             [] => {}
         }
     }
@@ -132,11 +134,13 @@ impl NotefyPlugin {
     }
 
     /// Shared by `Plugin::initialize()` and unit tests. Re-applies `noise_gate_db`
-    /// right after `prepare()` because `prepare()` resets the detector gate to -50 dB.
+    /// and `max_voices` right after `prepare()` because `prepare()` resets the detector.
     fn prepare_detector(&mut self, sample_rate: f32) {
         self.detector.prepare(sample_rate);
         self.detector
             .set_noise_gate_db(self.params.noise_gate_db.value());
+        let voices = self.params.max_voices.value().clamp(1, MAX_VOICES as i32) as u8;
+        self.detector.set_max_voices(voices);
         self.shared.set_sample_rate(sample_rate);
         self.shared.bump_epoch();
     }
@@ -217,7 +221,8 @@ impl Plugin for NotefyPlugin {
 
 impl ClapPlugin for NotefyPlugin {
     const CLAP_ID: &'static str = "dev.notefy.notefy";
-    const CLAP_DESCRIPTION: Option<&'static str> = Some("Real-time monophonic note visualizer");
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("Real-time monophonic & polyphonic note visualizer");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
     const CLAP_FEATURES: &'static [ClapFeature] =
@@ -766,8 +771,8 @@ mod tests {
         ));
         plugin.process_block(&mut l, &mut r);
         let mut voiced_after = 0usize;
-        while let Ok(est) = consumer.pop() {
-            if est.is_voiced {
+        while let Ok(frame) = consumer.pop() {
+            if frame.voice_count > 0 {
                 voiced_after += 1;
             }
         }
@@ -802,10 +807,10 @@ mod tests {
             assert_eq!(l.iter().map(|s| s.to_bits()).collect::<Vec<_>>(), orig_l);
             assert_eq!(r.iter().map(|s| s.to_bits()).collect::<Vec<_>>(), orig_r);
 
-            while let Ok(est) = consumer.pop() {
-                assert!(est.timestamp_samples > last_ts);
-                last_ts = est.timestamp_samples;
-                if est.is_voiced {
+            while let Ok(frame) = consumer.pop() {
+                assert!(frame.timestamp_samples > last_ts);
+                last_ts = frame.timestamp_samples;
+                if frame.voice_count > 0 {
                     voiced += 1;
                 }
             }

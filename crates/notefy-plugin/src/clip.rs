@@ -122,11 +122,12 @@ pub fn analyze_clip(clip: LoadedClip, config: TrackerConfig, noise_gate_db: f32)
     let mut detector = PitchDetector::new();
     detector.prepare(clip.sample_rate);
     detector.set_noise_gate_db(noise_gate_db);
+    detector.set_max_voices(config.max_voices);
     let mut tracker = NoteTracker::new(clip.sample_rate, config);
     let mut history = NoteHistory::new_permanent();
 
     for chunk in clip.samples.chunks(ANALYSIS_CHUNK) {
-        detector.push_samples(chunk, |est| tracker.process(&est, &mut history));
+        detector.push_samples_poly(chunk, |frame| tracker.process_frame(&frame, &mut history));
     }
     tracker.finish(&mut history);
 
@@ -201,6 +202,59 @@ mod tests {
         assert_eq!(analyzed.events.len(), 1, "{:?}", analyzed.events);
         assert_eq!(analyzed.events[0].midi, 69);
         assert!(!analyzed.events[0].is_active);
+    }
+
+    #[test]
+    fn clip_analyze_poly_chord() {
+        use notefy_dsp::midi_to_hz;
+
+        let sample_rate = SR as f32;
+        let midis = [60u8, 64, 67];
+        let samples: Vec<f32> = (0..SR as usize)
+            .map(|i| {
+                let t = i as f32 / sample_rate;
+                midis
+                    .iter()
+                    .map(|&midi| {
+                        0.2 * (std::f32::consts::TAU * midi_to_hz(midi as f32, 440.0) * t).sin()
+                    })
+                    .sum::<f32>()
+            })
+            .collect();
+
+        let clip = LoadedClip {
+            name: "chord.wav".to_owned(),
+            sample_rate,
+            samples,
+        };
+        let config = TrackerConfig {
+            max_voices: 4,
+            ..TrackerConfig::default()
+        };
+        let analyzed = analyze_clip(clip, config, -50.0);
+
+        let mut chord: Vec<u8> = analyzed
+            .events
+            .iter()
+            .map(|ev| ev.midi)
+            .filter(|midi| midis.contains(midi))
+            .collect();
+        chord.sort_unstable();
+        chord.dedup();
+        assert_eq!(chord, midis, "{:?}", analyzed.events);
+
+        // The tracked chord tones overlap on the timeline.
+        let first_end = analyzed
+            .events
+            .iter()
+            .find(|ev| ev.midi == midis[0])
+            .map(|ev| ev.end_sec);
+        let second_start = analyzed
+            .events
+            .iter()
+            .find(|ev| ev.midi == midis[1])
+            .map(|ev| ev.start_sec);
+        assert!(first_end > second_start, "{:?}", analyzed.events);
     }
 
     #[test]

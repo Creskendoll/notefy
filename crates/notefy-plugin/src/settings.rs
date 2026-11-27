@@ -9,8 +9,10 @@ use nih_plug::prelude::ParamSetter;
 use nih_plug_egui::egui;
 use nih_plug_egui::widgets::ParamSlider;
 use notefy_dsp::tracker::TrackerConfig;
+use notefy_dsp::MAX_VOICES;
 
 const ACCIDENTALS_TOOLTIP: &str = "Display sharp (C#) or flat (Db) note names";
+const MAX_VOICES_TOOLTIP: &str = "1 = monophonic MPM; 2-8 = polyphonic multi-F0";
 
 /// Build a `TrackerConfig` from the current host parameter values.
 /// `release_hang_ms` and `hysteresis_cents` stay at their v1 defaults.
@@ -20,6 +22,7 @@ pub fn tracker_config(params: &NotefyParams) -> TrackerConfig {
         min_note_duration_ms: params.min_note_ms.value(),
         a4_hz: params.a4_hz.value(),
         accidental_style: params.accidental_style.value().into(),
+        max_voices: params.max_voices.value().clamp(1, MAX_VOICES as i32) as u8,
         ..TrackerConfig::default()
     }
 }
@@ -55,6 +58,11 @@ pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter) {
 
                     ui.label("Min Note Duration");
                     ui.add(ParamSlider::for_param(&params.min_note_ms, setter));
+                    ui.end_row();
+
+                    ui.label("Max Voices").on_hover_text(MAX_VOICES_TOOLTIP);
+                    ui.add(ParamSlider::for_param(&params.max_voices, setter))
+                        .on_hover_text(MAX_VOICES_TOOLTIP);
                     ui.end_row();
 
                     ui.label("Accidentals").on_hover_text(ACCIDENTALS_TOOLTIP);
@@ -98,13 +106,15 @@ mod tests {
         assert_eq!(tracker_config(&default_params), TrackerConfig::default());
 
         let custom =
-            NotefyParams::with_test_values(-35.0, 0.8, 432.0, 120.0, AccidentalStyleParam::Flats);
+            NotefyParams::with_test_values(-35.0, 0.8, 432.0, 120.0, AccidentalStyleParam::Flats)
+                .with_max_voices(4);
         let cfg = tracker_config(&custom);
         let def = TrackerConfig::default();
         assert!((cfg.min_confidence - 0.8).abs() < 1e-4);
         assert!((cfg.a4_hz - 432.0).abs() < 1e-4);
         assert!((cfg.min_note_duration_ms - 120.0).abs() < 1e-4);
         assert_eq!(cfg.accidental_style, AccidentalStyle::Flats);
+        assert_eq!(cfg.max_voices, 4);
         assert_eq!(cfg.release_hang_ms, def.release_hang_ms);
         assert_eq!(cfg.hysteresis_cents, def.hysteresis_cents);
     }
