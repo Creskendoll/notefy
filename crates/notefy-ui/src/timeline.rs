@@ -659,6 +659,24 @@ fn is_black_key(midi: i32) -> bool {
     matches!(midi.rem_euclid(12), 1 | 3 | 6 | 8 | 10)
 }
 
+/// Translucent drop-zone shown while a file is dragged over the window.
+fn paint_drop_overlay(painter: &egui::Painter, rect: Rect) {
+    painter.rect_filled(rect, CornerRadius::same(6), theme::DROP_OVERLAY);
+    painter.rect_stroke(
+        rect.shrink(2.0),
+        CornerRadius::same(6),
+        Stroke::new(2.0_f32, theme::ACCENT),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "Drop audio clip to analyze",
+        FontId::proportional(16.0),
+        theme::TEXT,
+    );
+}
+
 // ---- main widget ------------------------------------------------------------
 
 /// Render the scrolling piano-roll timeline (gutter + grid + blocks + playhead + hover tooltip + scrollbar).
@@ -959,6 +977,11 @@ pub(crate) fn show(
         ],
         Stroke::new(2.0_f32, theme::ACCENT),
     );
+
+    // Drop-zone overlay while files are dragged over the window
+    if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
+        paint_drop_overlay(&painter, canvas_rect);
+    }
 
     // Hover tooltip inspection
     if response.hovered() {
