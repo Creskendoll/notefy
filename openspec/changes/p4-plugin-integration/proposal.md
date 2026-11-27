@@ -8,7 +8,7 @@ With polyphonic DSP detection (`p2-a`), polyphonic tracking/history (`p2-b`), an
 
 - Add `#[id = "max_voices"] pub max_voices: IntParam` (`1..=8`, default `1`) to `NotefyParams` (`crates/notefy-plugin/src/params.rs`).
 - Add `"Max Voices"` `ParamSlider` to `settings::show` and wire `max_voices` into `settings::tracker_config` (`crates/notefy-plugin/src/settings.rs`).
-- Switch `NotefyPlugin` (`crates/notefy-plugin/src/lib.rs`) and `UiPipeline` (`crates/notefy-plugin/src/pipeline.rs`) from `rtrb::RingBuffer<PitchEstimate>` to `rtrb::RingBuffer<PitchFrame>`.
+- Switch `NotefyPlugin` (`crates/notefy-plugin/src/lib.rs`), `editor::create` (`crates/notefy-plugin/src/editor.rs`), and `UiPipeline` (`crates/notefy-plugin/src/pipeline.rs`) from `rtrb::RingBuffer<PitchEstimate>` to `rtrb::RingBuffer<PitchFrame>`.
 - In `NotefyPlugin::capture`, read `self.params.max_voices.value() as u8` via atomic `IntParam::value()`, call `self.detector.set_max_voices(...)`, and run `push_samples_poly` / `push_stereo_poly`.
 - In `UiPipeline`, call `tracker.process_frame(&frame, &mut history)`, store `active_notes: Vec<NoteInfo>`, and pass `&self.active_notes` in `VisualizerSnapshot`.
 - Update `crates/notefy-plugin/src/clip.rs` (`analyze_clip`) to use `config.max_voices` with `push_samples_poly` + `process_frame`.
@@ -19,6 +19,7 @@ With polyphonic DSP detection (`p2-a`), polyphonic tracking/history (`p2-b`), an
 - **Owned crates/files:**
   - `crates/notefy-plugin/src/params.rs`
   - `crates/notefy-plugin/src/settings.rs`
+  - `crates/notefy-plugin/src/editor.rs`
   - `crates/notefy-plugin/src/lib.rs`
   - `crates/notefy-plugin/src/pipeline.rs`
   - `crates/notefy-plugin/src/clip.rs`

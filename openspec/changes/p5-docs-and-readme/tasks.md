@@ -2,8 +2,8 @@
 
 ## 1. Update README & Project Docs
 
-- [ ] 1.1 Update `README.md` intro, Features & Controls (`Max Voices`), CLI examples (`--chord`, `--max-voices`), UI Preview (`P` shortcut), Architecture (`PitchFrame`, `multi_f0`), and Scope & Limitations.
-- [ ] 1.2 Optionally refresh `docs/preview.png` via `cargo run -p notefy-ui --example preview -- --screenshot docs/preview.png` so the screenshot reflects the latest UI.
+- [ ] 1.1 Update `README.md` intro, Features & Controls (`Max Voices`), CLI examples (`--chord`, `--max-voices`), UI Preview (`P` shortcut and `--poly` flag), Architecture (`PitchFrame`, `multi_f0`), and Scope & Limitations.
+- [ ] 1.2 Optionally refresh `docs/preview.png` via `cargo run -p notefy-ui --example preview -- --poly --screenshot docs/preview.png` so the screenshot reflects the latest UI.
 - [ ] 1.3 Update `AGENTS.md` and `openspec/config.yaml` scope/context lines to reflect polyphonic support (`max_voices: 1..=8`) while keeping guitar tabs out of scope.
 
 ## Manual Validation Checkpoint

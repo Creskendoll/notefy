@@ -2,13 +2,13 @@
 
 ## 1. Host Parameter & Settings UI
 
-- [ ] 1.1 Add `#[id = "max_voices"] pub max_voices: IntParam` (`1..=MAX_VOICES as i32`, default `1`) to `NotefyParams` in `crates/notefy-plugin/src/params.rs`.
+- [ ] 1.1 Add `#[id = "max_voices"] pub max_voices: IntParam` (`1..=MAX_VOICES as i32`, default `1`) and `#[cfg(test)] with_max_voices` helper to `NotefyParams` in `crates/notefy-plugin/src/params.rs`; update existing tests `param_ids_defaults_ranges_are_stable` (7 -> 8 params + `max_voices` assertions) and `params_state_roundtrip`.
 - [ ] 1.2 Wire `max_voices` in `crates/notefy-plugin/src/settings.rs` (`tracker_config` and `"Max Voices"` `ParamSlider` in `show`) and update `settings::tests::tracker_config_from_params`.
 
 ## 2. Audio-to-UI Ring Buffer & Clip Analysis
 
-- [ ] 2.1 Switch `NotefyPlugin` (`crates/notefy-plugin/src/lib.rs`) to `rtrb::RingBuffer<PitchFrame>`, read `self.params.max_voices.value()` in `capture()`, call `detector.set_max_voices`, and use `push_samples_poly` / `push_stereo_poly`.
-- [ ] 2.2 Switch `UiPipeline` (`crates/notefy-plugin/src/pipeline.rs`) to `rtrb::Consumer<PitchFrame>`, process frames with `tracker.process_frame`, cache `active_notes`, and populate `VisualizerSnapshot.active_notes`.
+- [ ] 2.1 Switch `NotefyPlugin` (`crates/notefy-plugin/src/lib.rs`) and `editor::create` (`crates/notefy-plugin/src/editor.rs`) to `rtrb::RingBuffer<PitchFrame>` / `rtrb::Consumer<PitchFrame>`, apply `set_max_voices` in `prepare_detector()` and `capture()`, use `push_samples_poly` / `push_stereo_poly`, and update existing consumer tests in `lib.rs` (`frame.voice_count > 0`).
+- [ ] 2.2 Switch `UiPipeline` (`crates/notefy-plugin/src/pipeline.rs`) to `rtrb::Consumer<PitchFrame>`, update `remap` to `PitchFrame`, set `current_pitch = (frame.voice_count > 0).then(|| frame.primary_estimate())`, process frames with `tracker.process_frame`, cache `active_notes` (clearing it on epoch/clip/stall/seek/clear paths), fix `delete_note_id` active check across all active events, populate `VisualizerSnapshot.active_notes`, and update existing `pipeline.rs` test helpers to `PitchFrame`.
 - [ ] 2.3 Update `analyze_clip` in `crates/notefy-plugin/src/clip.rs` to set `detector.set_max_voices(config.max_voices)` and use `push_samples_poly` + `process_frame`.
 - [ ] 2.4 Add integration tests in `crates/notefy-plugin` (`pipeline_poly_chord_updates_active_notes`, `clip_analyze_poly_chord`) and run `cargo test -p notefy-plugin`.
 
