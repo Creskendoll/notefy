@@ -1,6 +1,4 @@
 //! End-to-end DSP pipeline test: synthetic melody → `PitchDetector` → `NoteTracker` → `NoteHistory`.
-//!
-//! Checkpoint 2 gate (`openspec/changes/p2-plugin-integration/design.md`).
 
 use notefy_dsp::history::NoteHistory;
 use notefy_dsp::midi_to_hz;

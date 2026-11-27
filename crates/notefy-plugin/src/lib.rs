@@ -50,8 +50,8 @@ impl Default for NotefyPlugin {
 }
 
 impl NotefyPlugin {
-    /// Takes the UI-thread half of the audition ring; `p6c` passes it to the
-    /// editor so clicked notes can stream samples to the audio thread.
+    /// Takes the UI-thread half of the audition ring so the editor can stream
+    /// clicked-note samples to the audio thread.
     pub fn take_audition_tx(&mut self) -> Option<rtrb::Producer<f32>> {
         self.audition_tx.take()
     }
@@ -203,7 +203,7 @@ impl Plugin for NotefyPlugin {
         self.shared.bump_epoch();
     }
 
-    /// Transparent passthrough: analyzes audio in place without modifying samples.
+    /// Capture the input, then mix queued audition samples into the output.
     fn process(
         &mut self,
         buffer: &mut Buffer,

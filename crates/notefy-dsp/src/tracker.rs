@@ -1,6 +1,4 @@
 //! Temporal stabilization of `PitchEstimate` frames into `NoteEvent`s.
-//!
-//! See `openspec/CONTRACTS.md` §5.3.
 
 use crate::history::NoteHistory;
 use crate::note::{freq_to_note, hz_to_midi_f64};

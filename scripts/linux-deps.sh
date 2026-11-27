@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # Notefy Linux system dependencies (needed by baseview/OpenGL/standalone).
-# This exact list is the one documented in openspec/CONTRACTS.md §1. It was not
-# executed by p0 because the bootstrap machine was Windows; CI (p3b) installs
-# it on Ubuntu before building.
+# Installed by Linux CI before building.
 #
 # Verified package set:
 #   build-essential pkg-config libasound2-dev libjack-dev libgl1-mesa-dev

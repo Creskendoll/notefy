@@ -1,4 +1,4 @@
-//! SMF Format 0 export tests (`openspec/changes/p5a-midi-export/specs/midi-export/spec.md`).
+//! SMF Format 0 export tests.
 
 use notefy_dsp::midi::{events_to_midi_bytes, PPQN};
 use notefy_dsp::NoteEvent;

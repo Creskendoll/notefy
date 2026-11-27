@@ -1,6 +1,4 @@
 //! Lock-free audio-to-UI pipeline glue (`AudioShared`, `UiPipeline`).
-//!
-//! Contract: `openspec/CONTRACTS.md` §6 and `openspec/changes/p2-plugin-integration/design.md`.
 
 use notefy_dsp::history::NoteHistory;
 use notefy_dsp::tracker::{NoteTracker, TrackerConfig};

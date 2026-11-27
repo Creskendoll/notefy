@@ -1,6 +1,6 @@
 # Notefy
 
-A real-time monophonic note detection and visualization audio plugin (VST3 / CLAP + standalone) built in Rust. Audio passes through untouched with zero latency.
+A real-time monophonic note detection and visualization audio plugin (VST3 / CLAP + standalone) built in Rust. Input audio passes through with zero latency; clicked notes can be auditioned through the built-in synth.
 
 ![Notefy UI preview](docs/preview.png)
 
@@ -143,7 +143,7 @@ crates/
 xtask/             # nih_plug_xtask bundler
 ```
 
-**Threading model**: the real-time audio thread runs only `PitchDetector` (zero heap allocations, locks, or I/O; skipped while the editor is closed) and sends `PitchEstimate` frames over a lock-free `rtrb` ring buffer (capacity 256) plus atomics (`sample_rate`, `reset_epoch`) to the UI thread, which owns `NoteTracker` and `NoteHistory`. See [`openspec/CONTRACTS.md`](openspec/CONTRACTS.md) for frozen types, signatures, and defaults.
+**Threading model**: the real-time audio thread runs `PitchDetector` and the audition mixer with zero heap allocations, locks, or I/O. Pitch detection is skipped while the editor is closed and sends `PitchEstimate` frames over a lock-free `rtrb` ring buffer (capacity 256) plus atomics (`sample_rate`, `reset_epoch`) to the UI thread, which owns `NoteTracker` and `NoteHistory`.
 
 ## Scope & Limitations (Iteration 1)
 

@@ -1,7 +1,4 @@
-//! Shared, frozen data types and pure music helpers.
-//!
-//! Owner: p0. Phase 1 agents must not change this file; see
-//! `openspec/CONTRACTS.md` §4 and the Contract Bump Protocol.
+//! Shared data types and pure music helpers.
 
 /// One pitch-analysis frame, emitted every hop. `Copy`, 24 bytes → cheap to send through rtrb.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -34,9 +31,9 @@ pub struct NoteInfo {
 pub struct NoteEvent {
     pub id: u64, // unique, strictly increasing per tracker (never reused, survives clear)
     pub midi: u8,
-    pub start_sec: f64, // timestamp of the FIRST frame of the note (backdated, see p1b)
-    pub end_sec: f64,   // timestamp of the LAST voiced frame so far; == now for the active note
-    pub avg_cents: f32, // mean cents deviation over the note
+    pub start_sec: f64,  // timestamp of the FIRST frame of the note (backdated)
+    pub end_sec: f64,    // timestamp of the LAST voiced frame so far; == now for the active note
+    pub avg_cents: f32,  // mean cents deviation over the note
     pub confidence: f32, // mean confidence over the note
     pub is_active: bool, // true while the note is still sounding
 }

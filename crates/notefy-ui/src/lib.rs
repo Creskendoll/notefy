@@ -1,6 +1,6 @@
 //! egui visualizer widgets for Notefy.
 //!
-//! This crate must not depend on `nih_plug` (see `openspec/CONTRACTS.md` §1).
+//! This crate must not depend on `nih_plug`.
 
 use notefy_dsp::{AccidentalStyle, NoteEvent, NoteInfo, PitchEstimate};
 use std::time::Instant;
@@ -16,16 +16,16 @@ pub struct VisualizerSnapshot<'a> {
     pub active_note: Option<NoteInfo>,
     /// Chronological; includes the active event as the last element.
     pub events: &'a [NoteEvent],
-    /// Audio time of the playhead (right edge of the timeline).
+    /// Audio time of the playhead.
     pub now_sec: f64,
     pub sample_rate: f32,
     /// Labels use this.
     pub accidental_style: AccidentalStyle,
-    /// Visible time span; p3a turns this into a parameter.
+    /// Visible time span.
     pub window_sec: f32,
 }
 
-/// An audio file dropped onto the window (`p5c` decodes it; this crate never touches bytes).
+/// An audio file dropped onto the window; the host decodes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DroppedAudio {
     pub name: String,
@@ -59,9 +59,9 @@ pub struct UiActions {
     pub export_midi: bool,
     pub open_audio: bool,
     pub dropped_audio: Option<DroppedAudio>,
-    /// Note block clicked on the timeline (`p6a`); the host auditions it.
+    /// Note block clicked on the timeline; the host auditions it.
     pub audition_note: Option<NoteEvent>,
-    /// User clicked/dragged the playlist seek bar; the host seeks playback (`p7c`).
+    /// User clicked/dragged the playlist seek bar; the host seeks playback.
     pub seek_to_sec: Option<f64>,
     /// User right-clicked a completed note; the host removes it from its history.
     pub delete_note_id: Option<u64>,
@@ -72,12 +72,12 @@ pub(crate) struct NotefyViewState {
     pub(crate) manual_view: bool,
     /// Opt-in compact confidence bar under the cents tuning bar.
     pub(crate) show_confidence_meter: bool,
-    // P4B timeline navigation
+    // Timeline navigation
     pub(crate) view_start_sec: f64,
     pub(crate) view_span_sec: f32,
     /// Follow the playhead (left-anchored until it passes the visible right edge).
     pub(crate) follow_live: bool,
-    // P6A note click: last clicked event id + wall-clock time (200 ms highlight)
+    // Last clicked event id + wall-clock time (200 ms highlight)
     pub(crate) last_clicked: Option<(u64, Instant)>,
     /// Canvas geometry painted last frame (tests can address note blocks precisely).
     #[cfg(test)]
@@ -120,7 +120,7 @@ impl MenuRects {
     };
 }
 
-/// UI-local view state. Freeze never leaves this struct.
+/// UI-local view state.
 pub struct NotefyUi {
     state: NotefyViewState,
     #[cfg(test)]

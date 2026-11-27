@@ -1,7 +1,7 @@
 //! Parameter-to-pipeline mapping and collapsible Settings panel.
 //!
 //! Lives in `notefy-plugin` (not `notefy-ui`) because `ParamSlider` and `ParamSetter`
-//! depend on `nih_plug` (`openspec/PLAN.md` D9).
+//! depend on `nih_plug`.
 
 use crate::params::NotefyParams;
 use crate::pipeline::UiPipeline;

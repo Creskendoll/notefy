@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Enforces the crate isolation rules of openspec/CONTRACTS.md §1.
+# Enforces Notefy's crate isolation rules.
 set -euo pipefail
 
 fail=0
