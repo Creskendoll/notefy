@@ -2,12 +2,12 @@
 //! or stabilized note events (`--notes`).
 //!
 //! Usage:
-//!   analyze_wav <file.wav> [--gate-db -50] [--notes]
+//!   analyze_wav <file.wav> [--gate-db -50] [--max-voices 1] [--notes]
 
 use notefy_dsp::history::NoteHistory;
 use notefy_dsp::pitch::PitchDetector;
 use notefy_dsp::tracker::{NoteTracker, TrackerConfig};
-use notefy_dsp::{midi_to_label, PitchEstimate};
+use notefy_dsp::{midi_to_label, PitchFrame, MAX_VOICES};
 use std::io::{self, BufWriter, Write};
 use std::process;
 
@@ -55,13 +55,13 @@ fn feed_detector(
     detector: &mut PitchDetector,
     interleaved: &[f32],
     channels: usize,
-    mut on_estimate: impl FnMut(PitchEstimate),
+    mut on_frame: impl FnMut(PitchFrame),
 ) {
     const CHUNK_FRAMES: usize = 1024;
     match channels {
         1 => {
             for chunk in interleaved.chunks(CHUNK_FRAMES) {
-                detector.push_samples(chunk, &mut on_estimate);
+                detector.push_samples_poly(chunk, &mut on_frame);
             }
         }
         2 => {
@@ -74,7 +74,7 @@ fn feed_detector(
                     left.push(frame[0]);
                     right.push(frame[1]);
                 }
-                detector.push_stereo(&left, &right, &mut on_estimate);
+                detector.push_stereo_poly(&left, &right, &mut on_frame);
             }
         }
         ch => {
@@ -86,7 +86,7 @@ fn feed_detector(
                     let sum: f32 = frame.iter().copied().sum();
                     mono.push(sum * inv);
                 }
-                detector.push_samples(&mono, &mut on_estimate);
+                detector.push_samples_poly(&mono, &mut on_frame);
             }
         }
     }
@@ -96,6 +96,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut file_path: Option<String> = None;
     let mut gate_db = -50.0f32;
+    let mut max_voices = 1u8;
     let mut notes_mode = false;
 
     let mut i = 0;
@@ -113,6 +114,16 @@ fn main() {
                     fail("--gate-db must be finite");
                 }
             }
+            "--max-voices" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .unwrap_or_else(|| fail("missing value for --max-voices"));
+                let parsed: u8 = v
+                    .parse()
+                    .unwrap_or_else(|_| fail(&format!("invalid --max-voices '{v}'")));
+                max_voices = parsed.clamp(1, MAX_VOICES as u8);
+            }
             "--notes" => notes_mode = true,
             arg if arg.starts_with('-') => fail(&format!("unknown option '{arg}'")),
             arg => {
@@ -125,8 +136,9 @@ fn main() {
         i += 1;
     }
 
-    let path = file_path
-        .unwrap_or_else(|| fail("usage: analyze_wav <file.wav> [--gate-db -50] [--notes]"));
+    let path = file_path.unwrap_or_else(|| {
+        fail("usage: analyze_wav <file.wav> [--gate-db -50] [--max-voices 1] [--notes]")
+    });
     let (spec, interleaved) = read_wav_interleaved(&path).unwrap_or_else(|e| fail(&e));
 
     let sample_rate = spec.sample_rate as f32;
@@ -135,6 +147,7 @@ fn main() {
     let mut detector = PitchDetector::new();
     detector.prepare(sample_rate);
     detector.set_noise_gate_db(gate_db);
+    detector.set_max_voices(max_voices);
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -144,8 +157,8 @@ fn main() {
         let mut tracker = NoteTracker::new(sample_rate, config);
         let mut history = NoteHistory::new(usize::MAX, f64::INFINITY);
 
-        feed_detector(&mut detector, &interleaved, channels, |est| {
-            tracker.process(&est, &mut history);
+        feed_detector(&mut detector, &interleaved, channels, |frame| {
+            tracker.process(&frame.primary_estimate(), &mut history);
         });
         tracker.finish(&mut history);
 
@@ -164,11 +177,47 @@ fn main() {
         return;
     }
 
+    if max_voices > 1 {
+        let _ = writeln!(out, "time_sec,voice_count,freqs_hz,confidences,rms_db");
+        let mut total_frames = 0u64;
+        let mut voiced_frames = 0u64;
+        feed_detector(&mut detector, &interleaved, channels, |frame| {
+            total_frames += 1;
+            let voices = frame.voices();
+            if !voices.is_empty() {
+                voiced_frames += 1;
+            }
+            let freqs = voices
+                .iter()
+                .map(|v| format!("{:.2}", v.frequency_hz))
+                .collect::<Vec<_>>()
+                .join(";");
+            let confs = voices
+                .iter()
+                .map(|v| format!("{:.4}", v.confidence))
+                .collect::<Vec<_>>()
+                .join(";");
+            let time_sec = frame.timestamp_samples as f64 / sample_rate as f64;
+            let _ = writeln!(
+                out,
+                "{time_sec:.4},{},{freqs},{confs},{:.2}",
+                frame.voice_count, frame.rms_db
+            );
+        });
+        let _ = writeln!(
+            out,
+            "voiced_frames={voiced_frames} total_frames={total_frames}"
+        );
+        let _ = out.flush();
+        return;
+    }
+
     let _ = writeln!(out, "time_sec,freq_hz,confidence,rms_db,voiced");
 
     let mut total_frames = 0u64;
     let mut voiced_freqs: Vec<f32> = Vec::new();
-    feed_detector(&mut detector, &interleaved, channels, |est| {
+    feed_detector(&mut detector, &interleaved, channels, |frame| {
+        let est = frame.primary_estimate();
         total_frames += 1;
         if est.is_voiced {
             voiced_freqs.push(est.frequency_hz);

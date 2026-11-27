@@ -1,6 +1,7 @@
 //! Real-time-safe monophonic pitch detector (MPM with FFT-based NSDF + dual window).
 
-use crate::types::PitchEstimate;
+use crate::multi_f0::MultiF0Workspace;
+use crate::types::{PitchEstimate, PitchFrame, MAX_VOICES};
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::sync::Arc;
@@ -249,11 +250,13 @@ struct PreparedState {
     gate_open: bool,
     short: WindowWorkspace,
     long: WindowWorkspace,
+    multi: MultiF0Workspace,
 }
 
 pub struct PitchDetector {
     samples_processed: u64,
     noise_gate_db: f32,
+    max_voices: u8,
     state: Option<PreparedState>,
 }
 
@@ -272,6 +275,7 @@ impl PitchDetector {
         Self {
             samples_processed: 0,
             noise_gate_db: DEFAULT_NOISE_GATE_DB,
+            max_voices: 1,
             state: None,
         }
     }
@@ -302,6 +306,7 @@ impl PitchDetector {
         let mut planner = RealFftPlanner::<f32>::new();
         let short = WindowWorkspace::new(&mut planner, short_len);
         let long = WindowWorkspace::new(&mut planner, long_len);
+        let multi = MultiF0Workspace::new(&mut planner, long_len, sample_rate);
 
         self.state = Some(PreparedState {
             sample_rate,
@@ -312,6 +317,7 @@ impl PitchDetector {
             gate_open: false,
             short,
             long,
+            multi,
         });
         self.reset();
     }
@@ -334,7 +340,24 @@ impl PitchDetector {
         }
     }
 
+    /// Set maximum simultaneous voices, clamped to `1..=MAX_VOICES as u8` (default `1`).
+    /// Real-time safe: no allocation.
+    pub fn set_max_voices(&mut self, max_voices: u8) {
+        self.max_voices = max_voices.clamp(1, MAX_VOICES as u8);
+    }
+
+    /// Current `max_voices` setting (`1..=MAX_VOICES as u8`).
+    pub fn max_voices(&self) -> u8 {
+        self.max_voices
+    }
+
+    /// Monophonic sample push; emits the first voice of each frame.
     pub fn push_samples(&mut self, mono: &[f32], mut on_estimate: impl FnMut(PitchEstimate)) {
+        self.push_samples_poly(mono, |frame| on_estimate(frame.primary_estimate()));
+    }
+
+    /// Polyphonic sample push; runs MPM for `max_voices == 1`, multi-F0 otherwise.
+    pub fn push_samples_poly(&mut self, mono: &[f32], mut on_frame: impl FnMut(PitchFrame)) {
         if mono.is_empty() {
             return;
         }
@@ -346,6 +369,7 @@ impl PitchDetector {
         let ring_len = st.ring.len();
         let short_len = st.short.win_len as u64;
         let gate_db = self.noise_gate_db;
+        let max_voices = self.max_voices;
 
         while offset < mono.len() {
             let to_hop = st.hop_size - st.hop_fill;
@@ -372,18 +396,29 @@ impl PitchDetector {
             if st.hop_fill == st.hop_size {
                 st.hop_fill = 0;
                 if self.samples_processed >= short_len {
-                    let est = analyze_frame(st, gate_db, self.samples_processed);
-                    on_estimate(est);
+                    let frame = analyze_frame(st, gate_db, self.samples_processed, max_voices);
+                    on_frame(frame);
                 }
             }
         }
     }
 
+    /// Monophonic stereo downmix push; emits the first voice of each frame.
     pub fn push_stereo(
         &mut self,
         left: &[f32],
         right: &[f32],
         mut on_estimate: impl FnMut(PitchEstimate),
+    ) {
+        self.push_stereo_poly(left, right, |frame| on_estimate(frame.primary_estimate()));
+    }
+
+    /// Polyphonic stereo downmix push `(L + R) * 0.5`.
+    pub fn push_stereo_poly(
+        &mut self,
+        left: &[f32],
+        right: &[f32],
+        mut on_frame: impl FnMut(PitchFrame),
     ) {
         let len = left.len().min(right.len());
         if len == 0 || self.state.is_none() {
@@ -398,7 +433,7 @@ impl PitchDetector {
                 let r = sanitize_sample(right[offset + i]);
                 mono[i] = l * 0.5 + r * 0.5;
             }
-            self.push_samples(&mono[..chunk], &mut on_estimate);
+            self.push_samples_poly(&mono[..chunk], &mut on_frame);
             offset += chunk;
         }
     }
@@ -433,7 +468,8 @@ fn analyze_frame(
     st: &mut PreparedState,
     noise_gate_db: f32,
     timestamp_samples: u64,
-) -> PitchEstimate {
+    max_voices: u8,
+) -> PitchFrame {
     let rms_db = short_window_rms_db(&st.ring, st.write_pos, st.short.win_len);
 
     // Noise gate with 3 dB release hysteresis.
@@ -446,15 +482,33 @@ fn analyze_frame(
     }
 
     if !st.gate_open {
-        return PitchEstimate {
-            frequency_hz: 0.0,
-            confidence: 0.0,
+        return PitchFrame {
             rms_db,
-            is_voiced: false,
             timestamp_samples,
+            ..PitchFrame::default()
         };
     }
 
+    if max_voices <= 1 {
+        return PitchFrame::from_mono(mono_estimate(st, rms_db, timestamp_samples));
+    }
+
+    let mut frame = PitchFrame {
+        rms_db,
+        timestamp_samples,
+        ..PitchFrame::default()
+    };
+    frame.voice_count = st.multi.analyze(
+        &st.ring,
+        st.write_pos,
+        st.sample_rate,
+        max_voices,
+        &mut frame.voices,
+    );
+    frame
+}
+
+fn mono_estimate(st: &mut PreparedState, rms_db: f32, timestamp_samples: u64) -> PitchEstimate {
     let short_res = st.short.analyze(&st.ring, st.write_pos, st.sample_rate);
     let picked = match short_res {
         Some((freq, clarity))

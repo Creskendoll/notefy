@@ -2,7 +2,7 @@
 //!
 //! Usage:
 //!   gen_test_wav --kind {sine|saw|pluck|piano|melody} --freq <Hz> --dur <s> --rate <Hz> --out <file>
-//!                [--melody "E2:0.5,G2:0.5,A2:0.5"] [--float]
+//!                [--melody "E2:0.5,G2:0.5,A2:0.5"] [--chord "C4,E4,G4"] [--float]
 
 use notefy_dsp::midi_to_hz;
 use std::f64::consts::PI;
@@ -134,6 +134,47 @@ fn gen_piano(freq: f64, dur: f64, rate: u32, amp: f64) -> Vec<f32> {
     out
 }
 
+fn gen_kind(kind: &str, freq: f64, dur: f64, rate: u32, amp: f64) -> Option<Vec<f32>> {
+    match kind {
+        "sine" => Some(gen_sine(freq, dur, rate, amp)),
+        "saw" => Some(gen_saw(freq, dur, rate, amp)),
+        "pluck" => Some(gen_pluck(freq, dur, rate, amp)),
+        "piano" => Some(gen_piano(freq, dur, rate, amp)),
+        _ => None,
+    }
+}
+
+fn parse_chord(spec: &str) -> Result<Vec<f64>, String> {
+    let mut freqs = Vec::new();
+    for part in spec.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match parse_note_hz(token)? {
+            Some(freq) => freqs.push(freq),
+            None => return Err("--chord must not contain rests".to_string()),
+        }
+    }
+    if freqs.is_empty() {
+        return Err("--chord is empty".to_string());
+    }
+    Ok(freqs)
+}
+
+fn gen_chord(freqs: &[f64], kind: &str, dur: f64, rate: u32, amp: f64) -> Result<Vec<f32>, String> {
+    let voice_amp = amp / freqs.len() as f64;
+    let mut out = vec![0.0f32; (dur * rate as f64).round().max(0.0) as usize];
+    for &freq in freqs {
+        let voice = gen_kind(kind, freq, dur, rate, voice_amp)
+            .ok_or_else(|| format!("unsupported --kind '{kind}' for --chord"))?;
+        for (dst, s) in out.iter_mut().zip(voice) {
+            *dst = (*dst + s).clamp(-1.0, 1.0);
+        }
+    }
+    Ok(out)
+}
+
 fn parse_note_hz(token: &str) -> Result<Option<f64>, String> {
     let s = token.trim();
     if s.eq_ignore_ascii_case("r") || s.eq_ignore_ascii_case("rest") {
@@ -246,6 +287,7 @@ fn main() {
     let mut rate = 48000u32;
     let mut out_path: Option<String> = None;
     let mut melody: Option<String> = None;
+    let mut chord_spec: Option<String> = None;
     let mut float_wav = false;
 
     let mut i = 0;
@@ -282,6 +324,7 @@ fn main() {
             }
             "--out" => out_path = Some(next(&mut i, "--out")),
             "--melody" => melody = Some(next(&mut i, "--melody")),
+            "--chord" => chord_spec = Some(next(&mut i, "--chord")),
             "--float" => float_wav = true,
             other => {
                 eprintln!("unknown argument '{other}'");
@@ -292,7 +335,7 @@ fn main() {
     }
 
     let out_path = out_path.unwrap_or_else(|| {
-        eprintln!("usage: gen_test_wav --kind {{sine|saw|pluck|piano|melody}} --freq <Hz> --dur <s> --rate <Hz> --out <file> [--melody \"E2:0.5,...\"] [--float]");
+        eprintln!("usage: gen_test_wav --kind {{sine|saw|pluck|piano|melody}} --freq <Hz> --dur <s> --rate <Hz> --out <file> [--melody \"E2:0.5,...\"] [--chord \"C4,E4,G4\"] [--float]");
         process::exit(2);
     });
     if rate == 0 || !dur.is_finite() || dur <= 0.0 || !freq.is_finite() || freq <= 0.0 {
@@ -303,30 +346,43 @@ fn main() {
     let kind_str = kind.unwrap_or_else(|| {
         if melody.is_some() {
             "melody".to_string()
+        } else if chord_spec.is_some() {
+            "piano".to_string()
         } else {
             "sine".to_string()
         }
     });
 
     let amp = 0.7;
-    let samples = match kind_str.as_str() {
-        "sine" => gen_sine(freq, dur, rate, amp),
-        "saw" => gen_saw(freq, dur, rate, amp),
-        "pluck" => gen_pluck(freq, dur, rate, amp),
-        "piano" => gen_piano(freq, dur, rate, amp),
-        "melody" => {
-            let spec = melody.unwrap_or_else(|| {
-                eprintln!("--melody is required when --kind melody");
-                process::exit(2);
-            });
-            gen_melody(&spec, rate, amp).unwrap_or_else(|e| {
-                eprintln!("{e}");
-                process::exit(2);
-            })
-        }
-        other => {
-            eprintln!("unsupported --kind '{other}' (expected sine|saw|pluck|piano|melody)");
+    let samples = if let Some(spec) = chord_spec {
+        if kind_str == "melody" {
+            eprintln!("--kind melody cannot be combined with --chord");
             process::exit(2);
+        }
+        let freqs = parse_chord(&spec).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            process::exit(2);
+        });
+        gen_chord(&freqs, &kind_str, dur, rate, amp).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            process::exit(2);
+        })
+    } else {
+        match kind_str.as_str() {
+            "melody" => {
+                let spec = melody.unwrap_or_else(|| {
+                    eprintln!("--melody is required when --kind melody");
+                    process::exit(2);
+                });
+                gen_melody(&spec, rate, amp).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    process::exit(2);
+                })
+            }
+            other => gen_kind(other, freq, dur, rate, amp).unwrap_or_else(|| {
+                eprintln!("unsupported --kind '{other}' (expected sine|saw|pluck|piano|melody)");
+                process::exit(2);
+            }),
         }
     };
 
