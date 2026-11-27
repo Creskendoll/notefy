@@ -151,6 +151,43 @@ pub(crate) fn apply_follow_playhead(
     }
 }
 
+/// Auto-Focus camera: follow the playhead and widen the span so long active notes stay framed.
+pub(crate) fn apply_auto_focus(
+    state: &mut NotefyViewState,
+    events: &[NoteEvent],
+    playhead_sec: f64,
+    dt: f32,
+) {
+    if !state.auto_focus {
+        return;
+    }
+    state.follow_live = true;
+    state.manual_view = false;
+
+    let earliest_active_start = events
+        .iter()
+        .filter(|e| e.is_active && e.start_sec.is_finite())
+        .map(|e| e.start_sec)
+        .fold(f64::INFINITY, f64::min);
+    if !earliest_active_start.is_finite() {
+        return;
+    }
+    let playhead = finite_or(playhead_sec, 0.0);
+    let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    let alpha = 1.0 - (-dt / theme::AUTO_FRAME_TAU).exp();
+
+    let active_span = (playhead - earliest_active_start).max(0.0) as f32;
+    if active_span > state.view_span_sec * 0.80 {
+        let target_span = clamp_span((active_span / 0.80).max(theme::DEFAULT_WINDOW_SEC));
+        state.view_span_sec += (target_span - state.view_span_sec) * alpha;
+    }
+    // Pan left so a long active note's start stays in view, not just its head.
+    if earliest_active_start < state.view_start_sec {
+        let target_start = earliest_active_start.max(0.0);
+        state.view_start_sec += (target_start - state.view_start_sec) * alpha as f64;
+    }
+}
+
 /// Clean ruler tick interval so labels stay at least 55 px apart.
 fn ruler_tick_step(px_per_sec: f32) -> f64 {
     const STEPS: [f64; 8] = [0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0];
@@ -351,6 +388,7 @@ pub(crate) fn apply_horizontal_zoom(
     state.view_start_sec = new_start;
     // manual horizontal control drops live-follow so cursor anchoring isn't overridden
     state.follow_live = false;
+    state.auto_focus = false;
     reclamp_start(state, render_now, max_event_end_sec);
 }
 
@@ -369,6 +407,7 @@ pub(crate) fn apply_scroll(
     if !scroll_y.is_finite() || scroll_y == 0.0 {
         return;
     }
+    state.auto_focus = false;
     let steps = scroll_y / theme::SCROLL_PX_PER_SEMITONE;
     let zoom_in = scroll_y > 0.0;
 
@@ -420,6 +459,7 @@ pub(crate) fn apply_middle_drag(
     if !drag_delta.x.is_finite() || !drag_delta.y.is_finite() {
         return;
     }
+    state.auto_focus = false;
     // Horizontal pan (drops live-follow), clamped.
     if canvas_width > 0.0 {
         let total = total_duration_sec(render_now, max_event_end_sec, state.view_span_sec);
@@ -444,6 +484,7 @@ pub(crate) fn apply_zoom_to_fit(
     events: &[NoteEvent],
     render_now: f64,
 ) {
+    state.auto_focus = false;
     match zoom_to_fit(events) {
         Some(fit) => {
             state.view_span_sec = fit.view_span_sec;
@@ -474,6 +515,7 @@ pub(crate) fn apply_key(
             // jump to start
             state.view_start_sec = 0.0;
             state.follow_live = false;
+            state.auto_focus = false;
         }
         egui::Key::End => {
             // snap to live edge
@@ -490,6 +532,7 @@ pub(crate) fn apply_key(
             };
             state.view_start_sec = pan_horizontal(state.view_start_sec, delta, max_start);
             state.follow_live = false;
+            state.auto_focus = false;
         }
         egui::Key::Equals | egui::Key::Plus if modifiers.ctrl => {
             horizontal_zoom_center(
@@ -522,6 +565,7 @@ fn horizontal_zoom_center(
     state.view_span_sec = new_span;
     state.view_start_sec = new_start;
     state.follow_live = false;
+    state.auto_focus = false;
     reclamp_start(state, render_now, max_event_end_sec);
 }
 
@@ -660,17 +704,88 @@ fn active_row_midis<'a>(
     )
 }
 
+/// Fill and edge colors for an active semitone row: seek-bar accent wash.
+pub(crate) fn active_row_colors() -> (egui::Color32, egui::Color32) {
+    (
+        theme::ACCENT.gamma_multiply(0.10),
+        theme::ACCENT.gamma_multiply(0.25),
+    )
+}
+
 /// Subtle background wash plus edge lines over one semitone row.
 fn paint_active_row(painter: &egui::Painter, midi: u8, lo: f32, hi: f32, rect: Rect) {
     let row = midi_row_rect(midi, lo, hi, rect);
-    painter.rect_filled(
-        row,
-        CornerRadius::ZERO,
-        theme::ACTIVE_NOTE.gamma_multiply(0.10),
-    );
-    let edge = Stroke::new(1.0_f32, theme::ACTIVE_NOTE.gamma_multiply(0.25));
+    let (fill, stroke_color) = active_row_colors();
+    painter.rect_filled(row, CornerRadius::ZERO, fill);
+    let edge = Stroke::new(1.0_f32, stroke_color);
     painter.line_segment([row.left_top(), row.right_top()], edge);
     painter.line_segment([row.left_bottom(), row.right_bottom()], edge);
+}
+
+// ---- off-screen active note indicators --------------------------------------
+
+/// Active notes outside the visible pitch/time window, used for edge badges.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct OffscreenSummary {
+    /// Active notes above `hi`, sorted ascending by midi (highest is `.last()`).
+    pub above: Vec<u8>,
+    /// Active notes below `lo`, sorted ascending by midi (lowest is `.first()`).
+    pub below: Vec<u8>,
+    /// True if the playhead is strictly left of `view_start_sec`.
+    pub left: bool,
+    /// True if the playhead is strictly right of `view_end_sec`.
+    pub right: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OffscreenIndicatorRects {
+    pub above: Rect,
+    pub below: Rect,
+    pub left: Rect,
+    pub right: Rect,
+}
+
+#[cfg(test)]
+impl Default for OffscreenIndicatorRects {
+    fn default() -> Self {
+        Self {
+            above: Rect::NOTHING,
+            below: Rect::NOTHING,
+            left: Rect::NOTHING,
+            right: Rect::NOTHING,
+        }
+    }
+}
+
+/// Classify sounding notes as above/below the visible MIDI range, and the playhead as
+/// left/right of the visible time range. A semitone of slack avoids flicker on the edge rows.
+pub(crate) fn compute_offscreen(
+    active_notes: &[NoteInfo],
+    active_note: Option<NoteInfo>,
+    lo: f32,
+    hi: f32,
+    playhead_sec: f64,
+    view_start_sec: f64,
+    view_end_sec: f64,
+) -> OffscreenSummary {
+    let mut midis: Vec<u8> = active_row_midis(active_notes, active_note).collect();
+    midis.sort_unstable();
+    midis.dedup();
+
+    let mut summary = OffscreenSummary::default();
+    for midi in midis {
+        if (midi as f32) > hi + 0.5 {
+            summary.above.push(midi);
+        } else if (midi as f32) < lo - 0.5 {
+            summary.below.push(midi);
+        }
+    }
+    if playhead_sec.is_finite() {
+        summary.left = playhead_sec < view_start_sec;
+        summary.right = playhead_sec > view_end_sec;
+    }
+    summary
 }
 
 /// Note block geometry. The active note grows with its live `end_sec` (never to `rect.right()`).
@@ -778,6 +893,45 @@ fn paint_drop_overlay(painter: &egui::Painter, rect: Rect) {
         FontId::proportional(16.0),
         theme::TEXT,
     );
+}
+
+/// Clickable directional badge naming an off-screen active note (or the live playhead).
+/// `anchor` is the badge edge/corner to place at that point on the canvas.
+fn paint_offscreen_pill(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    anchor: Pos2,
+    align: Align2,
+    text: &str,
+    id: &str,
+) -> egui::Response {
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::monospace(11.0),
+        theme::BLOCK_LABEL_TEXT,
+    );
+    let rect = align.anchor_size(anchor, galley.size() + egui::vec2(12.0, 6.0));
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(4),
+        theme::ACCENT.gamma_multiply(0.88),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, theme::ACCENT),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        rect.min + egui::vec2(6.0, 3.0),
+        galley,
+        theme::BLOCK_LABEL_TEXT,
+    );
+    let resp = ui.interact(rect, Id::new(id), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 // ---- main widget ------------------------------------------------------------
@@ -942,6 +1096,9 @@ pub(crate) fn show(
         }
     }
 
+    // Auto-Focus camera; manual input above already disables it, so it can't fight the user.
+    apply_auto_focus(state, snapshot.events, render_now_safe, dt);
+
     // --- resolve viewport ---
     let prelim_total = total_duration_sec(render_now_safe, max_ev_end, state.view_span_sec);
     state.view_span_sec = state
@@ -1038,10 +1195,27 @@ pub(crate) fn show(
                 ));
             }
 
-            // click / drag the ruler to seek (left edge clamps to view start, >= 0)
-            if ruler_resp.clicked_by(PointerButton::Primary)
-                || ruler_resp.dragged_by(PointerButton::Primary)
-            {
+            // Click/drag the ruler to seek. A drag started on the ruler keeps scrubbing from
+            // pointer X even when the pointer leaves the 22 px strip vertically.
+            let press_in_ruler = ui
+                .input(|i| i.pointer.press_origin())
+                .is_some_and(|p| ruler_canvas.contains(p));
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            if ruler_resp.drag_started_by(PointerButton::Primary) && press_in_ruler {
+                state.dragging_ruler = true;
+            }
+            if !primary_down {
+                state.dragging_ruler = false;
+            }
+            if state.dragging_ruler {
+                if let Some(pos) =
+                    ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                {
+                    actions.seek_to_sec =
+                        Some(x_to_time(pos.x, view_start_sec, span, ruler_canvas));
+                    state.follow_live = true;
+                }
+            } else if ruler_resp.clicked_by(PointerButton::Primary) {
                 if let Some(pos) = ruler_resp.interact_pointer_pos() {
                     if ruler_canvas.contains(pos) {
                         actions.seek_to_sec =
@@ -1051,11 +1225,33 @@ pub(crate) fn show(
                 }
             }
         }
-        ruler_painter.rect_filled(
-            Rect::from_min_size(ruler_rect.min, egui::vec2(theme::GUTTER_WIDTH, ruler_h)),
-            CornerRadius::ZERO,
-            theme::PANEL_BG,
-        );
+
+        // Ruler gutter corner: reset-to-start button.
+        let reset_rect =
+            Rect::from_min_size(ruler_rect.min, egui::vec2(theme::GUTTER_WIDTH, ruler_h));
+        ruler_painter.rect_filled(reset_rect, CornerRadius::ZERO, theme::PANEL_BG);
+        let reset_resp = ui
+            .scope_builder(
+                egui::UiBuilder::new().max_rect(reset_rect.shrink(2.0)),
+                |ui| {
+                    ui.add_sized(
+                        [theme::GUTTER_WIDTH - 4.0, (ruler_h - 4.0).max(12.0)],
+                        egui::Button::new(egui::RichText::new("|<").monospace().size(11.0)),
+                    )
+                    .on_hover_text("Reset seek bar to start (0:00)")
+                },
+            )
+            .inner;
+        #[cfg(test)]
+        {
+            state.last_reset_seek_rect = reset_resp.rect;
+        }
+        if reset_resp.clicked() {
+            actions.seek_to_sec = Some(0.0);
+            state.view_start_sec = 0.0;
+            state.follow_live = true;
+            state.dragging_ruler = false;
+        }
     }
 
     gutter_painter.rect_filled(gutter_rect, CornerRadius::ZERO, theme::PANEL_BG);
@@ -1218,6 +1414,115 @@ pub(crate) fn show(
         }
     }
 
+    // Directional edge badges for active notes outside the visible viewport.
+    let offscreen = compute_offscreen(
+        snapshot.active_notes,
+        snapshot.active_note,
+        lo,
+        hi,
+        playhead_sec,
+        view_start_sec,
+        view_end_sec,
+    );
+    #[cfg(test)]
+    let mut indicator_rects = OffscreenIndicatorRects::default();
+    if !offscreen.above.is_empty() {
+        let lead = midi_to_label(*offscreen.above.last().unwrap(), snapshot.accidental_style);
+        let text = if offscreen.above.len() > 1 {
+            format!("▲ {lead} +{}", offscreen.above.len() - 1)
+        } else {
+            format!("▲ {lead}")
+        };
+        let resp = paint_offscreen_pill(
+            ui,
+            &painter,
+            Pos2::new(canvas_rect.center().x, canvas_rect.top() + 6.0),
+            Align2::CENTER_TOP,
+            &text,
+            "notefy_offscreen_above",
+        );
+        #[cfg(test)]
+        {
+            indicator_rects.above = resp.rect;
+        }
+        if resp.clicked() {
+            let (cur_lo, cur_hi) = sanitize_range(state.view.0, state.view.1);
+            let span_v = cur_hi - cur_lo;
+            let top = *offscreen.above.last().unwrap() as f32 + theme::AUTO_FRAME_PAD;
+            let new_hi = top.max(cur_hi).min(theme::MIDI_MAX);
+            state.view = ((new_hi - span_v).max(theme::MIDI_MIN), new_hi);
+            state.manual_view = true;
+        }
+    }
+    if !offscreen.below.is_empty() {
+        let lead = midi_to_label(*offscreen.below.first().unwrap(), snapshot.accidental_style);
+        let text = if offscreen.below.len() > 1 {
+            format!("▼ {lead} +{}", offscreen.below.len() - 1)
+        } else {
+            format!("▼ {lead}")
+        };
+        let resp = paint_offscreen_pill(
+            ui,
+            &painter,
+            Pos2::new(canvas_rect.center().x, canvas_rect.bottom() - 6.0),
+            Align2::CENTER_BOTTOM,
+            &text,
+            "notefy_offscreen_below",
+        );
+        #[cfg(test)]
+        {
+            indicator_rects.below = resp.rect;
+        }
+        if resp.clicked() {
+            let (cur_lo, cur_hi) = sanitize_range(state.view.0, state.view.1);
+            let span_v = cur_hi - cur_lo;
+            let bottom = *offscreen.below.first().unwrap() as f32 - theme::AUTO_FRAME_PAD;
+            let new_lo = bottom.min(cur_lo).max(theme::MIDI_MIN);
+            state.view = (new_lo, (new_lo + span_v).min(theme::MIDI_MAX));
+            state.manual_view = true;
+        }
+    }
+    if offscreen.left {
+        let resp = paint_offscreen_pill(
+            ui,
+            &painter,
+            Pos2::new(canvas_rect.left() + 6.0, canvas_rect.center().y),
+            Align2::LEFT_CENTER,
+            "◀ Live",
+            "notefy_offscreen_left",
+        );
+        #[cfg(test)]
+        {
+            indicator_rects.left = resp.rect;
+        }
+        if resp.clicked() {
+            state.follow_live = true;
+            apply_follow_playhead(state, playhead_sec, span);
+        }
+    }
+    if offscreen.right {
+        let resp = paint_offscreen_pill(
+            ui,
+            &painter,
+            Pos2::new(canvas_rect.right() - 6.0, canvas_rect.center().y),
+            Align2::RIGHT_CENTER,
+            "Live ▶",
+            "notefy_offscreen_right",
+        );
+        #[cfg(test)]
+        {
+            indicator_rects.right = resp.rect;
+        }
+        if resp.clicked() {
+            state.follow_live = true;
+            apply_follow_playhead(state, playhead_sec, span);
+        }
+    }
+    #[cfg(test)]
+    {
+        state.last_offscreen_rects = indicator_rects;
+    }
+
     // Drop-zone overlay while files are dragged over the window
     if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
         paint_drop_overlay(&painter, canvas_rect);
@@ -1291,6 +1596,7 @@ pub(crate) fn show(
                 let frac = ((pos.x - track.left() - thumb_w * 0.5) / denom).clamp(0.0, 1.0);
                 state.view_start_sec = pan_horizontal(0.0, frac as f64 * max_start, max_start);
                 state.follow_live = false;
+                state.auto_focus = false;
             }
         }
     }
@@ -1309,6 +1615,15 @@ mod tests {
             avg_cents: 0.0,
             confidence: 0.9,
             is_active,
+        }
+    }
+
+    fn note(midi: u8) -> NoteInfo {
+        NoteInfo {
+            midi,
+            name: "C",
+            octave: 4,
+            cents: 0.0,
         }
     }
 
@@ -1580,6 +1895,65 @@ mod tests {
             active_row_midis(silent.active_notes, silent.active_note).count(),
             0
         );
+    }
+
+    #[test]
+    fn active_row_colors_use_seek_bar_accent() {
+        let (fill, edge) = active_row_colors();
+        assert_eq!(fill, theme::ACCENT.gamma_multiply(0.10));
+        assert_eq!(edge, theme::ACCENT.gamma_multiply(0.25));
+    }
+
+    #[test]
+    fn compute_offscreen_detects_above_below_left_right_and_none() {
+        let chord = [note(40), note(60), note(84), note(90)];
+        // View midi 48..=72, time [0,10].
+        let s = compute_offscreen(&chord, None, 48.0, 72.0, 5.0, 0.0, 10.0);
+        assert_eq!(s.above, vec![84, 90], "above sorted ascending");
+        assert_eq!(s.below, vec![40]);
+        assert!(!s.left && !s.right);
+
+        let s = compute_offscreen(&chord, None, 48.0, 72.0, -1.0, 0.0, 10.0);
+        assert!(s.left && !s.right);
+        let s = compute_offscreen(&chord, None, 48.0, 72.0, 11.0, 0.0, 10.0);
+        assert!(!s.left && s.right);
+
+        // In-view note and playhead: nothing to show.
+        let s = compute_offscreen(&[note(60)], None, 48.0, 72.0, 5.0, 0.0, 10.0);
+        assert_eq!(s, OffscreenSummary::default());
+        // Silent board: no pitch badges, but the playhead can still be off-screen.
+        let s = compute_offscreen(&[], None, 48.0, 72.0, 12.0, 0.0, 10.0);
+        assert!(s.above.is_empty() && s.below.is_empty());
+        assert!(s.right);
+    }
+
+    #[test]
+    fn apply_auto_focus_expands_span_for_long_active_note() {
+        let mut state = test_state();
+        assert!(state.auto_focus);
+        state.view_span_sec = 5.0;
+        state.follow_live = false;
+        let events = [mk_event(1, 60, 0.0, 0.0, true)];
+
+        for _ in 0..60 {
+            apply_auto_focus(&mut state, &events, 8.0, 1.0 / 60.0);
+            let span = state.view_span_sec;
+            apply_follow_playhead(&mut state, 8.0, span);
+        }
+        assert!(
+            state.view_span_sec > 9.5,
+            "span must grow to frame the 8 s active note: {}",
+            state.view_span_sec
+        );
+        assert!(state.follow_live);
+        assert!(state.view_start_sec <= 0.5);
+        assert!(8.0 <= state.view_start_sec + state.view_span_sec as f64);
+
+        // Auto-Focus off leaves the camera alone.
+        state.auto_focus = false;
+        let span = state.view_span_sec;
+        apply_auto_focus(&mut state, &events, 8.0, 1.0);
+        assert_eq!(state.view_span_sec, span);
     }
 
     // ---- P4B.6 required navigation tests ----
