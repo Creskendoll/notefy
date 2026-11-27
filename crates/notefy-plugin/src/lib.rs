@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub mod editor;
 pub mod params;
 pub mod pipeline;
+pub mod settings;
 
 use params::NotefyParams;
 use pipeline::{AudioShared, RING_CAPACITY};
@@ -63,6 +64,10 @@ impl NotefyPlugin {
             self.shared.bump_epoch();
         }
 
+        // Lock-free atomic read once per process() call; never call ParamSetter on audio thread.
+        self.detector
+            .set_noise_gate_db(self.params.noise_gate_db.value());
+
         let producer = &mut self.producer;
         let shared = &self.shared;
         let mut on_estimate = |est: PitchEstimate| {
@@ -76,6 +81,16 @@ impl NotefyPlugin {
             [mono] => self.detector.push_samples(mono, &mut on_estimate),
             [] => {}
         }
+    }
+
+    /// Shared by `Plugin::initialize()` and unit tests. Re-applies `noise_gate_db`
+    /// right after `prepare()` because `prepare()` resets the detector gate to -50 dB.
+    fn prepare_detector(&mut self, sample_rate: f32) {
+        self.detector.prepare(sample_rate);
+        self.detector
+            .set_noise_gate_db(self.params.noise_gate_db.value());
+        self.shared.set_sample_rate(sample_rate);
+        self.shared.bump_epoch();
     }
 
     #[cfg(test)]
@@ -116,11 +131,7 @@ impl Plugin for NotefyPlugin {
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         let consumer = self.consumer.take()?;
-        editor::create(
-            self.params.editor_state.clone(),
-            self.shared.clone(),
-            consumer,
-        )
+        editor::create(self.params.clone(), self.shared.clone(), consumer)
     }
 
     fn initialize(
@@ -129,9 +140,7 @@ impl Plugin for NotefyPlugin {
         buffer_config: &BufferConfig,
         _context: &mut impl InitContext<Self>,
     ) -> bool {
-        self.detector.prepare(buffer_config.sample_rate);
-        self.shared.set_sample_rate(buffer_config.sample_rate);
-        self.shared.bump_epoch();
+        self.prepare_detector(buffer_config.sample_rate);
         true
     }
 
@@ -347,5 +356,109 @@ mod tests {
             (0..4096).map(|i| 0.9 - i as f32 * 0.0002).collect(),
         ];
         assert_passthrough(&mut channels);
+    }
+
+    #[test]
+    fn initialize_preserves_noise_gate_param() {
+        use crate::params::AccidentalStyleParam;
+
+        let sample_rate = 48_000.0f32;
+        let mut plugin = NotefyPlugin::default();
+        let mut consumer = plugin.consumer.take().unwrap();
+
+        // Set Noise Gate to -30 dB before initialize (prepare() resets detector gate to -50 dB).
+        plugin.params = Arc::new(NotefyParams::with_test_values(
+            -30.0,
+            0.60,
+            440.0,
+            40.0,
+            10.0,
+            AccidentalStyleParam::Sharps,
+        ));
+        plugin.prepare_detector(sample_rate);
+        assert!(plugin.shared.epoch() >= 1);
+
+        // Feed ~100 ms of a -40 dBFS (RMS) 440 Hz sine: amplitude = 10^(-40/20) * sqrt(2) ~= 0.01414.
+        let amp = 10.0f32.powf(-40.0 / 20.0) * std::f32::consts::SQRT_2;
+        let n = 4800;
+        let mut l: Vec<f32> = (0..n)
+            .map(|i| amp * (TAU * 440.0 * i as f32 / sample_rate).sin())
+            .collect();
+        let mut r = l.clone();
+
+        // Push directly through detector first (before process_channels re-applies gate) to prove
+        // prepare_detector() itself re-applied -30 dB right after prepare().
+        let mut init_voiced = 0usize;
+        plugin.detector.push_stereo(&l, &r, |est| {
+            if est.is_voiced {
+                init_voiced += 1;
+            }
+        });
+        assert_eq!(
+            init_voiced, 0,
+            "gate -30 dB must survive prepare_detector() on a -40 dBFS tone"
+        );
+
+        // Now lower gate to -50 dB and feed through process_block: tone must become voiced.
+        plugin.params = Arc::new(NotefyParams::with_test_values(
+            -50.0,
+            0.60,
+            440.0,
+            40.0,
+            10.0,
+            AccidentalStyleParam::Sharps,
+        ));
+        plugin.process_block(&mut l, &mut r);
+        let mut voiced_after = 0usize;
+        while let Ok(est) = consumer.pop() {
+            if est.is_voiced {
+                voiced_after += 1;
+            }
+        }
+        assert!(
+            voiced_after > 0,
+            "lowering noise_gate to -50 dB must allow -40 dBFS tone to be voiced"
+        );
+    }
+
+    #[test]
+    fn buffer_size_sweep_produces_continuous_estimates() {
+        let sample_rate = 48_000.0f32;
+        let mut plugin = NotefyPlugin::default();
+        plugin.prepare_detector(sample_rate);
+        let mut consumer = plugin.consumer.take().unwrap();
+
+        let sizes = [0usize, 64, 256, 1024, 4096, 64, 256, 1024, 4096];
+        let mut sample_idx = 0usize;
+        let mut last_ts = 0u64;
+        let mut voiced = 0usize;
+
+        for &sz in &sizes {
+            let mut l: Vec<f32> = (0..sz)
+                .map(|i| 0.5 * (TAU * 440.0 * (sample_idx + i) as f32 / sample_rate).sin())
+                .collect();
+            let mut r = l.clone();
+            let orig_l: Vec<u32> = l.iter().map(|s| s.to_bits()).collect();
+            let orig_r: Vec<u32> = r.iter().map(|s| s.to_bits()).collect();
+
+            plugin.process_block(&mut l, &mut r);
+
+            assert_eq!(l.iter().map(|s| s.to_bits()).collect::<Vec<_>>(), orig_l);
+            assert_eq!(r.iter().map(|s| s.to_bits()).collect::<Vec<_>>(), orig_r);
+
+            while let Ok(est) = consumer.pop() {
+                assert!(est.timestamp_samples > last_ts);
+                last_ts = est.timestamp_samples;
+                if est.is_voiced {
+                    voiced += 1;
+                }
+            }
+            sample_idx += sz;
+        }
+
+        assert!(
+            voiced > 20,
+            "expected continuous voiced estimates, got {voiced}"
+        );
     }
 }
