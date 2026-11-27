@@ -6,6 +6,7 @@
 pub mod types;
 
 pub mod history;
+pub mod midi;
 pub mod note;
 pub mod pitch;
 pub mod tracker;
