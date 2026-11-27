@@ -1,6 +1,4 @@
-//! Bounded chronological history of detected note events.
-//!
-//! See `openspec/CONTRACTS.md` §5.4.
+//! Chronological history of detected note events.
 
 use std::collections::VecDeque;
 

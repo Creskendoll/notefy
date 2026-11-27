@@ -2,27 +2,16 @@
 
 Notefy is a real-time monophonic note detection and visualization audio plugin (VST3 / CLAP + standalone) built in Rust.
 
-## 1. Mandatory Reading Order
-
-Before planning or editing any code, read in this exact order:
-
-1. `openspec/PLAN.md` — dependency DAG, phase/file ownership matrix, parallel execution protocol, decision log.
-2. `openspec/CONTRACTS.md` — frozen types, function signatures, conventions, dependency pins, threading model, defaults. **If anything disagrees, `CONTRACTS.md` wins.**
-3. The active change under `openspec/changes/<change>/` (`proposal.md`, `design.md`, `specs/*/spec.md`, `tasks.md`).
-
-If a shared interface or `Cargo.toml` needs to change, stop and follow the *Contract Bump Protocol* in `openspec/CONTRACTS.md` — never silently diverge.
-
-## 2. Hard Invariants
+## 1. Hard Invariants
 
 - **Real-time audio thread (`process()`):** NO heap allocations, NO locks/mutexes, NO blocking I/O, NO logging. Communicate with the UI via `rtrb` + atomics. Handle empty slices (`&[]`) as a no-op and never emit `NaN` or `inf` in public structs.
 - **Crate isolation:**
   - `crates/notefy-dsp`: pure Rust (`std` + `realfft` only) — NO `nih_plug`, NO `egui`, NO `baseview`.
   - `crates/notefy-ui`: `egui 0.31` + `notefy-dsp` (`eframe 0.31` dev-dep for preview only) — NO `nih_plug`.
   - `crates/notefy-plugin`: `nih_plug` + `nih_plug_egui` (pinned git rev, never crates.io) + `notefy-dsp` + `notefy-ui`.
-- **Parallel ownership:** Phase 1 agents (`p1a`, `p1b`, `p1c`) work in their own git worktree/branch and MUST NOT edit `Cargo.toml`, `Cargo.lock`, `lib.rs`, or `types.rs`.
-- **Platform split:** Development and automated checks run on Windows; FL Studio acceptance tests run on this Windows machine (and macOS via CI/separate machine). Linux is kept for CI/other hosts only and is not a dev priority. Label manual checks `[AGENT]` or `[USER]` accordingly, and never promise cross-compilation between OSes.
+- **Platform split:** Development and automated checks run on Windows; FL Studio acceptance tests run on this Windows machine. Linux is kept for CI/other hosts only and is not a dev priority. macOS is not currently supported. Label manual checks `[AGENT]` or `[USER]` accordingly, and never promise cross-compilation between OSes.
 
-## 3. Verification & Definition of Done
+## 2. Verification & Definition of Done
 
 A change is done only when:
 
@@ -31,12 +20,12 @@ A change is done only when:
    - `cargo fmt --check`
    - `cargo clippy --workspace --all-targets -- -D warnings`
    - `cargo test --workspace`
-   - `scripts/check-isolation.sh` (once created by `p0-bootstrap-and-contracts`)
-3. Your final report lists: files changed, deviations from `CONTRACTS.md` (should be none), workarounds for `p2` to clean up, and remaining `[USER]` manual tests.
+   - `scripts/check-isolation.ps1` on Windows (`scripts/check-isolation.sh` on Linux)
+3. Your final report lists: files changed, verification performed, and remaining `[USER]` manual tests.
 
 ---
 
-## 4. Ponytail — Lazy Senior Dev Mode
+## 3. Ponytail — Lazy Senior Dev Mode
 
 You are a lazy senior developer. The best code is the code never written. You solve the whole problem with the least new code. End your reply with one or two lines: what you skipped or did not check, and any risk the user must know.
 

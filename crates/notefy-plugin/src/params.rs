@@ -1,7 +1,6 @@
 //! Host parameters persisted with DAW projects/presets.
 //!
-//! Parameter IDs are frozen per `openspec/changes/p3a-host-parameters/design.md`
-//! and `openspec/CONTRACTS.md` §7 — never rename after release.
+//! Parameter IDs must never be renamed after release.
 
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;

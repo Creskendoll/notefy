@@ -1,7 +1,7 @@
 //! Audio clip decoding and offline analysis, plus SMF file writing.
 //!
 //! Everything here runs on the UI/editor thread; `symphonia`/`rfd` stay out of
-//! `notefy-dsp` and `notefy-ui` (see `openspec/CONTRACTS.md` §1).
+//! `notefy-dsp` and `notefy-ui`.
 
 use notefy_dsp::pitch::PitchDetector;
 use notefy_dsp::tracker::{NoteTracker, TrackerConfig};
@@ -224,8 +224,7 @@ mod tests {
                 is_active: false,
             })
             .collect();
-        let path =
-            std::env::temp_dir().join(format!("notefy_p5c_export_{}.mid", std::process::id()));
+        let path = std::env::temp_dir().join(format!("notefy_export_{}.mid", std::process::id()));
 
         export_midi_to_path(&path, &events, 120.0).unwrap();
         let bytes = std::fs::read(&path).unwrap();

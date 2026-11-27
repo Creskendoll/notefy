@@ -1,6 +1,4 @@
 //! Equal-temperament frequency-to-note quantization.
-//!
-//! See `openspec/CONTRACTS.md` §5.2.
 
 use crate::types::{AccidentalStyle, NoteInfo};
 

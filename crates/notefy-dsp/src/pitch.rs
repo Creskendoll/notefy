@@ -1,6 +1,4 @@
 //! Real-time-safe monophonic pitch detector (MPM with FFT-based NSDF + dual window).
-//!
-//! Contract: `openspec/CONTRACTS.md` §5.1, §3, §7.
 
 use crate::types::PitchEstimate;
 use realfft::num_complex::Complex;

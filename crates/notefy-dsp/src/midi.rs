@@ -1,6 +1,5 @@
 //! Standard MIDI File (SMF Format 0, one track, 480 PPQN) export from `NoteEvent`s.
-//!
-//! Owner: p5a. Pure `std`; no external MIDI crates (see `openspec/CONTRACTS.md` §2).
+//! Pure `std`; no external MIDI crates.
 
 use crate::types::NoteEvent;
 

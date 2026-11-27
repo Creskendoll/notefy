@@ -393,9 +393,7 @@ fn draw_right_controls(
             }
             rects[1] = acc_resp.rect;
 
-            let clear_resp = ui
-                .add_sized([48.0, 26.0], egui::Button::new("Clear"))
-                .on_hover_text("Clear completed notes");
+            let clear_resp = ui.add_sized([48.0, 26.0], egui::Button::new("Clear"));
             if clear_resp.clicked() {
                 actions.clear_history = true;
             }

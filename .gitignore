@@ -14,4 +14,4 @@
 .DS_Store
 Thumbs.db
 
-# Cargo.lock is intentionally NOT ignored: Phase 1 must never regenerate it.
+# Keep Cargo.lock committed for reproducible builds.

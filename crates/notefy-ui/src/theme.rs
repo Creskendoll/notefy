@@ -2,7 +2,7 @@
 
 use egui::{Color32, CornerRadius, Stroke, Visuals};
 
-// Palette (openspec/changes/p1c-visualizer-ui/design.md)
+// Palette
 pub const BG: Color32 = Color32::from_rgb(0x14, 0x16, 0x1A);
 pub const PANEL_BG: Color32 = Color32::from_rgb(0x1B, 0x1E, 0x24);
 pub const BLACK_KEY_ROW: Color32 = Color32::from_rgb(0x0F, 0x11, 0x15);
@@ -32,7 +32,7 @@ pub const MIN_LABEL_WIDTH: f32 = 28.0;
 
 // Pitch / time defaults
 pub const DEFAULT_WINDOW_SEC: f32 = 10.0;
-// FL Studio navigation (openspec/changes/p4b-timeline-navigation/design.md)
+// FL Studio-style navigation
 pub const MIN_WINDOW_SEC: f32 = 0.5;
 pub const MAX_WINDOW_SEC: f32 = 3600.0;
 pub const AUTO_FRAME_MIN_SEMITONES: f32 = 24.0; // auto-frame min span (MIN_VISIBLE_SEMITONES=8 for manual zoom)

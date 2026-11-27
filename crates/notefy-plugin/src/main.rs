@@ -1,6 +1,6 @@
 //! Standalone runner.
 //!
-//! Linux audio backends (p3b: copy these flags to the README):
+//! Linux audio backends:
 //!   cargo run -p notefy-plugin -- --backend alsa
 //!   cargo run -p notefy-plugin -- --backend jack
 //!   cargo run -p notefy-plugin -- --backend dummy   # opens the window without audio
