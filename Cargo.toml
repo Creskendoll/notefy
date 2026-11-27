@@ -20,6 +20,10 @@ nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de42101
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
 nih_plug_xtask = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
 
+# Direct dep only to enable the upstream Windows keyboard-focus workaround, which
+# nih_plug_egui does not expose as a feature. Same source nih_plug_egui uses.
+egui-baseview = { git = "https://github.com/BillyDM/egui-baseview.git", rev = "ec70c3fe6b2f070dcacbc22924431edbe24bd1c0", default-features = false, features = ["windows_keyboard_workaround"] }
+
 egui = { version = "0.31", default-features = false }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11"] }
 realfft = "3"
