@@ -647,7 +647,7 @@ pub(crate) fn midi_row_rect(midi: u8, lo: f32, hi: f32, rect: Rect) -> Rect {
     )
 }
 
-/// Completed-note block only: the active note is drawn as a highlighted grid row instead.
+/// Note block geometry. The active note grows with its live `end_sec` (never to `rect.right()`).
 fn event_rect(
     ev: &NoteEvent,
     view_end_sec: f64,
@@ -663,12 +663,17 @@ fn event_rect(
     {
         return None;
     }
-    if ev.is_active || !ev.end_sec.is_finite() {
+    if !ev.is_active && !ev.end_sec.is_finite() {
         return None;
     }
     let w = clamp_span(view_span_sec);
     let t_min = view_end_sec - w as f64;
-    let eff_end = ev.end_sec.max(ev.start_sec);
+    // Active notes get their end updated every frame; a non-finite one stays a min-width stub.
+    let eff_end = if ev.end_sec.is_finite() {
+        ev.end_sec.max(ev.start_sec)
+    } else {
+        ev.start_sec
+    };
     if ev.start_sec > view_end_sec || eff_end < t_min {
         return None;
     }
@@ -1106,7 +1111,8 @@ pub(crate) fn show(
         }
     }
 
-    // The note being recorded highlights its whole semitone row; no stretched block is drawn.
+    // The note being recorded highlights its whole semitone row, and is also drawn as a block
+    // that grows from `start_sec` to its live `end_sec`.
     if let Some(note) = snapshot.active_note {
         let row = midi_row_rect(note.midi, lo, hi, canvas_rect);
         painter.rect_filled(
@@ -1119,7 +1125,7 @@ pub(crate) fn show(
         painter.line_segment([row.left_bottom(), row.right_bottom()], edge);
     }
 
-    // Visible note blocks (completed notes only)
+    // Visible note blocks (completed notes + the note being recorded)
     let block_rounding = CornerRadius::same(theme::BLOCK_ROUNDING);
 
     // P6A: hover cursor + primary-click audition, using the same block geometry as painting.
@@ -1145,7 +1151,12 @@ pub(crate) fn show(
         let Some(block) = event_rect(ev, view_end_sec, span, lo, hi, canvas_rect) else {
             continue;
         };
-        painter.rect_filled(block, block_rounding, theme::pitch_class_color(ev.midi));
+        let color = if ev.is_active {
+            theme::ACTIVE_NOTE
+        } else {
+            theme::pitch_class_color(ev.midi)
+        };
+        painter.rect_filled(block, block_rounding, color);
 
         // 200 ms click highlight on the auditioned block.
         if state
@@ -1418,26 +1429,50 @@ mod tests {
     }
 
     #[test]
-    fn active_note_highlights_its_row_instead_of_a_stretched_block() {
+    fn active_note_highlights_its_row_and_grows_a_block_to_the_playhead() {
         let r = test_rect();
-        let active = mk_event(1, 69, 0.0, 10.0, true);
+        let view_end = 10.0;
+        let w = 10.0;
+        let lo = 48.0;
+        let hi = 72.0;
+
+        // Active note recorded from 2 s and still playing at 6 s: block spans [2, 6], not the canvas.
+        let active = mk_event(1, 69, 2.0, 6.0, true);
+        let block = event_rect(&active, view_end, w, lo, hi, r).expect("active block");
         assert!(
-            event_rect(&active, 10.0, 10.0, 48.0, 72.0, r).is_none(),
-            "the active note must not draw a block (it used to stretch to rect.right())"
+            (block.left() - time_to_x(2.0, view_end, w, r)).abs() < 1e-3,
+            "starts at start_sec: {}",
+            block.left()
         );
+        assert!(
+            (block.right() - time_to_x(6.0, view_end, w, r)).abs() < 1e-3,
+            "ends at end_sec: {}",
+            block.right()
+        );
+        assert!(
+            block.right() < r.right() - 1.0,
+            "must not stretch to rect.right()"
+        );
+
+        // A note without a finite end stays a min-width stub instead of stretching.
+        let mut open = active;
+        open.end_sec = f64::INFINITY;
+        let stub = event_rect(&open, view_end, w, lo, hi, r).expect("stub block");
+        assert!((stub.width() - theme::MIN_BLOCK_WIDTH).abs() < 1e-3);
+        assert!(stub.right() < r.right() - 1.0);
 
         // Completed notes still render as normal blocks.
         let done = mk_event(2, 69, 4.0, 6.0, false);
-        let block = event_rect(&done, 10.0, 10.0, 48.0, 72.0, r).expect("completed block");
+        let block = event_rect(&done, view_end, w, lo, hi, r).expect("completed block");
         assert!(block.width() < r.width() * 0.5);
 
-        // The active note gets a full-width row highlight one semitone tall.
-        let row = midi_row_rect(69, 48.0, 72.0, r);
+        // The active note also gets a full-width row highlight one semitone tall.
+        let row = midi_row_rect(69, lo, hi, r);
         assert_eq!(row.left(), r.left());
         assert_eq!(row.right(), r.right());
-        assert!((row.height() - row_height(48.0, 72.0, r)).abs() < 1e-3);
-        assert!(row.contains(Pos2::new(r.center().x, midi_to_y(69.0, 48.0, 72.0, r))));
-        assert!(!row.contains(Pos2::new(r.center().x, midi_to_y(67.0, 48.0, 72.0, r))));
+        assert!((row.height() - row_height(lo, hi, r)).abs() < 1e-3);
+        assert!(row.contains(Pos2::new(r.center().x, midi_to_y(69.0, lo, hi, r))));
+        assert!(!row.contains(Pos2::new(r.center().x, midi_to_y(67.0, lo, hi, r))));
     }
 
     // ---- P4B.6 required navigation tests ----
