@@ -1,0 +1,246 @@
+//! Audio clip decoding and offline analysis, plus SMF file writing.
+//!
+//! Everything here runs on the UI/editor thread; `symphonia`/`rfd` stay out of
+//! `notefy-dsp` and `notefy-ui` (see `openspec/CONTRACTS.md` §1).
+
+use notefy_dsp::pitch::PitchDetector;
+use notefy_dsp::tracker::{NoteTracker, TrackerConfig};
+use notefy_dsp::{history::NoteHistory, NoteEvent};
+use std::io::Cursor;
+use std::path::Path;
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+
+/// Samples fed to the detector per offline analysis step.
+const ANALYSIS_CHUNK: usize = 1024;
+
+#[derive(Debug, Clone)]
+pub struct LoadedClip {
+    pub name: String,
+    pub sample_rate: f32,
+    pub samples: Vec<f32>, // mono downmix
+}
+
+pub struct AnalyzedClip {
+    pub clip: LoadedClip,
+    pub events: Vec<NoteEvent>,
+    pub duration_sec: f64,
+}
+
+/// Decode `path` (or the raw `bytes` of a dropped file) to mono `f32`.
+///
+/// A path is preferred so dropped files are not copied through memory.
+pub fn decode_audio(
+    name: String,
+    path: Option<&Path>,
+    bytes: Option<&[u8]>,
+) -> Result<LoadedClip, String> {
+    let mut hint = Hint::new();
+    if let Some(ext) = path.and_then(Path::extension).and_then(|ext| ext.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let source: Box<dyn MediaSource> = match (path, bytes) {
+        (Some(path), _) => Box::new(std::fs::File::open(path).map_err(|e| e.to_string())?),
+        (None, Some(bytes)) => Box::new(Cursor::new(bytes.to_vec())),
+        (None, None) => return Err("no audio data".to_owned()),
+    };
+    let stream = MediaSourceStream::new(source, Default::default());
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut format = probed.format;
+    let track = format.default_track().ok_or("no audio track")?;
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| e.to_string())?;
+
+    let mut sample_rate = 0u32;
+    let mut samples = Vec::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let spec = *decoded.spec();
+                let channels = spec.channels.count();
+                if channels == 0 {
+                    return Err("audio track has no channels".to_owned());
+                }
+                if sample_rate == 0 {
+                    sample_rate = spec.rate;
+                }
+                let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                buf.copy_interleaved_ref(decoded);
+                samples.extend(
+                    buf.samples()
+                        .chunks_exact(channels)
+                        .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+                );
+            }
+            // A single bad packet should not throw away the rest of the clip.
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+
+    if sample_rate == 0 {
+        return Err("unknown sample rate".to_owned());
+    }
+    if samples.is_empty() {
+        return Err("no audio samples decoded".to_owned());
+    }
+    Ok(LoadedClip {
+        name,
+        sample_rate: sample_rate as f32,
+        samples,
+    })
+}
+
+/// Run the detector + tracker over the whole clip, then close the last note.
+pub fn analyze_clip(clip: LoadedClip, config: TrackerConfig, noise_gate_db: f32) -> AnalyzedClip {
+    let mut detector = PitchDetector::new();
+    detector.prepare(clip.sample_rate);
+    detector.set_noise_gate_db(noise_gate_db);
+    let mut tracker = NoteTracker::new(clip.sample_rate, config);
+    let mut history = NoteHistory::new_permanent();
+
+    for chunk in clip.samples.chunks(ANALYSIS_CHUNK) {
+        detector.push_samples(chunk, |est| tracker.process(&est, &mut history));
+    }
+    tracker.finish(&mut history);
+
+    let duration_sec = clip.samples.len() as f64 / clip.sample_rate as f64;
+    AnalyzedClip {
+        clip,
+        events: history.events().to_vec(),
+        duration_sec,
+    }
+}
+
+/// Decode + analyze an audio file selected in the `Open` dialog.
+pub fn analyze_audio_file(
+    name: String,
+    path: &Path,
+    config: TrackerConfig,
+    noise_gate_db: f32,
+) -> Result<AnalyzedClip, String> {
+    decode_audio(name, Some(path), None).map(|clip| analyze_clip(clip, config, noise_gate_db))
+}
+
+/// Write `events` as an SMF Format 0 file (UI thread only).
+pub fn export_midi_to_path(
+    path: &Path,
+    events: &[NoteEvent],
+    tempo_bpm: f64,
+) -> Result<(), String> {
+    let bytes = notefy_dsp::midi::events_to_midi_bytes(events, tempo_bpm);
+    std::fs::write(path, bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SR: u32 = 48_000;
+
+    /// A `duration_sec` 440 Hz mono 16-bit WAV in memory.
+    fn a4_wav_bytes(duration_sec: f32) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: SR,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        let n = (SR as f32 * duration_sec) as usize;
+        for i in 0..n {
+            let sample = 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / SR as f32).sin();
+            writer
+                .write_sample((sample * i16::MAX as f32) as i16)
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn decode_and_analyze_synthetic_wav_detects_a4() {
+        let bytes = a4_wav_bytes(1.0);
+        let clip = decode_audio("a4.wav".to_owned(), None, Some(&bytes)).unwrap();
+        assert_eq!(clip.sample_rate, SR as f32);
+        assert_eq!(clip.samples.len(), SR as usize);
+
+        let analyzed = analyze_clip(clip, TrackerConfig::default(), -50.0);
+        assert!(
+            (analyzed.duration_sec - 1.0).abs() < 0.01,
+            "duration {}",
+            analyzed.duration_sec
+        );
+        assert_eq!(analyzed.events.len(), 1, "{:?}", analyzed.events);
+        assert_eq!(analyzed.events[0].midi, 69);
+        assert!(!analyzed.events[0].is_active);
+    }
+
+    #[test]
+    fn corrupt_audio_bytes_returns_err_without_panic() {
+        assert!(decode_audio("bad.wav".to_owned(), None, Some(b"definitely not audio")).is_err());
+        assert!(decode_audio("nothing.wav".to_owned(), None, None).is_err());
+    }
+
+    #[test]
+    fn export_midi_writes_valid_header_to_temp_file() {
+        let events: Vec<NoteEvent> = [60u8, 64, 67]
+            .into_iter()
+            .enumerate()
+            .map(|(i, midi)| NoteEvent {
+                id: i as u64 + 1,
+                midi,
+                start_sec: i as f64 * 0.5,
+                end_sec: i as f64 * 0.5 + 0.4,
+                avg_cents: 0.0,
+                confidence: 0.9,
+                is_active: false,
+            })
+            .collect();
+        let path =
+            std::env::temp_dir().join(format!("notefy_p5c_export_{}.mid", std::process::id()));
+
+        export_midi_to_path(&path, &events, 120.0).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(&bytes[..4], b"MThd");
+        let note_ons = bytes
+            .windows(3)
+            .filter(|w| w[0] == 0x90 && w[2] == 100)
+            .count();
+        let note_offs = bytes
+            .windows(3)
+            .filter(|w| w[0] == 0x80 && w[2] == 0)
+            .count();
+        assert_eq!(note_ons, 3, "expected 3 NoteOn messages");
+        assert_eq!(note_offs, 3, "expected 3 NoteOff messages");
+    }
+}

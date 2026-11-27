@@ -8,6 +8,7 @@ use notefy_dsp::pitch::PitchDetector;
 use notefy_dsp::PitchEstimate;
 use std::sync::Arc;
 
+pub mod clip;
 pub mod editor;
 pub mod params;
 pub mod pipeline;
