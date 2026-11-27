@@ -153,9 +153,21 @@ mod tests {
         screen_rect: egui::Rect,
         events: Vec<egui::Event>,
     ) -> UiActions {
+        run_frame_at(ctx, ui_state, snapshot, screen_rect, events, None)
+    }
+
+    fn run_frame_at(
+        ctx: &egui::Context,
+        ui_state: &mut NotefyUi,
+        snapshot: &VisualizerSnapshot<'_>,
+        screen_rect: egui::Rect,
+        events: Vec<egui::Event>,
+        time: Option<f64>,
+    ) -> UiActions {
         let mut actions = UiActions::default();
         let raw = egui::RawInput {
             screen_rect: Some(screen_rect),
+            time,
             events,
             ..Default::default()
         };
@@ -230,6 +242,86 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
         }
+    }
+
+    #[test]
+    fn double_click_restores_auto_framing() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let events = [NoteEvent {
+            id: 1,
+            midi: 60,
+            start_sec: 8.0,
+            end_sec: 10.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: true,
+        }];
+        let snapshot = VisualizerSnapshot {
+            current_pitch: None,
+            active_note: None,
+            events: &events,
+            now_sec: 10.0,
+            sample_rate: 48_000.0,
+            accidental_style: AccidentalStyle::Sharps,
+            window_sec: 10.0,
+        };
+
+        let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
+        ui.state.manual_view = true;
+        ui.state.view = (21.0, 45.0);
+
+        let pos = egui::pos2(500.0, 300.0);
+        for (time, pressed) in [(1.0, true), (1.1, false), (1.2, true), (1.3, false)] {
+            let _ = run_frame_at(
+                &ctx,
+                &mut ui,
+                &snapshot,
+                rect,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                Some(time),
+            );
+        }
+        assert!(
+            !ui.state.manual_view,
+            "double-click must restore auto-framing"
+        );
+
+        for i in 0..60 {
+            let _ = run_frame_at(
+                &ctx,
+                &mut ui,
+                &snapshot,
+                rect,
+                vec![],
+                Some(1.3 + (i + 1) as f64 / 60.0),
+            );
+        }
+
+        let target = timeline::auto_frame((21.0, 45.0), &events, 10.0, 10.0, 1.0);
+        assert!(
+            (ui.state.view.0 - target.0).abs() < 0.5,
+            "lo={} target={}",
+            ui.state.view.0,
+            target.0
+        );
+        assert!(
+            (ui.state.view.1 - target.1).abs() < 0.5,
+            "hi={} target={}",
+            ui.state.view.1,
+            target.1
+        );
+        assert!(ui.state.view.1 - ui.state.view.0 >= theme::MIN_VISIBLE_SEMITONES);
     }
 
     #[test]

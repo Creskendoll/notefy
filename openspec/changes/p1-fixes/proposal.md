@@ -1,13 +1,12 @@
 # Proposal: P1-FIXES — Close the Verification Gaps of P0/P1
 
-> **Status 2026-11-27: superseded for implementation by `openspec/changes/p2-fixes`.** This change
-> merged as planning/docs only. Its tests/tooling tasks were carried into `p2-fixes`; the
-> `process_buffer` wording below describes the original intent, and the seam is implemented there
-> on top of p2's analysis wiring.
+> **Status 2026-11-27: implemented in PR #10 on top of `p2`.** This change originally merged as
+> planning/docs only (PR #7); PR #10 adds the seam/tests/script and delta wording described below.
+> `p2-fixes` should verify/reuse this work rather than duplicate it.
 
 - **Read first:** `openspec/PLAN.md` (dependency DAG, ownership, execution protocol), `openspec/CONTRACTS.md` (§1 toolchain/tooling, §3 conventions, §5 signatures).
 - **Depends on:** `p0`, `p1a`, `p1b`, `p1c` (all merged on `main`).
-- **Must merge before:** `p2-plugin-integration` (it edits the same `crates/notefy-plugin/src/lib.rs`).
+- **Merged after:** `p2-plugin-integration` (it landed on `main` first and already edits the same `crates/notefy-plugin/src/lib.rs`; this change rebased onto it and wraps p2's analysis in `process_buffer`).
 - **Parallelizable with:** nothing in the DAG; the documentation part may overlap `p3b` read-only.
 - **Owned Crates / Files:** `crates/notefy-plugin/src/lib.rs` (test module + one private helper), `crates/notefy-ui/src/lib.rs` (test module only), `scripts/check-isolation.ps1` (new), `docs/manual-testing.md` (new), and the pre-archive wording fixes in `openspec/changes/p1b-note-tracker-dsp/specs/note-event-tracking/spec.md` and `openspec/changes/p1c-visualizer-ui/specs/note-timeline-ui/spec.md`.
 - **No spec-level behavior changes** (`.openspec.yaml` sets `skip_specs: true`): this change adds regression tests, a Windows-native isolation runner and the manual test runbook, and corrects two in-flight delta texts to match the already-shipped behavior.
@@ -28,7 +27,7 @@ The `p0`/`p1` verification found no behavioral defects but left gaps that block 
 
 ## What Changes
 
-- Extract the no-op passthrough body of `NotefyPlugin::process` into a private `process_buffer(&mut self, &mut Buffer) -> ProcessStatus` seam (p2 extends this body with analysis and must keep the no-write contract) and add unit tests:
+- Extract the passthrough/analysis body of `NotefyPlugin::process` into a private `process_buffer(&mut self, &mut Buffer) -> ProcessStatus` seam (p2's existing `process_channels` analysis now sits behind it and must keep the no-write contract) and add unit tests:
   - stereo and mono buffers stay **bit-exact** (`f32::to_bits` comparison) and `ProcessStatus::Normal` is returned;
   - 0-sample and 4096-sample blocks do not panic.
 - Add a `notefy-ui` test that sets manual panning, performs a synthetic double-click on the timeline, and asserts auto-framing is re-enabled and converges back.
@@ -51,7 +50,7 @@ None at the system-spec level. The two text edits above correct in-flight change
 
 ## Impact
 
-- `crates/notefy-plugin`: one private helper plus tests; no dependency or behavior change. `p2` must build on `process_buffer`.
+- `crates/notefy-plugin`: one private seam plus tests; no dependency or behavior change. p2's existing analysis now flows through `process_buffer`.
 - `crates/notefy-ui`: tests only.
 - Tooling: new `scripts/check-isolation.ps1`; existing `check-isolation.sh` unchanged and still used by Linux CI.
 - Docs: new `docs/manual-testing.md` (p3b may link it from `README.md`).

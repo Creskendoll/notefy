@@ -41,6 +41,14 @@ impl Default for NotefyPlugin {
 }
 
 impl NotefyPlugin {
+    /// Called by `process()`. p2 extends the body with analysis; it must only read
+    /// `buffer` and never write to it (nih-plug has already copied input to output).
+    fn process_buffer(&mut self, buffer: &mut Buffer) -> ProcessStatus {
+        let is_open = self.params.editor_state.is_open();
+        self.process_channels(buffer.as_slice_immutable(), is_open);
+        ProcessStatus::Normal
+    }
+
     /// Real-time-safe analysis step: skips when editor is closed, resets on reopen,
     /// and pushes estimates into the bounded ring without modifying samples.
     fn process_channels(&mut self, channels: &[&mut [f32]], editor_open: bool) {
@@ -139,9 +147,7 @@ impl Plugin for NotefyPlugin {
         _aux: &mut AuxiliaryBuffers,
         _context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        let is_open = self.params.editor_state.is_open();
-        self.process_channels(buffer.as_slice_immutable(), is_open);
-        ProcessStatus::Normal
+        self.process_buffer(buffer)
     }
 }
 
@@ -280,5 +286,66 @@ mod tests {
             plugin.shared.dropped_frames() > 0,
             "expected ring overflow drop count when consumer stops draining"
         );
+    }
+
+    fn buffer_from(channels: &mut [Vec<f32>]) -> Buffer<'_> {
+        let num_samples = channels.first().map_or(0, Vec::len);
+        let mut buffer = Buffer::default();
+        unsafe {
+            buffer.set_slices(num_samples, |slices| {
+                *slices = channels.iter_mut().map(|c| c.as_mut_slice()).collect();
+            });
+        }
+        buffer
+    }
+
+    fn assert_passthrough(channels: &mut [Vec<f32>]) {
+        let expected: Vec<Vec<u32>> = channels
+            .iter()
+            .map(|channel| channel.iter().map(|s| s.to_bits()).collect())
+            .collect();
+        let mut plugin = NotefyPlugin::default();
+        let mut buffer = buffer_from(channels);
+        assert_eq!(plugin.process_buffer(&mut buffer), ProcessStatus::Normal);
+        drop(buffer);
+
+        for (channel, expected_bits) in channels.iter().zip(expected) {
+            let actual: Vec<u32> = channel.iter().map(|s| s.to_bits()).collect();
+            assert_eq!(actual, expected_bits);
+        }
+    }
+
+    #[test]
+    fn stereo_passthrough_is_bit_exact() {
+        let mut channels: Vec<Vec<f32>> = vec![
+            (0..128).map(|i| i as f32 * 0.01 - 0.64).collect(),
+            (0..128).map(|i| 0.25 - i as f32 * 0.003).collect(),
+        ];
+        assert_passthrough(&mut channels);
+    }
+
+    #[test]
+    fn mono_passthrough_is_bit_exact() {
+        let mut channels: Vec<Vec<f32>> = vec![(0..128).map(|i| i as f32 * -0.02 + 0.5).collect()];
+        assert_passthrough(&mut channels);
+    }
+
+    #[test]
+    fn empty_block_is_noop() {
+        let mut channels: Vec<Vec<f32>> = vec![Vec::new(), Vec::new()];
+        let mut plugin = NotefyPlugin::default();
+        let mut buffer = buffer_from(&mut channels);
+        assert!(buffer.is_empty());
+        assert_eq!(plugin.process_buffer(&mut buffer), ProcessStatus::Normal);
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn large_block_is_noop() {
+        let mut channels: Vec<Vec<f32>> = vec![
+            (0..4096).map(|i| i as f32 * 0.0001 - 0.2).collect(),
+            (0..4096).map(|i| 0.9 - i as f32 * 0.0002).collect(),
+        ];
+        assert_passthrough(&mut channels);
     }
 }
