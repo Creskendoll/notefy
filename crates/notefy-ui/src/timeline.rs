@@ -17,14 +17,6 @@ const CLICK_HIGHLIGHT: Duration = Duration::from_millis(200);
 
 // ---- span / time sanitizing -------------------------------------------------
 
-pub(crate) fn sanitize_window_sec(window_sec: f32) -> f32 {
-    if window_sec.is_finite() && window_sec > 0.0 {
-        window_sec
-    } else {
-        theme::DEFAULT_WINDOW_SEC
-    }
-}
-
 /// Clamp horizontal span to `[MIN_WINDOW_SEC, MAX_WINDOW_SEC]`; invalid -> default.
 pub(crate) fn clamp_span(span: f32) -> f32 {
     if span.is_finite() {
@@ -116,6 +108,69 @@ pub(crate) fn time_to_x(t: f64, view_end_sec: f64, view_span_sec: f32, rect: Rec
     let w = clamp_span(view_span_sec) as f64;
     let x = rect.right() as f64 - ((view_end_sec - t) / w) * rect.width() as f64;
     x as f32
+}
+
+/// Inverse of `time_to_x`: `rect.left() -> view_start_sec`, `rect.right() -> view_start + span`.
+/// Clamped to `>= 0.0` and NaN-safe.
+pub(crate) fn x_to_time(x: f32, view_start_sec: f64, view_span_sec: f32, rect: Rect) -> f64 {
+    let start = finite_or(view_start_sec, 0.0).max(0.0);
+    if !x.is_finite() || !rect.width().is_finite() || rect.width() <= 0.0 {
+        return start;
+    }
+    let span = clamp_span(view_span_sec) as f64;
+    let frac = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+    (start + frac * span).max(0.0)
+}
+
+/// Largest horizontal span the board allows: the full recording, at least `MAX_WINDOW_SEC`.
+pub(crate) fn max_span_sec(total_duration_sec: f64) -> f32 {
+    let total = finite_or(total_duration_sec, theme::MAX_WINDOW_SEC as f64);
+    total.max(theme::MAX_WINDOW_SEC as f64) as f32
+}
+
+/// Left-anchored follow: keep `view_start_sec` still until the playhead leaves the visible range.
+pub(crate) fn apply_follow_playhead(
+    state: &mut NotefyViewState,
+    playhead_sec: f64,
+    view_span_sec: f32,
+) {
+    if !state.follow_live {
+        return;
+    }
+    let playhead = finite_or(playhead_sec, 0.0);
+    let span = clamp_span(view_span_sec) as f64;
+    let start = finite_or(state.view_start_sec, 0.0);
+    if playhead > start + span {
+        state.view_start_sec = (playhead - span).max(0.0);
+    } else if playhead < start {
+        state.view_start_sec = playhead.max(0.0);
+    }
+}
+
+/// Clean ruler tick interval so labels stay at least 55 px apart.
+fn ruler_tick_step(px_per_sec: f32) -> f64 {
+    const STEPS: [f64; 8] = [0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0];
+    if !px_per_sec.is_finite() || px_per_sec <= 0.0 {
+        return 1.0;
+    }
+    let min_step = 55.0 / px_per_sec as f64;
+    STEPS
+        .iter()
+        .copied()
+        .find(|&s| s >= min_step)
+        .unwrap_or(60.0)
+}
+
+/// `m:ss`, or `m:ss.d` when ticks are closer than one second.
+fn ruler_label(t: f64, step: f64) -> String {
+    let t = t.max(0.0);
+    let minutes = (t / 60.0).floor() as u64;
+    let seconds = t - minutes as f64 * 60.0;
+    if step < 1.0 {
+        format!("{minutes}:{seconds:04.1}")
+    } else {
+        format!("{minutes}:{seconds:02.0}")
+    }
 }
 
 /// Map MIDI pitch to canvas Y; `hi` is the top row, `lo` is the bottom row, centered on integer MIDI.
@@ -696,23 +751,33 @@ fn paint_drop_overlay(painter: &egui::Painter, rect: Rect) {
 
 // ---- main widget ------------------------------------------------------------
 
-/// Render the scrolling piano-roll timeline (gutter + grid + blocks + playhead + hover tooltip + scrollbar).
-///
-/// Returns the note block clicked with the primary button this frame (`p6a` audition request).
+/// Render the scrolling piano-roll timeline (ruler/seek bar + gutter + grid + blocks + playhead +
+/// hover tooltip + scrollbar). Emits the auditioned note and the seek request via `actions`.
 pub(crate) fn show(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
     state: &mut NotefyViewState,
     render_now: f64,
     dt: f32,
-) -> Option<NoteEvent> {
+    actions: &mut crate::UiActions,
+) {
     let avail = ui.available_size();
     if avail.x <= 0.0 || avail.y <= 1.0 {
-        return None;
+        return;
+    }
+
+    // Top strip: time ruler / playlist-style seek bar.
+    let ruler_h = theme::RULER_HEIGHT.min((avail.y - 1.0).max(0.0));
+    let (ruler_rect, ruler_resp) =
+        ui.allocate_exact_size(egui::vec2(avail.x, ruler_h), Sense::click_and_drag());
+
+    let avail = ui.available_size();
+    if avail.x <= 0.0 || avail.y <= 1.0 {
+        return;
     }
 
     // Reserve bottom strip for the horizontal scrollbar.
-    let scrollbar_h = theme::SCROLLBAR_HEIGHT.min(avail.y - 1.0).max(0.0);
+    let scrollbar_h = theme::SCROLLBAR_HEIGHT.min((avail.y - 1.0).max(0.0));
     let canvas_h = (avail.y - scrollbar_h).max(1.0);
 
     let (full_rect, response) =
@@ -720,7 +785,7 @@ pub(crate) fn show(
     if full_rect.width() <= theme::GUTTER_WIDTH + 1.0 || full_rect.height() <= 1.0 {
         // still allocate scrollbar space to keep layout stable
         ui.allocate_exact_size(egui::vec2(avail.x, scrollbar_h), Sense::hover());
-        return None;
+        return;
     }
 
     let gutter_rect = Rect::from_min_size(
@@ -731,17 +796,16 @@ pub(crate) fn show(
         Pos2::new(gutter_rect.right(), full_rect.top()),
         full_rect.max,
     );
+    let ruler_canvas = Rect::from_min_max(
+        Pos2::new(gutter_rect.right(), ruler_rect.top()),
+        Pos2::new(ruler_rect.right(), ruler_rect.bottom()),
+    );
     #[cfg(test)]
     {
         state.last_canvas_rect = canvas_rect;
+        state.last_ruler_rect = ruler_canvas;
     }
 
-    // --- sync `snapshot.window_sec` -> `view_span_sec` (don't clobber interactive zoom) ---
-    let param_window = clamp_span(sanitize_window_sec(snapshot.window_sec));
-    if (param_window - state.last_param_window_sec).abs() > 1e-3 {
-        state.view_span_sec = param_window;
-        state.last_param_window_sec = param_window;
-    }
     state.view_span_sec = clamp_span(state.view_span_sec);
 
     // --- growing board ---
@@ -848,15 +912,15 @@ pub(crate) fn show(
     }
 
     // --- resolve viewport ---
-    state.view_span_sec = clamp_span(state.view_span_sec);
+    let prelim_total = total_duration_sec(render_now_safe, max_ev_end, state.view_span_sec);
+    state.view_span_sec = state
+        .view_span_sec
+        .clamp(theme::MIN_WINDOW_SEC, max_span_sec(prelim_total));
     let span = state.view_span_sec;
     let total_duration_sec = total_duration_sec(render_now_safe, max_ev_end, span);
 
-    if state.follow_live && !state.frozen {
-        state.view_start_sec = (render_now_safe - span as f64).max(0.0);
-    } else {
-        state.view_start_sec = clamp_view_start(state.view_start_sec, span, total_duration_sec);
-    }
+    apply_follow_playhead(state, render_now_safe, span);
+    state.view_start_sec = clamp_view_start(state.view_start_sec, span, total_duration_sec);
     let view_start_sec = state.view_start_sec;
     let view_end_sec = view_start_sec + span as f64;
 
@@ -874,6 +938,81 @@ pub(crate) fn show(
 
     let gutter_painter = ui.painter_at(gutter_rect);
     let painter = ui.painter_at(canvas_rect);
+
+    // --- top ruler / seek bar ---
+    let playhead_sec = render_now_safe;
+    let playhead_visible = playhead_sec >= view_start_sec && playhead_sec <= view_end_sec;
+    if ruler_h > 0.0 {
+        let ruler_painter = ui.painter_at(ruler_rect);
+        ruler_painter.rect_filled(ruler_rect, CornerRadius::ZERO, theme::PANEL_BG);
+        ruler_painter.line_segment(
+            [
+                Pos2::new(ruler_rect.left(), ruler_rect.bottom() - 0.5),
+                Pos2::new(ruler_rect.right(), ruler_rect.bottom() - 0.5),
+            ],
+            Stroke::new(1.0_f32, theme::GRID),
+        );
+
+        if ruler_canvas.width() > 1.0 {
+            let px_per_sec = ruler_canvas.width() as f64 / span as f64;
+            let step = ruler_tick_step(px_per_sec as f32);
+            let first_tick = (view_start_sec / step).ceil() * step;
+            // leave room for the label text before the right edge
+            let last_tick = view_end_sec - step * 0.15;
+            let mut t = first_tick;
+            let mut guard = 0;
+            while t <= last_tick && guard < 256 {
+                let x = time_to_x(t, view_end_sec, span, ruler_canvas);
+                ruler_painter.line_segment(
+                    [
+                        Pos2::new(x, ruler_canvas.bottom() - 5.0),
+                        Pos2::new(x, ruler_canvas.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, theme::GRID),
+                );
+                ruler_painter.text(
+                    Pos2::new(x + 3.0, ruler_canvas.bottom() - 3.0),
+                    Align2::LEFT_BOTTOM,
+                    ruler_label(t, step),
+                    FontId::monospace(10.0),
+                    theme::TEXT_MUTED,
+                );
+                t += step;
+                guard += 1;
+            }
+
+            if playhead_visible {
+                let px = time_to_x(playhead_sec, view_end_sec, span, ruler_canvas);
+                ruler_painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(px - 5.0, ruler_canvas.bottom() - 8.0),
+                        Pos2::new(px + 5.0, ruler_canvas.bottom() - 8.0),
+                        Pos2::new(px, ruler_canvas.bottom()),
+                    ],
+                    theme::ACCENT,
+                    Stroke::NONE,
+                ));
+            }
+
+            // click / drag the ruler to seek (left edge clamps to view start, >= 0)
+            if ruler_resp.clicked_by(PointerButton::Primary)
+                || ruler_resp.dragged_by(PointerButton::Primary)
+            {
+                if let Some(pos) = ruler_resp.interact_pointer_pos() {
+                    if ruler_canvas.contains(pos) {
+                        actions.seek_to_sec =
+                            Some(x_to_time(pos.x, view_start_sec, span, ruler_canvas));
+                        state.follow_live = true;
+                    }
+                }
+            }
+        }
+        ruler_painter.rect_filled(
+            Rect::from_min_size(ruler_rect.min, egui::vec2(theme::GUTTER_WIDTH, ruler_h)),
+            CornerRadius::ZERO,
+            theme::PANEL_BG,
+        );
+    }
 
     gutter_painter.rect_filled(gutter_rect, CornerRadius::ZERO, theme::PANEL_BG);
     painter.rect_filled(canvas_rect, CornerRadius::ZERO, theme::BG);
@@ -974,6 +1113,7 @@ pub(crate) fn show(
         .and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect));
     if let Some(ev) = clicked_note {
         state.last_clicked = Some((ev.id, Instant::now()));
+        actions.audition_note = Some(ev);
     }
 
     for ev in vis {
@@ -1024,14 +1164,19 @@ pub(crate) fn show(
         }
     }
 
-    // Playhead at right edge (live edge of the viewport)
-    painter.line_segment(
-        [
-            Pos2::new(canvas_rect.right() - 1.0, canvas_rect.top()),
-            Pos2::new(canvas_rect.right() - 1.0, canvas_rect.bottom()),
-        ],
-        Stroke::new(2.0_f32, theme::ACCENT),
-    );
+    // Vertical playhead at the actual audio time (not the right edge).
+    if playhead_visible {
+        let px = time_to_x(playhead_sec, view_end_sec, span, canvas_rect);
+        if (canvas_rect.left()..=canvas_rect.right()).contains(&px) {
+            painter.line_segment(
+                [
+                    Pos2::new(px, canvas_rect.top()),
+                    Pos2::new(px, canvas_rect.bottom()),
+                ],
+                Stroke::new(2.0_f32, theme::ACCENT),
+            );
+        }
+    }
 
     // Drop-zone overlay while files are dragged over the window
     if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
@@ -1040,14 +1185,6 @@ pub(crate) fn show(
 
     // Hover tooltip inspection
     if let Some(ev) = &hovered_note {
-        let eff_end = if ev.is_active {
-            view_end_sec
-        } else {
-            ev.end_sec.max(ev.start_sec)
-        };
-        let rel_start = ev.start_sec - view_end_sec;
-        let rel_end = eff_end - view_end_sec;
-        let dur_ms = ((eff_end - ev.start_sec).max(0.0) * 1000.0).round() as u64;
         let cents = if ev.avg_cents.is_finite() {
             ev.avg_cents
         } else {
@@ -1066,7 +1203,6 @@ pub(crate) fn show(
             Id::new("notefy_note_tooltip"),
             |ui| {
                 ui.strong(label);
-                ui.label(format!("{rel_start:.2} s -> {rel_end:.2} s ({dur_ms} ms)"));
                 ui.label(format!("Cents: {cents:+.1} c | Conf: {conf_pct:.0}%"));
             },
         );
@@ -1118,8 +1254,6 @@ pub(crate) fn show(
             }
         }
     }
-
-    clicked_note
 }
 
 #[cfg(test)]
@@ -1595,5 +1729,236 @@ mod tests {
         // scrolled fully right
         let thumb = scrollbar_thumb_rect(track, 90.0, 10.0, 100.0);
         assert!((thumb.right() - track.right()).abs() < 1e-3);
+    }
+
+    // ---- P7A: seek bar / left-anchored viewport / unbounded zoom ----
+
+    #[test]
+    fn x_to_time_handles_edges_and_nan() {
+        let r = test_rect();
+        assert!((x_to_time(r.left(), 4.0, 10.0, r) - 4.0).abs() < 1e-6);
+        assert!((x_to_time(r.right(), 4.0, 10.0, r) - 14.0).abs() < 1e-6);
+        assert!((x_to_time(r.center().x, 4.0, 10.0, r) - 9.0).abs() < 1e-3);
+        // Out-of-rect x clamps into the visible span, and never goes below 0.
+        assert!((x_to_time(r.left() - 500.0, 4.0, 10.0, r) - 4.0).abs() < 1e-6);
+        assert!((x_to_time(r.right() + 500.0, 4.0, 10.0, r) - 14.0).abs() < 1e-6);
+        assert_eq!(x_to_time(f32::NAN, 4.0, 10.0, r), 4.0);
+        assert!(x_to_time(r.center().x, f64::NAN, 10.0, r).is_finite());
+        assert_eq!(x_to_time(r.center().x, 4.0, 10.0, Rect::NOTHING), 4.0);
+    }
+
+    #[test]
+    fn window_sec_does_not_override_user_zoom_and_long_recording_fits() {
+        let ctx = egui::Context::default();
+        let mut ui = crate::NotefyUi::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let events: Vec<NoteEvent> = (0..=600)
+            .map(|i| mk_event(i + 1, 60, i as f64, i as f64 + 0.5, false))
+            .collect();
+        let snapshot = |window_sec| crate::VisualizerSnapshot {
+            current_pitch: None,
+            active_note: None,
+            events: &events,
+            now_sec: 600.0,
+            sample_rate: 48_000.0,
+            accidental_style: notefy_dsp::AccidentalStyle::Sharps,
+            window_sec,
+        };
+
+        let _ = run_ui_frame(&ctx, &mut ui, &snapshot(10.0), screen, vec![], Some(0.0));
+        // User zoom wins over `snapshot.window_sec`.
+        ui.state.follow_live = false;
+        ui.state.view_span_sec = 4.0;
+        ui.state.view_start_sec = 100.0;
+        let _ = run_ui_frame(&ctx, &mut ui, &snapshot(10.0), screen, vec![], Some(0.1));
+        assert!((ui.state.view_span_sec - 4.0).abs() < 1e-3);
+        let _ = run_ui_frame(&ctx, &mut ui, &snapshot(20.0), screen, vec![], Some(0.2));
+        assert!((ui.state.view_span_sec - 4.0).abs() < 1e-3);
+
+        // Zoom-to-fit a 600 s recording expands past 30 s and survives the next frames.
+        apply_zoom_to_fit(&mut ui.state, &events, 600.0);
+        assert!(
+            ui.state.view_span_sec > 600.0,
+            "span {}",
+            ui.state.view_span_sec
+        );
+        let _ = run_ui_frame(&ctx, &mut ui, &snapshot(10.0), screen, vec![], Some(0.3));
+        assert!(ui.state.view_span_sec > 600.0);
+    }
+
+    #[test]
+    fn playback_starts_from_left_edge_and_auto_scrolls_past_right_edge() {
+        let r = test_rect();
+        let mut state = test_state();
+        assert_eq!(state.view_start_sec, 0.0);
+        assert_eq!(state.view_span_sec, theme::DEFAULT_WINDOW_SEC);
+
+        apply_follow_playhead(&mut state, 0.0, 10.0);
+        apply_follow_playhead(&mut state, 2.0, 10.0);
+        assert_eq!(
+            state.view_start_sec, 0.0,
+            "playhead at 2 s keeps start at 0"
+        );
+        let x = time_to_x(2.0, 10.0, 10.0, r);
+        assert!((x - (r.left() + 0.2 * r.width())).abs() < 1e-3);
+
+        apply_follow_playhead(&mut state, 12.5, 10.0);
+        assert!((state.view_start_sec - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn seek_bar_click_and_drag_emits_seek_to_sec() {
+        let ctx = egui::Context::default();
+        let mut ui = crate::NotefyUi::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snapshot = crate::VisualizerSnapshot {
+            current_pitch: None,
+            active_note: None,
+            events: &[],
+            now_sec: 14.0,
+            sample_rate: 48_000.0,
+            accidental_style: notefy_dsp::AccidentalStyle::Sharps,
+            window_sec: 10.0,
+        };
+
+        let _ = run_ui_frame(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.0));
+        ui.state.follow_live = false;
+        ui.state.view_start_sec = 4.0;
+        ui.state.view_span_sec = 10.0;
+        let _ = run_ui_frame(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.05));
+        let ruler = ui.state.last_ruler_rect;
+        assert!(ruler.width() > 0.0);
+        assert!((ui.state.view_start_sec - 4.0).abs() < 1e-6);
+
+        let click = ruler.center();
+        let act = click_ui(&ctx, &mut ui, &snapshot, screen, click);
+        let t = act.seek_to_sec.expect("click must emit seek_to_sec");
+        assert!((t - 9.0).abs() < 0.05, "seek to {t}");
+        assert!(ui.state.follow_live);
+        let next = run_ui_frame(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.5));
+        assert!(next.seek_to_sec.is_none(), "seek must be a one-frame pulse");
+
+        // Drag from 25% to 50% of the ruler.
+        let start = Pos2::new(ruler.left() + 0.25 * ruler.width(), ruler.center().y);
+        let end = Pos2::new(ruler.left() + 0.5 * ruler.width(), ruler.center().y);
+        let _ = run_ui_events(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            screen,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            Some(1.0),
+        );
+        let act = run_ui_events(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            screen,
+            vec![egui::Event::PointerMoved(end)],
+            Some(1.1),
+        );
+        let act_release = run_ui_events(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            Some(1.2),
+        );
+        let t = act
+            .seek_to_sec
+            .or(act_release.seek_to_sec)
+            .expect("drag must emit seek_to_sec");
+        assert!((t - 9.0).abs() < 0.05, "drag seek to {t}");
+    }
+
+    fn run_ui_frame(
+        ctx: &egui::Context,
+        ui_state: &mut crate::NotefyUi,
+        snapshot: &crate::VisualizerSnapshot<'_>,
+        screen: Rect,
+        events: Vec<egui::Event>,
+        time: Option<f64>,
+    ) -> crate::UiActions {
+        run_ui_events(ctx, ui_state, snapshot, screen, events, time)
+    }
+
+    fn run_ui_events(
+        ctx: &egui::Context,
+        ui_state: &mut crate::NotefyUi,
+        snapshot: &crate::VisualizerSnapshot<'_>,
+        screen: Rect,
+        events: Vec<egui::Event>,
+        time: Option<f64>,
+    ) -> crate::UiActions {
+        let mut actions = crate::UiActions::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            time,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    actions = ui_state.show(ui, snapshot);
+                });
+        });
+        actions
+    }
+
+    fn click_ui(
+        ctx: &egui::Context,
+        ui_state: &mut crate::NotefyUi,
+        snapshot: &crate::VisualizerSnapshot<'_>,
+        screen: Rect,
+        pos: Pos2,
+    ) -> crate::UiActions {
+        let _ = run_ui_events(
+            ctx,
+            ui_state,
+            snapshot,
+            screen,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            Some(0.2),
+        );
+        run_ui_events(
+            ctx,
+            ui_state,
+            snapshot,
+            screen,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            Some(0.3),
+        )
     }
 }

@@ -33,25 +33,21 @@ fn tuning_color(cents: f32) -> Color32 {
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HudButtonRects {
-    pub freeze: Rect,
     pub clear: Rect,
     pub accidental: Rect,
-    #[allow(dead_code)] // populated for tests; read by P4B Live-pill tests
-    pub live: Rect,
-    pub midi: Rect,
-    pub open: Rect,
+    /// Confidence meter track / fill; `NOTHING` when the meter is disabled.
+    pub conf_bar: Rect,
+    pub conf_fill: Rect,
 }
 
 #[cfg(test)]
 impl Default for HudButtonRects {
     fn default() -> Self {
         Self {
-            freeze: Rect::NOTHING,
             clear: Rect::NOTHING,
             accidental: Rect::NOTHING,
-            live: Rect::NOTHING,
-            midi: Rect::NOTHING,
-            open: Rect::NOTHING,
+            conf_bar: Rect::NOTHING,
+            conf_fill: Rect::NOTHING,
         }
     }
 }
@@ -62,27 +58,23 @@ pub(crate) struct HudOutput {
     pub rects: HudButtonRects,
 }
 
-/// Render the top HUD strip. Freeze is mutated in-place; Clear and `#`/`b` set one-frame `UiActions`.
+/// Render the top HUD strip. Clear and `#`/`b` set one-frame `UiActions`.
 #[cfg(not(test))]
 pub(crate) fn show(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
-    frozen: &mut bool,
-    frozen_now_sec: &mut f64,
-    follow_live: &mut bool,
+    show_confidence_meter: bool,
 ) -> UiActions {
-    show_inner(ui, snapshot, frozen, frozen_now_sec, follow_live).0
+    show_inner(ui, snapshot, show_confidence_meter).0
 }
 
 #[cfg(test)]
 pub(crate) fn show_with_rects(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
-    frozen: &mut bool,
-    frozen_now_sec: &mut f64,
-    follow_live: &mut bool,
+    show_confidence_meter: bool,
 ) -> HudOutput {
-    let (actions, rects) = show_inner(ui, snapshot, frozen, frozen_now_sec, follow_live);
+    let (actions, rects) = show_inner(ui, snapshot, show_confidence_meter);
     HudOutput {
         actions,
         rects: rects.into(),
@@ -92,13 +84,11 @@ pub(crate) fn show_with_rects(
 fn show_inner(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
-    frozen: &mut bool,
-    frozen_now_sec: &mut f64,
-    follow_live: &mut bool,
-) -> (UiActions, [Rect; 6]) {
+    show_confidence_meter: bool,
+) -> (UiActions, [Rect; 4]) {
     let avail = ui.available_size();
     let mut actions = UiActions::default();
-    let zero_rects = [Rect::NOTHING; 6];
+    let zero_rects = [Rect::NOTHING; 4];
 
     if avail.x <= 0.0 || avail.y <= 0.0 {
         return (actions, zero_rects);
@@ -116,8 +106,8 @@ fn show_inner(
     }
 
     // Proportions adapt cleanly down to the 480 px minimum width; the button row is fixed-width
-    // (Open + MIDI + Freeze + Clear + #/b + Live = 264 px), so it gets priority over the tuning bar.
-    let controls_w = 268.0_f32.min(inner.width());
+    // (Clear + #/b = 76 px), so it gets priority over the tuning bar.
+    let controls_w = 96.0_f32.min(inner.width());
     let left_w = (inner.width() * 0.28)
         .clamp(118.0, 175.0)
         .min((inner.width() - controls_w).max(0.0));
@@ -135,16 +125,12 @@ fn show_inner(
     );
 
     paint_note_readout(&painter, left_rect, snapshot);
-    paint_tuning_bar(&painter, center_rect, snapshot);
-    let rects = draw_right_controls(
-        ui,
-        right_rect,
-        snapshot,
-        frozen,
-        frozen_now_sec,
-        follow_live,
-        &mut actions,
-    );
+    let conf = paint_tuning_bar(&painter, center_rect, snapshot, show_confidence_meter);
+    let mut rects = draw_right_controls(ui, right_rect, snapshot, &mut actions);
+    if let Some((conf_bar, conf_fill)) = conf {
+        rects[2] = conf_bar;
+        rects[3] = conf_fill;
+    }
 
     (actions, rects)
 }
@@ -208,13 +194,23 @@ fn paint_note_readout(painter: &egui::Painter, rect: Rect, snapshot: &Visualizer
     }
 }
 
-fn paint_tuning_bar(painter: &egui::Painter, rect: Rect, snapshot: &VisualizerSnapshot<'_>) {
+/// Paint the cents tuning bar. Returns the confidence meter `(track, fill)` rects when enabled.
+fn paint_tuning_bar(
+    painter: &egui::Painter,
+    rect: Rect,
+    snapshot: &VisualizerSnapshot<'_>,
+    show_confidence_meter: bool,
+) -> Option<(Rect, Rect)> {
     if rect.width() < 40.0 || rect.height() < 24.0 {
-        return;
+        return None;
     }
 
     let bar_h = 18.0_f32.min(rect.height() * 0.32);
-    let bar_y = rect.center().y - bar_h * 0.5;
+    let bar_y = if show_confidence_meter {
+        rect.top() + 18.0
+    } else {
+        rect.center().y - bar_h * 0.5
+    };
     let bar_rect = Rect::from_min_size(
         Pos2::new(rect.left(), bar_y),
         egui::vec2(rect.width(), bar_h),
@@ -305,54 +301,60 @@ fn paint_tuning_bar(painter: &egui::Painter, rect: Rect, snapshot: &VisualizerSn
             theme::TEXT_MUTED,
         );
     }
+
+    if !show_confidence_meter {
+        return None;
+    }
+
+    // Compact confidence meter directly beneath the scale labels.
+    let conf = match snapshot.current_pitch {
+        Some(p) if p.confidence.is_finite() => p.confidence.clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    let meter_top = label_y + 14.0;
+    let font = FontId::monospace(10.0);
+    painter.text(
+        Pos2::new(rect.left(), meter_top),
+        Align2::LEFT_TOP,
+        "CONF",
+        font.clone(),
+        theme::TEXT_MUTED,
+    );
+    painter.text(
+        Pos2::new(rect.right(), meter_top),
+        Align2::RIGHT_TOP,
+        format!("{:.0}%", conf * 100.0),
+        font,
+        theme::TEXT_MUTED,
+    );
+    let conf_bar = Rect::from_min_size(
+        Pos2::new(rect.left(), meter_top + 13.0),
+        egui::vec2(rect.width(), 6.0),
+    );
+    painter.rect_filled(conf_bar, CornerRadius::same(2), theme::BG);
+    let conf_fill = Rect::from_min_size(
+        conf_bar.min,
+        egui::vec2(conf_bar.width() * conf, conf_bar.height()),
+    );
+    if conf > 0.0 {
+        painter.rect_filled(conf_fill, CornerRadius::same(2), theme::ACCENT);
+    }
+    Some((conf_bar, conf_fill))
 }
 
 fn draw_right_controls(
     ui: &mut egui::Ui,
     rect: Rect,
     snapshot: &VisualizerSnapshot<'_>,
-    frozen: &mut bool,
-    frozen_now_sec: &mut f64,
-    follow_live: &mut bool,
     actions: &mut UiActions,
-) -> [Rect; 6] {
-    let mut rects = [Rect::NOTHING; 6];
+) -> [Rect; 4] {
+    let mut rects = [Rect::NOTHING; 4];
     if rect.width() < 40.0 || rect.height() < 24.0 {
         return rects;
     }
 
-    // Top half: confidence + rms_db level meters
-    let meter_area_h = (rect.height() * 0.48).min(46.0);
-    let meter_rect = Rect::from_min_size(rect.min, egui::vec2(rect.width(), meter_area_h));
-    paint_signal_meters(&ui.painter_at(meter_rect), meter_rect, snapshot);
-
-    // Bottom half: Open, MIDI, Freeze, Clear, #/b, Live buttons
-    let btn_top = (meter_rect.bottom() + 8.0)
-        .min(rect.bottom() - 26.0)
-        .max(rect.top());
-    let btn_rect = Rect::from_min_max(Pos2::new(rect.left(), btn_top), rect.max);
-
-    ui.scope_builder(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Live follow toggle pill (highlighted when follow_live active; snaps back to live when panned back)
-            let live_btn = egui::Button::new(RichText::new("Live").color(if *follow_live {
-                theme::BLOCK_LABEL_TEXT
-            } else {
-                theme::TEXT
-            }))
-            .fill(if *follow_live {
-                theme::TUNE_GREEN
-            } else {
-                ui.visuals().widgets.inactive.bg_fill
-            });
-            let live_resp = ui
-                .add_sized([44.0, 26.0], live_btn)
-                .on_hover_text("Follow live edge");
-            if live_resp.clicked() {
-                *follow_live = !*follow_live;
-            }
-            rects[3] = live_resp.rect;
-
             let acc_label = match snapshot.accidental_style {
                 AccidentalStyle::Sharps => "#",
                 AccidentalStyle::Flats => "b",
@@ -366,7 +368,7 @@ fn draw_right_controls(
             if acc_resp.clicked() {
                 actions.toggle_accidental_style = true;
             }
-            rects[2] = acc_resp.rect;
+            rects[1] = acc_resp.rect;
 
             let clear_resp = ui
                 .add_sized([48.0, 26.0], egui::Button::new("Clear"))
@@ -374,133 +376,21 @@ fn draw_right_controls(
             if clear_resp.clicked() {
                 actions.clear_history = true;
             }
-            rects[1] = clear_resp.rect;
-
-            let freeze_btn = egui::Button::new(RichText::new("Freeze").color(if *frozen {
-                theme::BLOCK_LABEL_TEXT
-            } else {
-                theme::TEXT
-            }))
-            .fill(if *frozen {
-                theme::ACCENT
-            } else {
-                ui.visuals().widgets.inactive.bg_fill
-            });
-            let freeze_resp = ui
-                .add_sized([54.0, 26.0], freeze_btn)
-                .on_hover_text("Freeze timeline scroll");
-            if freeze_resp.clicked() {
-                *frozen = !*frozen;
-                if *frozen {
-                    *frozen_now_sec = if snapshot.now_sec.is_finite() {
-                        snapshot.now_sec
-                    } else {
-                        0.0
-                    };
-                }
-            }
-            rects[0] = freeze_resp.rect;
-
-            let midi_resp = ui
-                .add_enabled(
-                    !snapshot.events.is_empty(),
-                    egui::Button::new("MIDI").min_size(egui::vec2(44.0, 26.0)),
-                )
-                .on_hover_text("Export captured notes as a MIDI file");
-            if midi_resp.clicked() {
-                actions.export_midi = true;
-            }
-            rects[4] = midi_resp.rect;
-
-            let open_resp = ui
-                .add_sized([46.0, 26.0], egui::Button::new("Open"))
-                .on_hover_text("Open an audio file");
-            if open_resp.clicked() {
-                actions.open_audio = true;
-            }
-            rects[5] = open_resp.rect;
+            rects[0] = clear_resp.rect;
         });
     });
 
     rects
 }
 
-fn paint_signal_meters(painter: &egui::Painter, rect: Rect, snapshot: &VisualizerSnapshot<'_>) {
-    let (conf, rms_frac) = match snapshot.current_pitch {
-        Some(p) => {
-            let c = if p.confidence.is_finite() {
-                p.confidence.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let db = if p.rms_db.is_finite() {
-                p.rms_db.clamp(-80.0, 0.0)
-            } else {
-                -80.0
-            };
-            (c, (db + 80.0) / 80.0)
-        }
-        None => (0.0, 0.0),
-    };
-
-    let label_font = FontId::monospace(10.0);
-    let label_y = rect.top();
-    painter.text(
-        Pos2::new(rect.left(), label_y),
-        Align2::LEFT_TOP,
-        "CONF",
-        label_font.clone(),
-        theme::TEXT_MUTED,
-    );
-    painter.text(
-        Pos2::new(rect.right(), label_y),
-        Align2::RIGHT_TOP,
-        format!("{:.0}%", conf * 100.0),
-        label_font,
-        theme::TEXT_MUTED,
-    );
-
-    // Confidence bar (0..1)
-    let conf_rect = Rect::from_min_size(
-        Pos2::new(rect.left(), label_y + 14.0),
-        egui::vec2(rect.width(), 8.0),
-    );
-    painter.rect_filled(conf_rect, CornerRadius::same(2), theme::BG);
-    if conf > 0.0 {
-        let fill = Rect::from_min_size(
-            conf_rect.min,
-            egui::vec2(conf_rect.width() * conf, conf_rect.height()),
-        );
-        painter.rect_filled(fill, CornerRadius::same(2), theme::ACCENT);
-    }
-
-    // Thin RMS level meter (-80..0 dBFS)
-    let rms_rect = Rect::from_min_size(
-        Pos2::new(rect.left(), conf_rect.bottom() + 6.0),
-        egui::vec2(rect.width(), 4.0),
-    );
-    if rms_rect.bottom() <= rect.bottom() + 2.0 {
-        painter.rect_filled(rms_rect, CornerRadius::same(2), theme::BG);
-        if rms_frac > 0.0 {
-            let fill = Rect::from_min_size(
-                rms_rect.min,
-                egui::vec2(rms_rect.width() * rms_frac, rms_rect.height()),
-            );
-            painter.rect_filled(fill, CornerRadius::same(2), theme::TUNE_GREEN);
-        }
-    }
-}
-
 #[cfg(test)]
-impl From<[Rect; 6]> for HudButtonRects {
-    fn from(r: [Rect; 6]) -> Self {
+impl From<[Rect; 4]> for HudButtonRects {
+    fn from(r: [Rect; 4]) -> Self {
         Self {
-            freeze: r[0],
-            clear: r[1],
-            accidental: r[2],
-            live: r[3],
-            midi: r[4],
-            open: r[5],
+            clear: r[0],
+            accidental: r[1],
+            conf_bar: r[2],
+            conf_fill: r[3],
         }
     }
 }
