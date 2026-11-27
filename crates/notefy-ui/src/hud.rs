@@ -7,6 +7,10 @@ use notefy_dsp::{midi_to_label, AccidentalStyle, MAX_VOICES};
 
 use crate::{theme, UiActions, VisualizerSnapshot};
 
+/// Fixed strip reserved at the top of the HUD center column for chord pills, so the tuning bar
+/// never jumps vertically as the active voice count changes.
+const PILLS_STRIP_HEIGHT: f32 = 22.0;
+
 /// Map signed cents in `[-50, +50]` to `[0.0, 1.0]` (clamped; NaN maps to center `0.5`).
 pub(crate) fn cents_to_frac(cents: f32) -> f32 {
     if cents.is_nan() {
@@ -40,6 +44,8 @@ pub(crate) struct HudButtonRects {
     pub conf_fill: Rect,
     /// Chord badge strip; `NOTHING` when 0 or 1 note is active.
     pub pills: Rect,
+    /// Cents tuning track; `NOTHING` when the center column is too small.
+    pub tuning_bar: Rect,
 }
 
 #[cfg(test)]
@@ -51,6 +57,7 @@ impl Default for HudButtonRects {
             conf_bar: Rect::NOTHING,
             conf_fill: Rect::NOTHING,
             pills: Rect::NOTHING,
+            tuning_bar: Rect::NOTHING,
         }
     }
 }
@@ -88,10 +95,10 @@ fn show_inner(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
     show_confidence_meter: bool,
-) -> (UiActions, [Rect; 5]) {
+) -> (UiActions, [Rect; 6]) {
     let avail = ui.available_size();
     let mut actions = UiActions::default();
-    let zero_rects = [Rect::NOTHING; 5];
+    let zero_rects = [Rect::NOTHING; 6];
 
     if avail.x <= 0.0 || avail.y <= 0.0 {
         return (actions, zero_rects);
@@ -128,15 +135,14 @@ fn show_inner(
     );
 
     paint_note_readout(&painter, left_rect, snapshot);
-    // Polyphonic: reserve a badge strip above the tuning bar so chord labels never clip.
-    let (pills_rect, bar_rect_area) = if snapshot.active_notes.len() > 1 {
-        let split = (center_rect.top() + 22.0).min(center_rect.bottom());
-        (
-            Rect::from_min_max(center_rect.min, Pos2::new(center_rect.right(), split)),
-            Rect::from_min_max(Pos2::new(center_rect.left(), split), center_rect.max),
-        )
+    // Always reserve the badge strip so the tuning bar and confidence meter keep a constant
+    // vertical position as chord pills appear and disappear.
+    let split = (center_rect.top() + PILLS_STRIP_HEIGHT).min(center_rect.bottom());
+    let bar_rect_area = Rect::from_min_max(Pos2::new(center_rect.left(), split), center_rect.max);
+    let pills_rect = if snapshot.active_notes.len() > 1 {
+        Rect::from_min_max(center_rect.min, Pos2::new(center_rect.right(), split))
     } else {
-        (Rect::NOTHING, center_rect)
+        Rect::NOTHING
     };
     let conf = paint_tuning_bar(&painter, bar_rect_area, snapshot, show_confidence_meter);
     let mut rects = draw_right_controls(ui, right_rect, snapshot, &mut actions);
@@ -144,9 +150,12 @@ fn show_inner(
     // The button scope re-advances the parent cursor to its own min_rect; keep the full HUD band
     // so the timeline below can never paint over the confidence meter.
     ui.advance_cursor_after_rect(hud_rect);
-    if let Some((conf_bar, conf_fill)) = conf {
-        rects[2] = conf_bar;
-        rects[3] = conf_fill;
+    if let Some((bar_rect, conf)) = conf {
+        rects[5] = bar_rect;
+        if let Some((conf_bar, conf_fill)) = conf {
+            rects[2] = conf_bar;
+            rects[3] = conf_fill;
+        }
     }
 
     (actions, rects)
@@ -264,13 +273,14 @@ fn paint_note_readout(painter: &egui::Painter, rect: Rect, snapshot: &Visualizer
     }
 }
 
-/// Paint the cents tuning bar. Returns the confidence meter `(track, fill)` rects when enabled.
+/// Paint the cents tuning bar. Returns the bar `Rect` plus the confidence meter
+/// `(track, fill)` when the meter is enabled and there is room for it.
 fn paint_tuning_bar(
     painter: &egui::Painter,
     rect: Rect,
     snapshot: &VisualizerSnapshot<'_>,
     show_confidence_meter: bool,
-) -> Option<(Rect, Rect)> {
+) -> Option<(Rect, Option<(Rect, Rect)>)> {
     if rect.width() < 40.0 || rect.height() < 24.0 {
         return None;
     }
@@ -385,7 +395,7 @@ fn paint_tuning_bar(
     }
 
     if !show_confidence_meter {
-        return None;
+        return Some((bar_rect, None));
     }
 
     // Compact confidence meter directly beneath the scale labels.
@@ -396,7 +406,7 @@ fn paint_tuning_bar(
     let meter_top = label_y + LABEL_H;
     if meter_top + CONF_TEXT_H + CONF_BAR_H > rect.bottom() {
         // Shrunken HUD: no room for the meter; hide it rather than clip it.
-        return None;
+        return Some((bar_rect, None));
     }
     let font = FontId::monospace(10.0);
     painter.text(
@@ -432,7 +442,7 @@ fn paint_tuning_bar(
         Stroke::new(1.0_f32, theme::GRID),
         StrokeKind::Inside,
     );
-    Some((conf_bar, conf_fill))
+    Some((bar_rect, Some((conf_bar, conf_fill))))
 }
 
 fn draw_right_controls(
@@ -440,8 +450,8 @@ fn draw_right_controls(
     rect: Rect,
     snapshot: &VisualizerSnapshot<'_>,
     actions: &mut UiActions,
-) -> [Rect; 5] {
-    let mut rects = [Rect::NOTHING; 5];
+) -> [Rect; 6] {
+    let mut rects = [Rect::NOTHING; 6];
     if rect.width() < 40.0 || rect.height() < 24.0 {
         return rects;
     }
@@ -475,14 +485,15 @@ fn draw_right_controls(
 }
 
 #[cfg(test)]
-impl From<[Rect; 5]> for HudButtonRects {
-    fn from(r: [Rect; 5]) -> Self {
+impl From<[Rect; 6]> for HudButtonRects {
+    fn from(r: [Rect; 6]) -> Self {
         Self {
             clear: r[0],
             accidental: r[1],
             conf_bar: r[2],
             conf_fill: r[3],
             pills: r[4],
+            tuning_bar: r[5],
         }
     }
 }
@@ -490,6 +501,130 @@ impl From<[Rect; 5]> for HudButtonRects {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notefy_dsp::{NoteInfo, PitchEstimate};
+
+    fn snapshot(active_notes: &[NoteInfo]) -> VisualizerSnapshot<'_> {
+        VisualizerSnapshot {
+            current_pitch: Some(PitchEstimate {
+                frequency_hz: 440.0,
+                confidence: 0.8,
+                rms_db: -18.0,
+                is_voiced: true,
+                timestamp_samples: 0,
+            }),
+            active_note: active_notes.first().copied(),
+            active_notes,
+            events: &[],
+            now_sec: 1.0,
+            sample_rate: 48_000.0,
+            accidental_style: AccidentalStyle::Sharps,
+            window_sec: 10.0,
+        }
+    }
+
+    /// Render one HUD frame in a headless context and return its rects.
+    fn render_frame(
+        snapshot: &VisualizerSnapshot<'_>,
+        size: egui::Vec2,
+        show_confidence_meter: bool,
+    ) -> HudButtonRects {
+        let ctx = egui::Context::default();
+        let mut rects = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    rects = Some(show_with_rects(ui, snapshot, show_confidence_meter).rects);
+                });
+        });
+        rects.expect("frame ran")
+    }
+
+    fn note(midi: u8, name: &'static str, octave: i8, cents: f32) -> NoteInfo {
+        NoteInfo {
+            midi,
+            name,
+            octave,
+            cents,
+        }
+    }
+
+    #[test]
+    fn tuning_bar_and_conf_meter_do_not_shift_across_voice_counts() {
+        let one = [note(60, "C", 4, 2.0)];
+        let three = [
+            note(48, "C", 3, -3.0),
+            note(64, "E", 4, 1.0),
+            note(67, "G", 4, 4.0),
+        ];
+        for (w, h) in [(900.0, 520.0), (480.0, 300.0)] {
+            for show_conf in [false, true] {
+                let size = egui::vec2(w, h);
+                let silent = render_frame(&snapshot(&[]), size, show_conf);
+                let single = render_frame(&snapshot(&one), size, show_conf);
+                let chord = render_frame(&snapshot(&three), size, show_conf);
+
+                for other in [&single, &chord] {
+                    assert!(silent.tuning_bar.width() > 0.0);
+                    assert!(
+                        (silent.tuning_bar.top() - other.tuning_bar.top()).abs() < 0.01,
+                        "{w}x{h} tuning bar top moved: {:?} vs {:?}",
+                        silent.tuning_bar,
+                        other.tuning_bar
+                    );
+                    assert!(
+                        (silent.tuning_bar.bottom() - other.tuning_bar.bottom()).abs() < 0.01,
+                        "{w}x{h} tuning bar bottom moved: {:?} vs {:?}",
+                        silent.tuning_bar,
+                        other.tuning_bar
+                    );
+                    if show_conf {
+                        assert!(silent.conf_bar.width() > 0.0);
+                        assert!(
+                            (silent.conf_bar.top() - other.conf_bar.top()).abs() < 0.01,
+                            "{w}x{h} conf meter top moved"
+                        );
+                        assert!(
+                            (silent.conf_bar.bottom() - other.conf_bar.bottom()).abs() < 0.01,
+                            "{w}x{h} conf meter bottom moved"
+                        );
+                    } else {
+                        assert_eq!(other.conf_bar, Rect::NOTHING);
+                    }
+                }
+                if !show_conf {
+                    assert_eq!(silent.conf_bar, Rect::NOTHING);
+                }
+
+                assert_eq!(silent.pills, Rect::NOTHING);
+                assert_eq!(single.pills, Rect::NOTHING);
+                assert!(chord.pills.width() > 0.0, "{w}x{h}: chord pills missing");
+                assert!(
+                    chord.pills.bottom() <= chord.tuning_bar.top(),
+                    "{w}x{h}: pills {:?} overlap tuning bar {:?}",
+                    chord.pills,
+                    chord.tuning_bar
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shrunken_hud_height_does_not_panic() {
+        let three = [
+            note(48, "C", 3, 0.0),
+            note(64, "E", 4, 0.0),
+            note(67, "G", 4, 0.0),
+        ];
+        for h in [0.0, 16.0, 30.0] {
+            let rects = render_frame(&snapshot(&three), egui::vec2(900.0, h), true);
+            assert_eq!(rects.tuning_bar, Rect::NOTHING, "height {h}");
+        }
+    }
 
     #[test]
     fn cents_to_frac_values() {
