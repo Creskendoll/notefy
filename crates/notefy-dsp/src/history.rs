@@ -26,6 +26,11 @@ impl NoteHistory {
         }
     }
 
+    /// Creates a history with no time-based expiration and no 512-event FIFO cap.
+    pub fn new_permanent() -> Self {
+        Self::new(usize::MAX, f64::INFINITY)
+    }
+
     /// Starts a new active event. If an event is already active, closes it at the
     /// new event's `start_sec` first. Never evicts the active event.
     pub fn begin_event(&mut self, mut ev: NoteEvent) {
@@ -267,6 +272,67 @@ mod tests {
             assert!(w[0].end_sec <= w[1].start_sec);
         }
         assert!(evs.last().unwrap().is_active);
+    }
+
+    #[test]
+    fn permanent_history_never_prunes_by_time() {
+        let mut h = NoteHistory::new_permanent();
+        for i in 1..=100u64 {
+            let end = 0.5 + (i as f64 - 1.0) * 29.5 / 99.0; // ends 0.5 ..= 30.0 s
+            h.begin_event(mk_event(i, end - 0.25, end));
+            h.close_active(end);
+        }
+
+        h.prune(86_400.0); // 24 hours later
+        h.prune(f64::NAN); // non-finite input must not panic or evict
+        h.prune(f64::INFINITY);
+        h.prune(f64::NEG_INFINITY);
+
+        assert_eq!(h.len(), 100);
+        let evs = h.events();
+        assert_eq!(evs.len(), 100);
+        assert!(evs.windows(2).all(|w| w[0].start_sec <= w[1].start_sec)); // chronological order
+        assert_eq!(evs[0].id, 1);
+        assert_eq!(evs[99].id, 100);
+    }
+
+    #[test]
+    fn permanent_history_retains_more_than_512_events() {
+        let mut h = NoteHistory::new_permanent();
+        for i in 1..=10_000u64 {
+            let t = i as f64;
+            h.begin_event(mk_event(i, t, t + 0.5));
+            h.close_active(t + 0.5);
+        }
+
+        h.prune(10_000.0);
+
+        assert_eq!(h.len(), 10_000);
+        let evs = h.events();
+        assert_eq!(evs.len(), 10_000);
+        assert_eq!(evs[0].id, 1); // first event preserved, no FIFO eviction
+        assert_eq!(evs[9_999].id, 10_000);
+    }
+
+    #[test]
+    fn permanent_history_clear_and_reset() {
+        let mut h = NoteHistory::new_permanent();
+        for i in 1..=5u64 {
+            let t = i as f64;
+            h.begin_event(mk_event(i, t, t + 0.5));
+            h.close_active(t + 0.5);
+        }
+        h.begin_event(mk_event(6, 10.0, 10.0)); // active event
+
+        h.clear();
+        assert_eq!(h.len(), 1); // clear drops completed events, keeps active
+        assert!(h.active().is_some());
+        assert_eq!(h.active().unwrap().id, 6);
+
+        h.reset();
+        assert!(h.is_empty()); // reset drops everything incl. active
+        assert_eq!(h.len(), 0);
+        assert!(h.active().is_none());
     }
 
     #[test]
