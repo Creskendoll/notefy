@@ -5,10 +5,12 @@
 //! - `L`: toggle sustained long-note test
 //! - `E`: toggle hostile edge-case snapshot (NaN/inf, end < start, out-of-range MIDI, 100k events)
 //! - `C`: toggle the opt-in confidence meter (hidden by default)
+//! - `P`: toggle the polyphonic chord demo (C4–E4–G4 triad over a sustained C3 bass)
 //!
 //! The top seek bar requests playback jumps via `UiActions::seek_to_sec`.
 //!
 //! `--screenshot <path>` renders a few seconds, saves a PNG of the window, and exits.
+//! `--poly` starts in the polyphonic chord demo.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -203,6 +205,17 @@ const SCRIPT: &[ScriptNote] = &[
        // Rest: 15.30..16.00
 ];
 
+/// Polyphonic demo parts `(midi, start, end, cents)` within one `LOOP_SEC` cycle: a sustained C3
+/// bass under a C4–E4–G4 triad, then two short upper notes that complete inside the bass span.
+const POLY_PARTS: [(u8, f64, f64, f32); 6] = [
+    (48, 0.0, 16.0, 0.0),   // C3 bass, sustained across the whole loop
+    (60, 0.0, 8.0, -2.0),   // C4
+    (64, 0.0, 8.0, 3.0),    // E4
+    (67, 0.0, 8.0, -4.0),   // G4
+    (72, 8.5, 9.5, 2.0),    // C5
+    (74, 10.0, 11.0, -1.0), // D5
+];
+
 struct PreviewApp {
     ui: NotefyUi,
     started_at: Instant,
@@ -211,9 +224,12 @@ struct PreviewApp {
     events: Vec<NoteEvent>,
     next_id: u64,
     active_step_key: Option<(u64, usize)>,
+    /// All sounding notes for the current frame (HUD chord badges).
+    active_notes: Vec<NoteInfo>,
     accidental_style: AccidentalStyle,
     silence_mode: bool,
     long_note_mode: bool,
+    poly_mode: bool,
     edge_case_mode: bool,
     hostile_events: Vec<NoteEvent>,
     fps_last_update: Instant,
@@ -223,7 +239,7 @@ struct PreviewApp {
 }
 
 impl PreviewApp {
-    fn new(screenshot: Option<PathBuf>) -> Self {
+    fn new(screenshot: Option<PathBuf>, poly: bool) -> Self {
         let now = Instant::now();
         let mut hostile_events = Vec::with_capacity(100_000);
         for i in 0..100_000u64 {
@@ -263,9 +279,11 @@ impl PreviewApp {
             events: Vec::with_capacity(MAX_HISTORY),
             next_id: 1,
             active_step_key: None,
+            active_notes: Vec::new(),
             accidental_style: AccidentalStyle::Sharps,
             silence_mode: false,
             long_note_mode: false,
+            poly_mode: poly,
             edge_case_mode: false,
             hostile_events,
             fps_last_update: now,
@@ -311,6 +329,9 @@ impl PreviewApp {
     }
 
     fn step_script(&mut self, now_sec: f64) -> (Option<NoteInfo>, Option<PitchEstimate>) {
+        if self.poly_mode {
+            return self.step_poly(now_sec);
+        }
         if self.silence_mode {
             self.close_active(now_sec);
             return (None, None);
@@ -369,6 +390,52 @@ impl PreviewApp {
         }
     }
 
+    /// Rebuild the polyphonic demo board from the last two cycles. Simpler than tracking each
+    /// voice slot, and it keeps the sustained C3 bass block overlapping the completed upper notes.
+    fn step_poly(&mut self, now_sec: f64) -> (Option<NoteInfo>, Option<PitchEstimate>) {
+        let cycle = (now_sec / LOOP_SEC).floor() as u64;
+        self.events.clear();
+        self.active_notes.clear();
+        for c in cycle.saturating_sub(1)..=cycle {
+            let base = c as f64 * LOOP_SEC;
+            for (i, &(midi, start, end, cents)) in POLY_PARTS.iter().enumerate() {
+                let start_sec = base + start;
+                if start_sec > now_sec {
+                    continue;
+                }
+                let end_sec = (base + end).min(now_sec);
+                let is_active = now_sec < base + end;
+                self.events.push(NoteEvent {
+                    id: c * 16 + i as u64 + 1,
+                    midi,
+                    start_sec,
+                    end_sec,
+                    avg_cents: cents,
+                    confidence: 0.92,
+                    is_active,
+                });
+                if is_active {
+                    self.active_notes.push(NoteInfo {
+                        midi,
+                        name: midi_to_name(midi, self.accidental_style),
+                        octave: midi_octave(midi),
+                        cents,
+                    });
+                }
+            }
+        }
+        self.active_notes.sort_by_key(|n| n.midi);
+        let primary = self.active_notes.last().copied();
+        let pitch = primary.map(|note| PitchEstimate {
+            frequency_hz: midi_to_hz(note.midi as f32 + note.cents / 100.0, 440.0),
+            confidence: 0.92,
+            rms_db: -18.0,
+            is_voiced: true,
+            timestamp_samples: (now_sec * SAMPLE_RATE as f64) as u64,
+        });
+        (primary, pitch)
+    }
+
     fn make_live_readout(
         &self,
         midi: u8,
@@ -405,11 +472,13 @@ impl PreviewApp {
                 " [SILENCE]"
             } else if self.long_note_mode {
                 " [LONG NOTE]"
+            } else if self.poly_mode {
+                " [POLY]"
             } else {
                 ""
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                "Notefy Preview — {fps} FPS{mode} | Space: Silence  L: Long  E: Edge  C: Conf"
+                "Notefy Preview — {fps} FPS{mode} | Space: Silence  L: Long  P: Poly  E: Edge  C: Conf"
             )));
             self.fps_frames = 0;
             self.fps_last_update = Instant::now();
@@ -420,17 +489,27 @@ impl PreviewApp {
 impl eframe::App for PreviewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Keyboard hooks
+        let was_poly = self.poly_mode;
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Space) {
                 self.silence_mode = !self.silence_mode;
                 if self.silence_mode {
                     self.long_note_mode = false;
+                    self.poly_mode = false;
                 }
             }
             if i.key_pressed(egui::Key::L) {
                 self.long_note_mode = !self.long_note_mode;
                 if self.long_note_mode {
                     self.silence_mode = false;
+                    self.poly_mode = false;
+                }
+            }
+            if i.key_pressed(egui::Key::P) {
+                self.poly_mode = !self.poly_mode;
+                if self.poly_mode {
+                    self.silence_mode = false;
+                    self.long_note_mode = false;
                 }
             }
             if i.key_pressed(egui::Key::E) {
@@ -441,9 +520,18 @@ impl eframe::App for PreviewApp {
                 self.ui.set_show_confidence_meter(show);
             }
         });
+        if was_poly && !self.poly_mode {
+            // Drop the rebuilt poly board so normal history starts clean.
+            self.events.clear();
+            self.active_step_key = None;
+        }
 
         let now_sec = (self.started_at.elapsed().as_secs_f64() + self.time_offset).max(0.0);
         let (active_note, current_pitch) = self.step_script(now_sec);
+        if !self.poly_mode {
+            self.active_notes.clear();
+            self.active_notes.extend(active_note);
+        }
 
         let mut actions = notefy_ui::UiActions::default();
         egui::CentralPanel::default()
@@ -464,6 +552,7 @@ impl eframe::App for PreviewApp {
                             octave: 9,
                             cents: f32::NAN,
                         }),
+                        active_notes: &[],
                         events: &self.hostile_events,
                         now_sec: 10_000.0,
                         sample_rate: 0.0,
@@ -474,6 +563,7 @@ impl eframe::App for PreviewApp {
                     VisualizerSnapshot {
                         current_pitch,
                         active_note,
+                        active_notes: &self.active_notes,
                         events: &self.events,
                         now_sec,
                         sample_rate: SAMPLE_RATE,
@@ -590,13 +680,16 @@ fn save_png(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result
 
 fn main() -> eframe::Result {
     let mut screenshot = None;
+    let mut poly = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
             screenshot = Some(PathBuf::from(args.next().unwrap_or_else(|| {
-                eprintln!("usage: preview [--screenshot <path>]");
+                eprintln!("usage: preview [--poly] [--screenshot <path>]");
                 std::process::exit(2);
             })));
+        } else if arg == "--poly" {
+            poly = true;
         }
     }
 
@@ -612,7 +705,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             notefy_ui::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(PreviewApp::new(screenshot)))
+            Ok(Box::new(PreviewApp::new(screenshot, poly)))
         }),
     )
 }
