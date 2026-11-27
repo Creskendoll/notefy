@@ -1,12 +1,13 @@
 # Notefy
 
-A real-time monophonic note detection and visualization audio plugin (VST3 / CLAP + standalone) built in Rust. Input audio passes through with zero latency; clicked notes can be auditioned through the built-in synth.
+A real-time monophonic and polyphonic note detection and visualization audio plugin (VST3 / CLAP + standalone) built in Rust. Detect 1–8 simultaneous voices, from single-line melodies to chords; input audio passes through with zero latency, and clicked notes can be auditioned through the built-in synth.
 
 ![Notefy UI preview](docs/preview.png)
 
 ## Features & Controls
 
 - **Live pitch & tuning HUD**: displays the active note, frequency, cents meter, and an opt-in confidence meter (**Show Confidence Meter** in Settings).
+- **Monophonic & polyphonic detection**: **Max Voices** in Settings (`1` = monophonic MPM for lowest latency; `2–8` = polyphonic multi-F0 for chords and intervals). With more than one note sounding, the HUD shows a badge for each detected note.
 - **File menu & drag-and-drop**: `File → Open Audio...` (or drag-and-drop `.wav`, `.mp3`, `.flac`, `.ogg`) to analyze clips offline; `File → Export MIDI...` to export SMF Format 0.
 - **Seek bar & punch-in recording**: left-anchored timeline from `0:00`, interactive top seek bar to punch-in re-record from any timestamp, mute/bypass-safe note persistence, and **Sync Transport** enabled by default in Settings.
 - **Piano-roll navigation & editing**:
@@ -40,10 +41,16 @@ No audio recordings are committed to the repository. Generate deterministic synt
 # Generate a synthetic melody WAV
 cargo run -p notefy-dsp --example gen_test_wav -- --kind melody --melody "E2:0.5,G2:0.5,A2:0.5,A4:0.5" --rate 48000 --out target/test_melody.wav
 
+# Generate a sustained chord WAV (piano timbre by default)
+cargo run -p notefy-dsp --example gen_test_wav -- --chord "C4,E4,G4" --dur 2 --out target/test_chord.wav
+
 # Frame-by-frame pitch CSV (default --gate-db -50)
 cargo run -p notefy-dsp --example analyze_wav -- target/test_melody.wav
 
-# Stabilized note events
+# Polyphonic frame CSV (up to 3 voices: time_sec,voice_count,freqs_hz,...)
+cargo run -p notefy-dsp --example analyze_wav -- target/test_chord.wav --max-voices 3
+
+# Stabilized note events (monophonic MPM)
 cargo run -p notefy-dsp --example analyze_wav -- target/test_melody.wav --notes
 ```
 
@@ -53,9 +60,12 @@ Run the standalone `eframe 0.31` UI preview with a scripted 16-second looping me
 
 ```sh
 cargo run -p notefy-ui --example preview
+
+# Start in the polyphonic chord demo (C4–E4–G4 triad over a C3 bass)
+cargo run -p notefy-ui --example preview -- --poly
 ```
 
-Preview keyboard shortcuts: `Space` toggles silence, `L` toggles a sustained long note, `E` toggles a hostile edge-case snapshot, `C` toggles the confidence meter. Pass `--screenshot <path>` to render a PNG of the preview window and exit.
+Preview keyboard shortcuts: `Space` toggles silence, `L` toggles a sustained long note, `E` toggles a hostile edge-case snapshot, `C` toggles the confidence meter, `P` toggles the polyphonic chord demo. Pass `--screenshot <path>` to render a PNG of the preview window and exit.
 
 ## Standalone
 
@@ -137,17 +147,17 @@ CLAP install paths (`target/bundled/Notefy.clap`):
 
 ```
 crates/
-├── notefy-dsp     # Pure Rust (std + realfft only) — MPM pitch detector, note tracker, permanent history, MIDI export, WAV CLIs
+├── notefy-dsp     # Pure Rust (std + realfft only) — MPM + multi-F0 pitch detectors, note tracker (1–8 voices), permanent history, MIDI export, WAV CLIs
 ├── notefy-ui      # egui 0.31 + notefy-dsp (no nih_plug) — dark theme, HUD, File menu, seek bar, interactive piano roll, preview
 └── notefy-plugin  # nih_plug + nih_plug_egui (pinned git rev) — VST3/CLAP/standalone wrapper, clip import, audition synth, params & transport sync
 xtask/             # nih_plug_xtask bundler
 ```
 
-**Threading model**: the real-time audio thread runs `PitchDetector` and the audition mixer with zero heap allocations, locks, or I/O. Pitch detection is skipped while the editor is closed and sends `PitchEstimate` frames over a lock-free `rtrb` ring buffer (capacity 256) plus atomics (`sample_rate`, `reset_epoch`) to the UI thread, which owns `NoteTracker` and `NoteHistory`.
+**Threading model**: the real-time audio thread runs `PitchDetector` and the audition mixer with zero heap allocations, locks, or I/O. Pitch detection is skipped while the editor is closed and sends `PitchFrame` frames (up to 8 voices) over a lock-free `rtrb` ring buffer (capacity 256) plus atomics (`sample_rate`, `reset_epoch`) to the UI thread, which owns `NoteTracker` and `NoteHistory`.
 
 ## Scope & Limitations (Iteration 1)
 
-- **Monophonic only**: designed for single-line piano, guitar, voice, and bass. Chords / polyphonic input are not supported and produce best-effort low-confidence or unvoiced output.
+- **Polyphonic accuracy**: `Max Voices` `1` uses the low-latency MPM detector (single-line piano, guitar, voice, bass); `2–8` switches to multi-F0 with harmonic subtraction. Polyphony works best on clean harmonic instruments (piano, clean guitar, synths); percussive transients or heavy distortion may produce ghost notes.
 - **Pitch range**: A0 (27.5 Hz) – C7 (2093 Hz) required (±5 cents on clean tones); display supports A0–C8 (4186 Hz).
 - **Latency**: 0 samples audio passthrough latency; visual detection lag up to ~85 ms for low notes (A0–C2, long window) and ~25 ms above 75 Hz (short window).
 - **Repeated notes**: fast re-attacks of the same pitch without a silent gap merge into one note event.
