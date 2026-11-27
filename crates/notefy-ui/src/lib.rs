@@ -321,7 +321,7 @@ fn draw_menu_bar(
                 let fh = ui
                     .selectable_label(snapshot.follow_host, "Follow Host")
                     .on_hover_text(
-                        "Sync recording with DAW transport; when off, auto-records on note input and stops after 5s of silence",
+                        "Sync recording with DAW transport; when off, auto-records on note input and stops after the configured silence timeout",
                     );
                 rects.follow_host = fh.rect;
                 if fh.clicked() {
@@ -1755,7 +1755,13 @@ mod tests {
             reset.width() > 0.0 && reset.height() > 0.0,
             "|< button must be drawn in the ruler gutter: {reset:?}"
         );
-        assert!(ui.state.last_ruler_rect.left() >= reset.right());
+        let ruler = ui.state.last_ruler_rect;
+        assert!(
+            ruler.left() - reset.right() >= 1.0
+                && reset.top() - ruler.top() >= 1.0
+                && ruler.bottom() - reset.bottom() >= 1.0,
+            "|< button must keep a margin inside the gutter corner: reset={reset:?} ruler={ruler:?}"
+        );
 
         let act = click_at(&ctx, &mut ui, &snap, rect, reset.center());
         assert_eq!(act.seek_to_sec, Some(0.0));

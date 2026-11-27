@@ -11,8 +11,8 @@ use crate::audition::AuditionPlayer;
 use crate::clip::{AnalyzedClip, LoadedClip};
 
 pub const RING_CAPACITY: usize = 256;
-/// Seconds of continuous silence before free-play (`follow_host == false`) auto-stops recording.
-pub const AUTO_STOP_SILENCE_SEC: f64 = 5.0;
+/// Default seconds of continuous silence before free-play auto-stops.
+pub const DEFAULT_SILENCE_STOP_SEC: f64 = 3.0;
 const DEFAULT_WINDOW_SEC: f32 = 10.0;
 const STALL_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -98,7 +98,8 @@ pub struct UiPipeline {
     loaded_clip: Option<LoadedClip>,
     /// Active background clip loading indicator; live frames are ignored while `Some`.
     loading: Option<LoadingProgress>,
-    /// Mirrors `params.sync_transport`: when false, auto-record on note and auto-stop after 5s silence.
+    /// Mirrors `params.sync_transport`: when false, auto-record on note and auto-stop
+    /// after `silence_stop_sec` of silence.
     follow_host: bool,
     /// True while free-play auto-recording is actively advancing the timeline.
     auto_recording: bool,
@@ -106,6 +107,8 @@ pub struct UiPipeline {
     last_active_playhead_sec: f64,
     /// Playhead timestamp when continuous silence began during auto-recording.
     silence_since_sec: Option<f64>,
+    /// Silence duration that triggers the free-play auto-stop.
+    silence_stop_sec: f64,
     audition_tx: Option<rtrb::Producer<f32>>,
     audition_player: AuditionPlayer,
 }
@@ -136,6 +139,7 @@ impl UiPipeline {
             auto_recording: false,
             last_active_playhead_sec: 0.0,
             silence_since_sec: None,
+            silence_stop_sec: DEFAULT_SILENCE_STOP_SEC,
             audition_tx: None,
             audition_player: AuditionPlayer::new(),
         }
@@ -215,7 +219,7 @@ impl UiPipeline {
                     self.silence_since_sec = None;
                 } else {
                     let since = *self.silence_since_sec.get_or_insert(self.playhead_sec);
-                    if self.playhead_sec - since >= AUTO_STOP_SILENCE_SEC {
+                    if self.playhead_sec - since >= self.silence_stop_sec {
                         // Auto-stop and trim the trailing silence: next note appends here.
                         self.tracker.finish(&mut self.history);
                         self.tracker.reset();
@@ -358,6 +362,17 @@ impl UiPipeline {
     /// Abort/fail clip loading and clear the loading indicator.
     pub fn fail_clip_load(&mut self) {
         self.loading = None;
+    }
+
+    /// Seconds of continuous silence before free-play auto-stops.
+    pub fn silence_stop_sec(&self) -> f64 {
+        self.silence_stop_sec
+    }
+
+    pub fn set_silence_stop_sec(&mut self, sec: f64) {
+        if sec.is_finite() {
+            self.silence_stop_sec = sec.clamp(0.1, 60.0);
+        }
     }
 
     /// Replace the live board with an offline-analyzed clip (UI thread only).
@@ -583,6 +598,7 @@ mod tests {
         let (mut prod, shared, mut pipe) = make_pipeline();
         pipe.set_follow_host(false);
         assert!(!pipe.follow_host());
+        assert_eq!(pipe.silence_stop_sec(), DEFAULT_SILENCE_STOP_SEC);
 
         let frames = frames_of(None, 0, frame_count(10.0));
         pump_frames(&mut pipe, &mut prod, &shared, frames);
@@ -593,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn free_play_auto_starts_on_note_and_auto_stops_after_5s_silence_trimming_tail() {
+    fn free_play_auto_starts_on_note_and_auto_stops_after_silence_trimming_tail() {
         let (mut prod, shared, mut pipe) = make_pipeline();
         pipe.set_follow_host(false);
 
@@ -601,7 +617,7 @@ mod tests {
         let note = frame_count(0.5);
         let mut frames = frames_of(None, 0, lead);
         frames.extend(frames_of(Some(69), lead, note));
-        frames.extend(frames_of(None, lead + note, frame_count(5.2)));
+        frames.extend(frames_of(None, lead + note, frame_count(3.2)));
         pump_frames(&mut pipe, &mut prod, &shared, frames);
 
         let snap = pipe.snapshot();
@@ -624,7 +640,34 @@ mod tests {
     }
 
     #[test]
-    fn free_play_short_silence_under_5s_keeps_recording() {
+    fn free_play_silence_stop_is_configurable() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        pipe.set_follow_host(false);
+
+        let note = frame_count(0.5);
+        let mut frames = frames_of(Some(69), 0, note);
+        frames.extend(frames_of(None, note, frame_count(1.2)));
+        pump_frames(&mut pipe, &mut prod, &shared, frames);
+        assert!(
+            pipe.snapshot().now_sec > 1.0,
+            "1.2 s silence is under the 3 s default"
+        );
+
+        // A 1 s threshold stops the same take; the playhead trims back to the note end.
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        pipe.set_follow_host(false);
+        pipe.set_silence_stop_sec(1.0);
+        let mut frames = frames_of(Some(69), 0, note);
+        frames.extend(frames_of(None, note, frame_count(1.2)));
+        pump_frames(&mut pipe, &mut prod, &shared, frames);
+
+        let snap = pipe.snapshot();
+        let a4 = snap.events[0];
+        assert!((snap.now_sec - a4.end_sec).abs() <= 0.1);
+    }
+
+    #[test]
+    fn free_play_short_silence_under_limit_keeps_recording() {
         let (mut prod, shared, mut pipe) = make_pipeline();
         pipe.set_follow_host(false);
 
@@ -653,8 +696,8 @@ mod tests {
 
         let note = frame_count(0.5);
         let mut frames = frames_of(Some(69), 0, note);
-        frames.extend(frames_of(None, note, frame_count(5.2)));
-        let idle_start = note + frame_count(5.2);
+        frames.extend(frames_of(None, note, frame_count(3.2)));
+        let idle_start = note + frame_count(3.2);
         frames.extend(frames_of(None, idle_start, frame_count(3.0)));
         let c5_start = idle_start + frame_count(3.0);
         frames.extend(frames_of(Some(72), c5_start, note));
