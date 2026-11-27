@@ -156,7 +156,11 @@ impl UiPipeline {
     }
 
     pub fn set_window_sec(&mut self, sec: f32) {
-        self.window_sec = sec.clamp(2.0, 30.0);
+        self.window_sec = if sec.is_finite() {
+            sec.clamp(2.0, 30.0)
+        } else {
+            DEFAULT_WINDOW_SEC
+        };
     }
 
     pub fn apply_actions(&mut self, actions: UiActions) {
@@ -356,21 +360,26 @@ mod tests {
         // C#4 / Db4 (MIDI 61).
         push_note(&mut prod, 61, 1, 20);
         pipe.pump_at(&shared, t0);
+        assert_eq!(pipe.snapshot().events.len(), 1);
+        assert_eq!(pipe.snapshot().active_note.unwrap().name, "C#");
 
         let mut config = pipe.config();
         config.accidental_style = AccidentalStyle::Flats;
         pipe.set_config(config);
 
+        // Must flip labels without splitting the active note.
         let snap = pipe.snapshot();
         assert_eq!(snap.accidental_style, AccidentalStyle::Flats);
         assert_eq!(snap.active_note.unwrap().name, "Db");
+        assert_eq!(snap.events.len(), 1);
+        assert!(snap.events[0].is_active);
         assert_eq!(pipe.config().accidental_style, AccidentalStyle::Flats);
     }
 
     #[test]
     fn window_sec_is_clamped() {
         let (_prod, _shared, mut pipe) = make_pipeline();
-        assert_eq!(pipe.window_sec(), 10.0);
+        assert_eq!(pipe.window_sec(), DEFAULT_WINDOW_SEC);
 
         pipe.set_window_sec(1.0);
         assert_eq!(pipe.window_sec(), 2.0);
@@ -382,6 +391,9 @@ mod tests {
 
         pipe.set_window_sec(12.5);
         assert_eq!(pipe.snapshot().window_sec, 12.5);
+
+        pipe.set_window_sec(f32::NAN);
+        assert_eq!(pipe.window_sec(), DEFAULT_WINDOW_SEC);
     }
 
     #[test]

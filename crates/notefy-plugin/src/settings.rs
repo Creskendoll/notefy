@@ -1,0 +1,104 @@
+//! Parameter-to-pipeline mapping and collapsible Settings panel.
+//!
+//! Lives in `notefy-plugin` (not `notefy-ui`) because `ParamSlider` and `ParamSetter`
+//! depend on `nih_plug` (`openspec/PLAN.md` D9).
+
+use crate::params::NotefyParams;
+use crate::pipeline::UiPipeline;
+use nih_plug::prelude::ParamSetter;
+use nih_plug_egui::egui;
+use nih_plug_egui::widgets::ParamSlider;
+use notefy_dsp::tracker::TrackerConfig;
+
+/// Build a `TrackerConfig` from the current host parameter values.
+/// `release_hang_ms` and `hysteresis_cents` stay at their v1 defaults.
+pub fn tracker_config(params: &NotefyParams) -> TrackerConfig {
+    TrackerConfig {
+        min_confidence: params.min_confidence.value(),
+        min_note_duration_ms: params.min_note_ms.value(),
+        a4_hz: params.a4_hz.value(),
+        accidental_style: params.accidental_style.value().into(),
+        ..TrackerConfig::default()
+    }
+}
+
+pub fn window_sec(params: &NotefyParams) -> f32 {
+    params.timeline_window_sec.value()
+}
+
+/// Apply current UI-thread parameters into `UiPipeline` (only calls `set_config` on change).
+pub fn sync_pipeline(params: &NotefyParams, pipeline: &mut UiPipeline) {
+    let cfg = tracker_config(params);
+    if cfg != pipeline.config() {
+        pipeline.set_config(cfg);
+    }
+    pipeline.set_window_sec(window_sec(params));
+}
+
+/// Collapsible Settings drawer rendered inside the editor window.
+pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter) {
+    egui::CollapsingHeader::new("Settings")
+        .default_open(false)
+        .show(ui, |ui| {
+            egui::Grid::new("notefy_settings_grid")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Noise Gate");
+                    ui.add(ParamSlider::for_param(&params.noise_gate_db, setter));
+                    ui.end_row();
+
+                    ui.label("Min Confidence");
+                    ui.add(ParamSlider::for_param(&params.min_confidence, setter));
+                    ui.end_row();
+
+                    ui.label("A4 Reference");
+                    ui.add(ParamSlider::for_param(&params.a4_hz, setter));
+                    ui.end_row();
+
+                    ui.label("Min Note Duration");
+                    ui.add(ParamSlider::for_param(&params.min_note_ms, setter));
+                    ui.end_row();
+
+                    ui.label("Timeline Window");
+                    ui.add(ParamSlider::for_param(&params.timeline_window_sec, setter));
+                    ui.end_row();
+
+                    ui.label("Accidentals");
+                    ui.add(ParamSlider::for_param(&params.accidental_style, setter));
+                    ui.end_row();
+                });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::AccidentalStyleParam;
+    use notefy_dsp::AccidentalStyle;
+
+    #[test]
+    fn tracker_config_from_params() {
+        let default_params = NotefyParams::default();
+        assert_eq!(tracker_config(&default_params), TrackerConfig::default());
+        assert_eq!(window_sec(&default_params), 10.0);
+
+        let custom = NotefyParams::with_test_values(
+            -35.0,
+            0.8,
+            432.0,
+            120.0,
+            25.0,
+            AccidentalStyleParam::Flats,
+        );
+        let cfg = tracker_config(&custom);
+        let def = TrackerConfig::default();
+        assert!((cfg.min_confidence - 0.8).abs() < 1e-4);
+        assert!((cfg.a4_hz - 432.0).abs() < 1e-4);
+        assert!((cfg.min_note_duration_ms - 120.0).abs() < 1e-4);
+        assert_eq!(cfg.accidental_style, AccidentalStyle::Flats);
+        assert_eq!(cfg.release_hang_ms, def.release_hang_ms);
+        assert_eq!(cfg.hysteresis_cents, def.hysteresis_cents);
+        assert!((window_sec(&custom) - 25.0).abs() < 1e-4);
+    }
+}
