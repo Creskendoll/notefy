@@ -9,6 +9,15 @@ pub mod hud;
 pub mod theme;
 pub mod timeline;
 
+/// Progress of an audio file being decoded/analyzed in the background.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadingProgress {
+    /// Display name of the file (e.g. `"piano.wav"`).
+    pub label: String,
+    /// `None` while decoding; `Some(0.0..=1.0)` during note analysis.
+    pub progress: Option<f32>,
+}
+
 /// Everything the visualizer needs for one frame.
 pub struct VisualizerSnapshot<'a> {
     /// Latest frame, `Some` only if `is_voiced`.
@@ -27,6 +36,8 @@ pub struct VisualizerSnapshot<'a> {
     pub window_sec: f32,
     /// Host transport sync (`sync_transport` parameter).
     pub follow_host: bool,
+    /// Present while an opened or dragged-in audio file is being processed.
+    pub loading: Option<LoadingProgress>,
 }
 
 /// An audio file dropped onto the window; the host decodes it.
@@ -132,6 +143,8 @@ struct MenuRects {
     export: egui::Rect,
     auto_focus: egui::Rect,
     follow_host: egui::Rect,
+    loading_bar: egui::Rect,
+    loading_fill: egui::Rect,
 }
 
 impl MenuRects {
@@ -141,6 +154,8 @@ impl MenuRects {
         export: egui::Rect::NOTHING,
         auto_focus: egui::Rect::NOTHING,
         follow_host: egui::Rect::NOTHING,
+        loading_bar: egui::Rect::NOTHING,
+        loading_fill: egui::Rect::NOTHING,
     };
 }
 
@@ -310,6 +325,58 @@ fn draw_menu_bar(
                         state.follow_live = true;
                     }
                 }
+
+                let Some(loading) = &snapshot.loading else {
+                    return;
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let p = loading.progress.map_or(0.0, |raw| {
+                        if raw.is_finite() {
+                            raw.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    });
+                    if loading.progress.is_some() {
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(64.0, 6.0), egui::Sense::hover());
+                        let fill_rect = egui::Rect::from_min_size(
+                            bar_rect.min,
+                            egui::vec2(bar_rect.width() * p, bar_rect.height()),
+                        );
+                        let painter = ui.painter();
+                        painter.rect_filled(bar_rect, egui::CornerRadius::same(2), theme::BG);
+                        if p > 0.0 {
+                            painter.rect_filled(fill_rect, egui::CornerRadius::same(2), theme::ACCENT);
+                        }
+                        painter.rect_stroke(
+                            bar_rect,
+                            egui::CornerRadius::same(2),
+                            egui::Stroke::new(1.0_f32, theme::GRID),
+                            egui::StrokeKind::Inside,
+                        );
+                        rects.loading_bar = bar_rect;
+                        rects.loading_fill = fill_rect;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {:.0}%",
+                                loading.label,
+                                p * 100.0
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!("Loading {}...", loading.label))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                    ui.add(egui::Spinner::new().size(12.0));
+                });
             });
         },
     );
@@ -493,6 +560,7 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
             follow_host: true,
+            loading: None,
         }
     }
 
@@ -521,6 +589,7 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
             follow_host: true,
+            loading: None,
         };
 
         let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
@@ -607,6 +676,7 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
             follow_host: true,
+            loading: None,
         };
 
         let wheel = |delta_y: f32| {
@@ -794,6 +864,65 @@ mod tests {
 
         let next = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
         assert!(!next.toggle_follow_host, "toggle is a one-frame pulse");
+    }
+
+    #[test]
+    fn loading_indicator_renders_determinate_bar_and_clamps_hostile_values() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui_state = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let menu_bar =
+            egui::Rect::from_min_size(rect.min, egui::vec2(900.0, theme::MENU_BAR_HEIGHT));
+
+        let frame = |ui_state: &mut NotefyUi, label: &str, progress: Option<f32>| {
+            let snap = VisualizerSnapshot {
+                loading: Some(LoadingProgress {
+                    label: label.to_owned(),
+                    progress,
+                }),
+                ..base_snapshot(5.0)
+            };
+            let _ = run_frame(&ctx, ui_state, &snap, rect, vec![]);
+            ui_state.last_menu_rects
+        };
+
+        let rects = frame(&mut ui_state, "piano.wav", Some(0.5));
+        let bar = rects.loading_bar;
+        assert!(bar.width() >= 48.0, "bar too narrow: {}", bar.width());
+        assert!(bar.height() >= 4.0, "bar too thin: {}", bar.height());
+        assert!(
+            bar.top() >= menu_bar.top()
+                && bar.bottom() <= menu_bar.bottom()
+                && bar.left() >= menu_bar.left()
+                && bar.right() <= menu_bar.right(),
+            "bar {bar:?} must sit inside the menu bar {menu_bar:?}"
+        );
+        assert!(
+            (rects.loading_fill.width() - bar.width() * 0.5).abs() <= 1.0,
+            "fill {} must be half of {}",
+            rects.loading_fill.width(),
+            bar.width()
+        );
+
+        for (progress, expected) in [(f32::NAN, 0.0), (-0.5, 0.0), (2.5, 1.0)] {
+            let rects = frame(&mut ui_state, "hostile.wav", Some(progress));
+            assert!(
+                (rects.loading_fill.width() - rects.loading_bar.width() * expected).abs() <= 1.0,
+                "progress {progress} must clamp fill to {expected} of the bar"
+            );
+        }
+
+        // Indeterminate decoding: spinner and label only.
+        assert_eq!(
+            frame(&mut ui_state, "song.mp3", None).loading_bar,
+            egui::Rect::NOTHING
+        );
+
+        // No loading: nothing painted.
+        let snap = base_snapshot(5.0);
+        let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        assert_eq!(ui_state.last_menu_rects.loading_bar, egui::Rect::NOTHING);
     }
 
     /// Click the `File` button and return the open submenu's item rects.
@@ -996,6 +1125,7 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
             follow_host: true,
+            loading: None,
         }
     }
 
@@ -1360,6 +1490,7 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 0.0,
             follow_host: true,
+            loading: None,
         };
         let _ = run_frame(&ctx, &mut ui, &empty, zero_rect, vec![]);
         let _ = run_frame(&ctx, &mut ui, &empty, normal_rect, vec![]);
@@ -1415,6 +1546,7 @@ mod tests {
             accidental_style: AccidentalStyle::Flats,
             window_sec: -10.0,
             follow_host: true,
+            loading: None,
         };
         let _ = run_frame(&ctx, &mut ui, &hostile, normal_rect, vec![]);
 
@@ -1442,6 +1574,7 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
             follow_host: true,
+            loading: None,
         };
         let t0 = Instant::now();
         let _ = run_frame(&ctx, &mut ui, &huge_snap, normal_rect, vec![]);
