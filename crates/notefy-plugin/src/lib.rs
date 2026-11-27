@@ -179,7 +179,13 @@ impl Plugin for NotefyPlugin {
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         let consumer = self.consumer.take()?;
-        editor::create(self.params.clone(), self.shared.clone(), consumer)
+        let audition_tx = self.take_audition_tx()?;
+        editor::create(
+            self.params.clone(),
+            self.shared.clone(),
+            consumer,
+            audition_tx,
+        )
     }
 
     fn initialize(
@@ -517,6 +523,68 @@ mod tests {
                 r[i]
             );
         }
+    }
+
+    #[test]
+    fn clicking_note_triggers_audition_through_process_channels() {
+        use crate::clip::{AnalyzedClip, LoadedClip};
+        use notefy_dsp::NoteEvent;
+
+        const BLOCK: usize = 1024;
+
+        /// Full click path: `UiPipeline` renders -> ring -> `process_channels` output.
+        fn render(event: NoteEvent, clip: Option<LoadedClip>) -> (Vec<f32>, Vec<f32>) {
+            let mut plugin = NotefyPlugin::default();
+            plugin.detector.prepare(48_000.0);
+            let mut pipe = UiPipeline::new(plugin.consumer.take().unwrap(), &plugin.shared);
+            pipe.set_audition_tx(plugin.take_audition_tx().unwrap());
+            if let Some(clip) = clip {
+                pipe.load_analyzed_clip(AnalyzedClip {
+                    clip,
+                    events: vec![event],
+                    duration_sec: 1.0,
+                });
+            }
+            pipe.trigger_audition(event);
+            pipe.pump_audition();
+
+            let mut l = vec![0.0f32; BLOCK];
+            let mut r = vec![0.0f32; BLOCK];
+            // Editor closed and transport paused: audition audio must still mix in.
+            plugin.process_channels(&mut [&mut l, &mut r], false, false);
+            (l, r)
+        }
+
+        let event = NoteEvent {
+            id: 1,
+            midi: 69,
+            start_sec: 0.0,
+            end_sec: 0.5,
+            avg_cents: 3.0,
+            confidence: 0.9,
+            is_active: false,
+        };
+
+        // No clip: the synthesized reference tone reaches the output.
+        let (l, r) = render(event, None);
+        assert!(
+            l.iter().any(|s| s.abs() > 0.01),
+            "no synthesized audition audio"
+        );
+        assert_eq!(l, r, "audition must be mixed into every channel");
+
+        // Loaded clip: the note's slice of the clip reaches the output.
+        let clip = LoadedClip {
+            name: "clip.wav".to_owned(),
+            sample_rate: 48_000.0,
+            samples: vec![1.0; 48_000],
+        };
+        let (l, r) = render(event, Some(clip));
+        assert!(
+            l.iter().any(|s| s.abs() > 0.5),
+            "no clip audition audio in output"
+        );
+        assert_eq!(l, r, "audition must be mixed into every channel");
     }
 
     #[test]
