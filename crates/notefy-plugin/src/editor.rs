@@ -53,6 +53,12 @@ pub fn create(
 
                     let actions = {
                         let snapshot = pipeline.snapshot();
+                        // Sync Transport: the host's Play/Pause drives the timeline freeze.
+                        if state.params.sync_transport.value() {
+                            state
+                                .ui
+                                .set_frozen(!state.shared.host_playing(), snapshot.now_sec);
+                        }
                         state.ui.show(ui, &snapshot)
                     };
 

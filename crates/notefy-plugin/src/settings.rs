@@ -67,6 +67,15 @@ pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter) {
                     ui.label("Accidentals");
                     ui.add(ParamSlider::for_param(&params.accidental_style, setter));
                     ui.end_row();
+
+                    ui.label("Sync Transport");
+                    let mut sync_transport = params.sync_transport.value();
+                    if ui.checkbox(&mut sync_transport, "Follow host").changed() {
+                        setter.begin_set_parameter(&params.sync_transport);
+                        setter.set_parameter(&params.sync_transport, sync_transport);
+                        setter.end_set_parameter(&params.sync_transport);
+                    }
+                    ui.end_row();
                 });
         });
 }

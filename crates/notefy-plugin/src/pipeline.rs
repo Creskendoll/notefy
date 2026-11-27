@@ -6,13 +6,11 @@ use notefy_dsp::history::NoteHistory;
 use notefy_dsp::tracker::{NoteTracker, TrackerConfig};
 use notefy_dsp::{AccidentalStyle, PitchEstimate};
 use notefy_ui::{UiActions, VisualizerSnapshot};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 pub const RING_CAPACITY: usize = 256;
 const DEFAULT_WINDOW_SEC: f32 = 10.0;
-const HISTORY_MAX_EVENTS: usize = 512;
-const HISTORY_MAX_AGE_SEC: f64 = 60.0;
 const STALL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Atomics shared between the audio thread and editor thread (no locks).
@@ -20,6 +18,8 @@ pub struct AudioShared {
     pub sample_rate_bits: AtomicU32,
     pub reset_epoch: AtomicU32,
     pub dropped_frames: AtomicU32,
+    /// Host transport state, written every `process()` call.
+    pub host_playing: AtomicBool,
 }
 
 impl AudioShared {
@@ -28,6 +28,7 @@ impl AudioShared {
             sample_rate_bits: AtomicU32::new(initial_sample_rate.to_bits()),
             reset_epoch: AtomicU32::new(0),
             dropped_frames: AtomicU32::new(0),
+            host_playing: AtomicBool::new(true),
         }
     }
 
@@ -55,6 +56,14 @@ impl AudioShared {
     pub fn dropped_frames(&self) -> u32 {
         self.dropped_frames.load(Ordering::Relaxed)
     }
+
+    pub fn host_playing(&self) -> bool {
+        self.host_playing.load(Ordering::Acquire)
+    }
+
+    pub fn set_host_playing(&self, playing: bool) {
+        self.host_playing.store(playing, Ordering::Release);
+    }
 }
 
 /// UI-thread pipeline: drains `rtrb::Consumer<PitchEstimate>` into `NoteTracker` + `NoteHistory`.
@@ -81,7 +90,7 @@ impl UiPipeline {
         Self {
             consumer,
             tracker: NoteTracker::new(sample_rate, config),
-            history: NoteHistory::new(HISTORY_MAX_EVENTS, HISTORY_MAX_AGE_SEC),
+            history: NoteHistory::new_permanent(),
             current_pitch: None,
             sample_rate,
             epoch_seen: shared.epoch(),
@@ -276,6 +285,36 @@ mod tests {
         assert!(snap.events.is_empty());
         assert!(snap.active_note.is_none());
         assert!(snap.current_pitch.is_none());
+    }
+
+    #[test]
+    fn pipeline_retains_notes_past_60_seconds() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let t0 = Instant::now();
+
+        // C4 at 0 s, silence gap, E4 at ~180 s (three times the old 60 s pruning age).
+        push_note(&mut prod, 60, 1, 20);
+        for i in 21..=40 {
+            prod.push(unvoiced(i)).unwrap();
+        }
+        let far_frame = (SR as u64 * 180) / HOP;
+        push_note(&mut prod, 64, far_frame, 20);
+
+        pipe.pump_at(&shared, t0);
+
+        let snap = pipe.snapshot();
+        assert!(snap.now_sec > 60.0, "expected playhead past 60 s");
+        assert_eq!(snap.events.len(), 2);
+        assert_eq!(snap.events[0].midi, 60, "oldest note must be retained");
+        assert_eq!(snap.events[1].midi, 64);
+    }
+
+    #[test]
+    fn host_playing_defaults_true_and_roundtrips() {
+        let shared = AudioShared::new(SR);
+        assert!(shared.host_playing());
+        shared.set_host_playing(false);
+        assert!(!shared.host_playing());
     }
 
     #[test]

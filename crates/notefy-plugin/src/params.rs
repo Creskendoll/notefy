@@ -59,6 +59,10 @@ pub struct NotefyParams {
 
     #[id = "accidental"]
     pub accidental_style: EnumParam<AccidentalStyleParam>,
+
+    /// Follow the host's Play/Pause transport: pause capture and freeze the timeline while stopped.
+    #[id = "sync_transport"]
+    pub sync_transport: BoolParam,
 }
 
 impl Default for NotefyParams {
@@ -131,7 +135,14 @@ impl NotefyParams {
             .with_unit(" s")
             .with_value_to_string(formatters::v2s_f32_rounded(1)),
             accidental_style: EnumParam::new("Accidentals", accidental_style),
+            sync_transport: BoolParam::new("Sync Transport", false),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sync_transport(mut self) -> Self {
+        self.sync_transport = BoolParam::new("Sync Transport", true);
+        self
     }
 
     #[cfg(test)]
@@ -168,7 +179,7 @@ mod tests {
             .map(|(id, ptr, _group)| (id, ptr))
             .collect();
 
-        assert_eq!(map.len(), 6, "expected exactly 6 host parameters");
+        assert_eq!(map.len(), 7, "expected exactly 7 host parameters");
 
         // (id, display_name, default, min, max, unit)
         let float_specs = [
@@ -214,6 +225,15 @@ mod tests {
             params.accidental_style.value(),
             AccidentalStyleParam::Sharps
         );
+
+        let sync_ptr = map
+            .get("sync_transport")
+            .expect("missing param id sync_transport");
+        unsafe {
+            assert_eq!(sync_ptr.name(), "Sync Transport");
+            assert_eq!(sync_ptr.default_plain_value(), 0.0);
+        }
+        assert!(!params.sync_transport.value());
     }
 
     #[test]
@@ -251,7 +271,8 @@ mod tests {
             ("a4_hz", 432.0),
             ("min_note_ms", 100.0),
             ("window_sec", 20.0),
-            ("accidental", 1.0), // Flats
+            ("accidental", 1.0),     // Flats
+            ("sync_transport", 1.0), // On
         ];
         for (id, plain) in target_values {
             let ptr = map[id];
