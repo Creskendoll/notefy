@@ -1,11 +1,9 @@
 //! Live current-note HUD, cents tuning meter, signal indicator, and view controls.
 
-use egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
-};
-use notefy_dsp::{midi_to_label, AccidentalStyle, MAX_VOICES};
+use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
+use notefy_dsp::{midi_to_label, MAX_VOICES};
 
-use crate::{theme, UiActions, VisualizerSnapshot};
+use crate::{theme, VisualizerSnapshot};
 
 /// Fixed strip reserved at the top of the HUD center column for chord pills, so the tuning bar
 /// never jumps vertically as the active voice count changes.
@@ -37,8 +35,6 @@ fn tuning_color(cents: f32) -> Color32 {
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HudButtonRects {
-    pub clear: Rect,
-    pub accidental: Rect,
     /// Confidence meter track / fill; `NOTHING` when the meter is disabled.
     pub conf_bar: Rect,
     pub conf_fill: Rect,
@@ -52,8 +48,6 @@ pub(crate) struct HudButtonRects {
 impl Default for HudButtonRects {
     fn default() -> Self {
         Self {
-            clear: Rect::NOTHING,
-            accidental: Rect::NOTHING,
             conf_bar: Rect::NOTHING,
             conf_fill: Rect::NOTHING,
             pills: Rect::NOTHING,
@@ -62,20 +56,14 @@ impl Default for HudButtonRects {
     }
 }
 
-#[cfg(test)]
-pub(crate) struct HudOutput {
-    pub actions: UiActions,
-    pub rects: HudButtonRects,
-}
-
-/// Render the top HUD strip. Clear and `#`/`b` set one-frame `UiActions`.
+/// Render the top HUD strip. Clear and `#`/`b` live in the top menu bar.
 #[cfg(not(test))]
 pub(crate) fn show(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
     show_confidence_meter: bool,
-) -> UiActions {
-    show_inner(ui, snapshot, show_confidence_meter).0
+) {
+    show_inner(ui, snapshot, show_confidence_meter);
 }
 
 #[cfg(test)]
@@ -83,25 +71,20 @@ pub(crate) fn show_with_rects(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
     show_confidence_meter: bool,
-) -> HudOutput {
-    let (actions, rects) = show_inner(ui, snapshot, show_confidence_meter);
-    HudOutput {
-        actions,
-        rects: rects.into(),
-    }
+) -> HudButtonRects {
+    show_inner(ui, snapshot, show_confidence_meter).into()
 }
 
 fn show_inner(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
     show_confidence_meter: bool,
-) -> (UiActions, [Rect; 6]) {
+) -> [Rect; 4] {
     let avail = ui.available_size();
-    let mut actions = UiActions::default();
-    let zero_rects = [Rect::NOTHING; 6];
+    let zero_rects = [Rect::NOTHING; 4];
 
     if avail.x <= 0.0 || avail.y <= 0.0 {
-        return (actions, zero_rects);
+        return zero_rects;
     }
 
     let hud_h = theme::HUD_HEIGHT.min(avail.y);
@@ -112,26 +95,19 @@ fn show_inner(
     let pad = 12.0;
     let inner = hud_rect.shrink2(egui::vec2(pad, 8.0));
     if inner.width() <= 0.0 || inner.height() <= 0.0 {
-        return (actions, zero_rects);
+        return zero_rects;
     }
 
-    // Proportions adapt cleanly down to the 480 px minimum width; the button row is fixed-width
-    // (Clear + #/b = 76 px), so it gets priority over the tuning bar.
-    let controls_w = 96.0_f32.min(inner.width());
+    // Proportions adapt cleanly down to the 480 px minimum width.
     let left_w = (inner.width() * 0.28)
         .clamp(118.0, 175.0)
-        .min((inner.width() - controls_w).max(0.0));
-    let right_w = controls_w.min((inner.width() - left_w).max(0.0));
-    let center_w = (inner.width() - left_w - right_w - 16.0).max(0.0);
+        .min(inner.width());
+    let center_w = (inner.width() - left_w - 8.0).max(0.0);
 
     let left_rect = Rect::from_min_size(inner.min, egui::vec2(left_w, inner.height()));
     let center_rect = Rect::from_min_size(
         Pos2::new(left_rect.right() + 8.0, inner.top()),
         egui::vec2(center_w, inner.height()),
-    );
-    let right_rect = Rect::from_min_size(
-        Pos2::new(inner.right() - right_w, inner.top()),
-        egui::vec2(right_w, inner.height()),
     );
 
     paint_note_readout(&painter, left_rect, snapshot);
@@ -145,20 +121,19 @@ fn show_inner(
         Rect::NOTHING
     };
     let conf = paint_tuning_bar(&painter, bar_rect_area, snapshot, show_confidence_meter);
-    let mut rects = draw_right_controls(ui, right_rect, snapshot, &mut actions);
-    rects[4] = paint_note_pills(&painter, pills_rect, snapshot);
-    // The button scope re-advances the parent cursor to its own min_rect; keep the full HUD band
-    // so the timeline below can never paint over the confidence meter.
+    let mut rects = zero_rects;
+    rects[2] = paint_note_pills(&painter, pills_rect, snapshot);
+    // Keep the full HUD band so the timeline below can never paint over the confidence meter.
     ui.advance_cursor_after_rect(hud_rect);
     if let Some((bar_rect, conf)) = conf {
-        rects[5] = bar_rect;
+        rects[3] = bar_rect;
         if let Some((conf_bar, conf_fill)) = conf {
-            rects[2] = conf_bar;
-            rects[3] = conf_fill;
+            rects[0] = conf_bar;
+            rects[1] = conf_fill;
         }
     }
 
-    (actions, rects)
+    rects
 }
 
 /// Compact rounded badges for every sounding note; returns the painted strip.
@@ -445,55 +420,14 @@ fn paint_tuning_bar(
     Some((bar_rect, Some((conf_bar, conf_fill))))
 }
 
-fn draw_right_controls(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    snapshot: &VisualizerSnapshot<'_>,
-    actions: &mut UiActions,
-) -> [Rect; 6] {
-    let mut rects = [Rect::NOTHING; 6];
-    if rect.width() < 40.0 || rect.height() < 24.0 {
-        return rects;
-    }
-
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let acc_label = match snapshot.accidental_style {
-                AccidentalStyle::Sharps => "#",
-                AccidentalStyle::Flats => "b",
-            };
-            let acc_resp = ui
-                .add_sized(
-                    [28.0, 26.0],
-                    egui::Button::new(RichText::new(acc_label).strong()),
-                )
-                .on_hover_text("Toggle sharps / flats");
-            if acc_resp.clicked() {
-                actions.toggle_accidental_style = true;
-            }
-            rects[1] = acc_resp.rect;
-
-            let clear_resp = ui.add_sized([48.0, 26.0], egui::Button::new("Clear"));
-            if clear_resp.clicked() {
-                actions.clear_history = true;
-            }
-            rects[0] = clear_resp.rect;
-        });
-    });
-
-    rects
-}
-
 #[cfg(test)]
-impl From<[Rect; 6]> for HudButtonRects {
-    fn from(r: [Rect; 6]) -> Self {
+impl From<[Rect; 4]> for HudButtonRects {
+    fn from(r: [Rect; 4]) -> Self {
         Self {
-            clear: r[0],
-            accidental: r[1],
-            conf_bar: r[2],
-            conf_fill: r[3],
-            pills: r[4],
-            tuning_bar: r[5],
+            conf_bar: r[0],
+            conf_fill: r[1],
+            pills: r[2],
+            tuning_bar: r[3],
         }
     }
 }
@@ -501,7 +435,7 @@ impl From<[Rect; 6]> for HudButtonRects {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notefy_dsp::{NoteInfo, PitchEstimate};
+    use notefy_dsp::{AccidentalStyle, NoteInfo, PitchEstimate};
 
     fn snapshot(active_notes: &[NoteInfo]) -> VisualizerSnapshot<'_> {
         VisualizerSnapshot {
@@ -519,6 +453,8 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: false,
+            loading: None,
         }
     }
 
@@ -538,7 +474,7 @@ mod tests {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
-                    rects = Some(show_with_rects(ui, snapshot, show_confidence_meter).rects);
+                    rects = Some(show_with_rects(ui, snapshot, show_confidence_meter));
                 });
         });
         rects.expect("frame ran")

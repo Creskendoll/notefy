@@ -558,6 +558,8 @@ impl eframe::App for PreviewApp {
                         sample_rate: 0.0,
                         accidental_style: self.accidental_style,
                         window_sec: -1.0,
+                        follow_host: true,
+                        loading: None,
                     }
                 } else {
                     VisualizerSnapshot {
@@ -569,6 +571,8 @@ impl eframe::App for PreviewApp {
                         sample_rate: SAMPLE_RATE,
                         accidental_style: self.accidental_style,
                         window_sec: 10.0,
+                        follow_host: true,
+                        loading: None,
                     }
                 };
                 actions = self.ui.show(ui, &snapshot);

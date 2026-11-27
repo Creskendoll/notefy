@@ -53,6 +53,10 @@ pub struct NotefyParams {
     #[id = "min_note_ms"]
     pub min_note_ms: FloatParam,
 
+    /// Seconds of silence before free-play recording auto-stops.
+    #[id = "silence_auto_stop"]
+    pub silence_stop_sec: FloatParam,
+
     #[id = "accidental"]
     pub accidental_style: EnumParam<AccidentalStyleParam>,
 
@@ -126,8 +130,19 @@ impl NotefyParams {
             .with_step_size(1.0)
             .with_unit(" ms")
             .with_value_to_string(formatters::v2s_f32_rounded(0)),
+            silence_stop_sec: FloatParam::new(
+                "Silence Auto-Stop",
+                3.0,
+                FloatRange::Linear {
+                    min: 0.5,
+                    max: 10.0,
+                },
+            )
+            .with_step_size(0.1)
+            .with_unit(" s")
+            .with_value_to_string(formatters::v2s_f32_rounded(1)),
             accidental_style: EnumParam::new("Accidentals", accidental_style),
-            sync_transport: BoolParam::new("Sync Transport", true),
+            sync_transport: BoolParam::new("Follow Host", true),
             show_confidence_meter: BoolParam::new("Show Confidence Meter", false),
             max_voices: IntParam::new(
                 "Max Voices",
@@ -155,7 +170,20 @@ impl NotefyParams {
 
     #[cfg(test)]
     pub(crate) fn with_sync_transport(mut self, enabled: bool) -> Self {
-        self.sync_transport = BoolParam::new("Sync Transport", enabled);
+        self.sync_transport = BoolParam::new("Follow Host", enabled);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_silence_stop(mut self, sec: f32) -> Self {
+        self.silence_stop_sec = FloatParam::new(
+            "Silence Auto-Stop",
+            sec,
+            FloatRange::Linear {
+                min: 0.5,
+                max: 10.0,
+            },
+        );
         self
     }
 
@@ -191,7 +219,7 @@ mod tests {
             .map(|(id, ptr, _group)| (id, ptr))
             .collect();
 
-        assert_eq!(map.len(), 8, "expected exactly 8 host parameters");
+        assert_eq!(map.len(), 9, "expected exactly 9 host parameters");
 
         // (id, display_name, default, min, max, unit)
         let float_specs = [
@@ -199,6 +227,14 @@ mod tests {
             ("min_confidence", "Min Confidence", 0.60, 0.30, 0.95, ""),
             ("a4_hz", "A4 Reference", 440.0, 415.0, 466.0, " Hz"),
             ("min_note_ms", "Min Note Duration", 40.0, 10.0, 200.0, " ms"),
+            (
+                "silence_auto_stop",
+                "Silence Auto-Stop",
+                3.0,
+                0.5,
+                10.0,
+                " s",
+            ),
         ];
 
         for (id, name, def, min, max, unit) in float_specs {
@@ -241,7 +277,7 @@ mod tests {
             .get("sync_transport")
             .expect("missing param id sync_transport");
         unsafe {
-            assert_eq!(sync_ptr.name(), "Sync Transport");
+            assert_eq!(sync_ptr.name(), "Follow Host");
             assert_eq!(sync_ptr.default_plain_value(), 1.0);
         }
         assert!(params.sync_transport.value());
@@ -299,6 +335,7 @@ mod tests {
             ("min_confidence", 0.75),
             ("a4_hz", 432.0),
             ("min_note_ms", 100.0),
+            ("silence_auto_stop", 4.5),
             ("accidental", 1.0),      // Flats
             ("sync_transport", 0.0),  // Off
             ("show_confidence", 0.0), // Off

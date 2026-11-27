@@ -1,6 +1,8 @@
 //! `nih_plug_egui` editor wiring `UiPipeline`, `NotefyUi`, and the Settings panel.
 
-use crate::clip::{analyze_audio_file, analyze_clip, decode_audio, export_midi_to_path};
+use crate::clip::{
+    copy_midi_to_clipboard, export_midi_to_path, ClipAnalysisJob, ClipJobUpdate, ClipSource,
+};
 use crate::params::{AccidentalStyleParam, NotefyParams};
 use crate::pipeline::{AudioShared, UiPipeline};
 use crate::settings;
@@ -15,6 +17,7 @@ use notefy_ui::{NotefyUi, UiActions};
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
 
 /// Tempo assumed when exporting the board; Notefy has no tempo parameter.
@@ -82,14 +85,71 @@ fn pick(kind: DialogKind) -> Option<PathBuf> {
     }
 }
 
-fn load_file(pipeline: &mut UiPipeline, path: &Path, config: TrackerConfig, noise_gate_db: f32) {
-    let name = path.file_name().map_or_else(
+fn clip_name(path: &Path) -> String {
+    path.file_name().map_or_else(
         || "audio".to_owned(),
         |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// Decode + analyze `source` in the background, replacing (and cancelling) any previous job.
+fn start_clip_job(
+    state: &EditorUserState,
+    pipeline: &mut UiPipeline,
+    name: String,
+    source: ClipSource,
+    config: TrackerConfig,
+    noise_gate_db: f32,
+    ctx: &egui::Context,
+) {
+    let wakeup_ctx = ctx.clone();
+    let job = ClipAnalysisJob::spawn(
+        name.clone(),
+        source,
+        config,
+        noise_gate_db,
+        Box::new(move || wakeup_ctx.request_repaint()),
     );
-    match analyze_audio_file(name, path, config, noise_gate_db) {
-        Ok(analyzed) => pipeline.load_analyzed_clip(analyzed),
-        Err(err) => nih_plug::nih_log!("Notefy: {err}"),
+    // Dropping the previous job cancels it via `Drop`.
+    *state.clip_job.lock() = Some(job);
+    pipeline.begin_clip_load(name);
+    ctx.request_repaint();
+}
+
+/// Drain this frame's `ClipJobUpdate`s into the pipeline; keeps a still-running job.
+fn poll_clip_job(state: &EditorUserState, pipeline: &mut UiPipeline, ctx: &egui::Context) {
+    let Some(job) = state.clip_job.lock().take() else {
+        return;
+    };
+    let running = loop {
+        match job.try_recv() {
+            Ok(ClipJobUpdate::Decoding) => {}
+            Ok(ClipJobUpdate::Progress {
+                progress,
+                events,
+                analyzed_sec,
+                ..
+            }) => pipeline.apply_clip_progress(progress, events, analyzed_sec),
+            Ok(ClipJobUpdate::Finished(analyzed)) => {
+                pipeline.finish_clip_load(analyzed);
+                break false;
+            }
+            Ok(ClipJobUpdate::Failed(err)) => {
+                nih_plug::nih_log!("Notefy: {err}");
+                pipeline.fail_clip_load();
+                break false;
+            }
+            Err(TryRecvError::Empty) => break true,
+            Err(TryRecvError::Disconnected) => {
+                pipeline.fail_clip_load();
+                break false;
+            }
+        }
+    };
+    if running {
+        *state.clip_job.lock() = Some(job);
+        // Keeps the top-bar spinner and progress bar animating.
+        ctx.request_repaint();
     }
 }
 
@@ -100,6 +160,8 @@ struct EditorUserState {
     params: Arc<NotefyParams>,
     dialogs: Arc<Dialogs>,
     drops: DropQueue,
+    /// In-flight background clip analysis; replacing or dropping it cancels it.
+    clip_job: Mutex<Option<ClipAnalysisJob>>,
 }
 
 pub fn create(
@@ -119,6 +181,7 @@ pub fn create(
         params,
         dialogs: Arc::new(Dialogs::default()),
         drops: drops.clone(),
+        clip_job: Mutex::new(None),
     };
 
     let inner = create_egui_editor(
@@ -135,6 +198,7 @@ pub fn create(
                     let mut pipeline = state.pipeline.lock();
                     settings::sync_pipeline(&state.params, &mut pipeline);
                     pipeline.pump(&state.shared);
+                    poll_clip_job(state, &mut pipeline, ctx);
 
                     // Reserve bottom strip before NotefyUi consumes remaining height.
                     egui::TopBottomPanel::bottom("notefy_settings").show_inside(ui, |ui| {
@@ -160,7 +224,19 @@ pub fn create(
                         settings::sync_pipeline(&state.params, &mut pipeline);
                     }
 
+                    if actions.toggle_follow_host {
+                        let next = !state.params.sync_transport.value();
+                        setter.begin_set_parameter(&state.params.sync_transport);
+                        setter.set_parameter(&state.params.sync_transport, next);
+                        setter.end_set_parameter(&state.params.sync_transport);
+                        settings::sync_pipeline(&state.params, &mut pipeline);
+                    }
+
                     if actions.clear_history || actions.delete_note_id.is_some() {
+                        if actions.clear_history {
+                            // Drop cancels the in-flight clip analysis.
+                            *state.clip_job.lock() = None;
+                        }
                         pipeline.apply_actions(UiActions {
                             clear_history: actions.clear_history,
                             delete_note_id: actions.delete_note_id,
@@ -170,6 +246,13 @@ pub fn create(
 
                     if let Some(sec) = actions.seek_to_sec {
                         pipeline.seek_to(sec);
+                    }
+
+                    if actions.copy_midi {
+                        let events = pipeline.snapshot().events.to_vec();
+                        if let Err(err) = copy_midi_to_clipboard(&events, EXPORT_TEMPO_BPM) {
+                            nih_plug::nih_log!("Notefy: could not copy MIDI: {err}");
+                        }
                     }
 
                     if let Some(ev) = actions.audition_note {
@@ -184,9 +267,15 @@ pub fn create(
                     let selection = state.dialogs.result.lock().take();
                     if let Some((kind, path)) = selection {
                         match kind {
-                            DialogKind::OpenAudio => {
-                                load_file(&mut pipeline, &path, config, noise_gate_db)
-                            }
+                            DialogKind::OpenAudio => start_clip_job(
+                                state,
+                                &mut pipeline,
+                                clip_name(&path),
+                                ClipSource::Path(path),
+                                config,
+                                noise_gate_db,
+                                ctx,
+                            ),
                             DialogKind::ExportMidi => {
                                 let events = pipeline.snapshot().events.to_vec();
                                 if let Err(err) =
@@ -198,22 +287,42 @@ pub fn create(
                         }
                     }
 
-                    let dropped_paths: Vec<PathBuf> = state.drops.lock().drain(..).collect();
-                    for path in dropped_paths {
-                        load_file(&mut pipeline, &path, config, noise_gate_db);
+                    // Multiple dropped files: the last one wins.
+                    if let Some(path) = state.drops.lock().drain(..).next_back() {
+                        start_clip_job(
+                            state,
+                            &mut pipeline,
+                            clip_name(&path),
+                            ClipSource::Path(path),
+                            config,
+                            noise_gate_db,
+                            ctx,
+                        );
                     }
 
                     if let Some(dropped) = actions.dropped_audio {
-                        match decode_audio(
-                            dropped.name,
-                            dropped.path.as_deref(),
-                            dropped.bytes.as_deref(),
-                        ) {
-                            Ok(clip) => {
-                                let analyzed = analyze_clip(clip, config, noise_gate_db);
-                                pipeline.load_analyzed_clip(analyzed);
+                        match (dropped.path, dropped.bytes) {
+                            (Some(path), _) => start_clip_job(
+                                state,
+                                &mut pipeline,
+                                dropped.name,
+                                ClipSource::Path(path),
+                                config,
+                                noise_gate_db,
+                                ctx,
+                            ),
+                            (None, Some(bytes)) => start_clip_job(
+                                state,
+                                &mut pipeline,
+                                dropped.name,
+                                ClipSource::Bytes(bytes),
+                                config,
+                                noise_gate_db,
+                                ctx,
+                            ),
+                            (None, None) => {
+                                nih_plug::nih_log!("Notefy: dropped audio has no data")
                             }
-                            Err(err) => nih_plug::nih_log!("Notefy: {err}"),
                         }
                     }
 

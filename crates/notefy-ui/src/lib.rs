@@ -9,6 +9,15 @@ pub mod hud;
 pub mod theme;
 pub mod timeline;
 
+/// Progress of an audio file being decoded/analyzed in the background.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadingProgress {
+    /// Display name of the file (e.g. `"piano.wav"`).
+    pub label: String,
+    /// `None` while decoding; `Some(0.0..=1.0)` during note analysis.
+    pub progress: Option<f32>,
+}
+
 /// Everything the visualizer needs for one frame.
 pub struct VisualizerSnapshot<'a> {
     /// Latest frame, `Some` only if `is_voiced`.
@@ -25,6 +34,10 @@ pub struct VisualizerSnapshot<'a> {
     pub accidental_style: AccidentalStyle,
     /// Visible time span.
     pub window_sec: f32,
+    /// Host transport sync (`sync_transport` parameter).
+    pub follow_host: bool,
+    /// Present while an opened or dragged-in audio file is being processed.
+    pub loading: Option<LoadingProgress>,
 }
 
 /// An audio file dropped onto the window; the host decodes it.
@@ -59,6 +72,8 @@ pub struct UiActions {
     pub clear_history: bool,
     pub toggle_accidental_style: bool,
     pub export_midi: bool,
+    /// Copy the board's notes to the clipboard as MIDI (host writes a temp `.mid`).
+    pub copy_midi: bool,
     pub open_audio: bool,
     pub dropped_audio: Option<DroppedAudio>,
     /// Note block clicked on the timeline; the host auditions it.
@@ -67,6 +82,8 @@ pub struct UiActions {
     pub seek_to_sec: Option<f64>,
     /// User right-clicked a completed note; the host removes it from its history.
     pub delete_note_id: Option<u64>,
+    /// User clicked the top-bar `Follow Host` toggle; the host flips `sync_transport`.
+    pub toggle_follow_host: bool,
 }
 
 pub(crate) struct NotefyViewState {
@@ -79,6 +96,10 @@ pub(crate) struct NotefyViewState {
     pub(crate) view_span_sec: f32,
     /// Follow the playhead (left-anchored until it passes the visible right edge).
     pub(crate) follow_live: bool,
+    /// True while a primary drag started inside `ruler_canvas` is active.
+    pub(crate) dragging_ruler: bool,
+    /// Top-bar Auto-Focus camera toggle (default `true`).
+    pub(crate) auto_focus: bool,
     // Last clicked event id + wall-clock time (200 ms highlight)
     pub(crate) last_clicked: Option<(u64, Instant)>,
     /// Canvas geometry painted last frame (tests can address note blocks precisely).
@@ -86,6 +107,10 @@ pub(crate) struct NotefyViewState {
     pub(crate) last_canvas_rect: egui::Rect,
     #[cfg(test)]
     pub(crate) last_ruler_rect: egui::Rect,
+    #[cfg(test)]
+    pub(crate) last_reset_seek_rect: egui::Rect,
+    #[cfg(test)]
+    pub(crate) last_offscreen_rects: timeline::OffscreenIndicatorRects,
 }
 
 impl NotefyViewState {
@@ -97,21 +122,34 @@ impl NotefyViewState {
             view_start_sec: 0.0,
             view_span_sec: theme::DEFAULT_WINDOW_SEC,
             follow_live: true,
+            dragging_ruler: false,
+            auto_focus: true,
             last_clicked: None,
             #[cfg(test)]
             last_canvas_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             last_ruler_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_reset_seek_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_offscreen_rects: timeline::OffscreenIndicatorRects::default(),
         }
     }
 }
 
-/// Rects of the top `File` menu; empty unless the submenu is open.
+/// Rects of the top menu bar; empty unless the submenu is open.
 #[derive(Clone, Copy)]
 struct MenuRects {
     file: egui::Rect,
     open: egui::Rect,
     export: egui::Rect,
+    copy_midi: egui::Rect,
+    auto_focus: egui::Rect,
+    follow_host: egui::Rect,
+    clear: egui::Rect,
+    accidental: egui::Rect,
+    loading_bar: egui::Rect,
+    loading_fill: egui::Rect,
 }
 
 impl MenuRects {
@@ -119,6 +157,13 @@ impl MenuRects {
         file: egui::Rect::NOTHING,
         open: egui::Rect::NOTHING,
         export: egui::Rect::NOTHING,
+        copy_midi: egui::Rect::NOTHING,
+        auto_focus: egui::Rect::NOTHING,
+        follow_host: egui::Rect::NOTHING,
+        clear: egui::Rect::NOTHING,
+        accidental: egui::Rect::NOTHING,
+        loading_bar: egui::Rect::NOTHING,
+        loading_fill: egui::Rect::NOTHING,
     };
 }
 
@@ -153,7 +198,7 @@ impl NotefyUi {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
         ui.vertical(|ui| {
-            let menu_rects = draw_menu_bar(ui, snapshot, &mut actions);
+            let menu_rects = draw_menu_bar(ui, snapshot, &mut self.state, &mut actions);
             #[cfg(test)]
             {
                 self.last_menu_rects = menu_rects;
@@ -162,16 +207,12 @@ impl NotefyUi {
             let _ = menu_rects;
 
             #[cfg(not(test))]
-            let hud_actions = hud::show(ui, snapshot, self.state.show_confidence_meter);
+            hud::show(ui, snapshot, self.state.show_confidence_meter);
             #[cfg(test)]
-            let hud_actions = {
-                let out = hud::show_with_rects(ui, snapshot, self.state.show_confidence_meter);
-                self.last_hud_rects = out.rects;
-                out.actions
-            };
-            // Keep the menu actions already emitted this frame.
-            actions.clear_history |= hud_actions.clear_history;
-            actions.toggle_accidental_style |= hud_actions.toggle_accidental_style;
+            {
+                self.last_hud_rects =
+                    hud::show_with_rects(ui, snapshot, self.state.show_confidence_meter);
+            }
 
             // 1 px separator between HUD and timeline
             let avail_w = ui.available_width();
@@ -204,12 +245,28 @@ impl NotefyUi {
     pub fn show_confidence_meter(&self) -> bool {
         self.state.show_confidence_meter
     }
+
+    /// Whether the Auto-Focus camera follows the playhead and new notes.
+    pub fn auto_focus(&self) -> bool {
+        self.state.auto_focus
+    }
+
+    /// Enable/disable Auto-Focus; enabling also re-engages live follow and auto-framing.
+    pub fn set_auto_focus(&mut self, enabled: bool) {
+        self.state.auto_focus = enabled;
+        if enabled {
+            self.state.manual_view = false;
+            self.state.follow_live = true;
+        }
+    }
 }
 
-/// Slim top menu bar with the `File` submenu (`Open Audio...`, `Export MIDI...`).
+/// Slim top menu bar with the `File` submenu (`Open Audio...`, `Export MIDI...`), the
+/// `Follow Host` transport toggle and the `Auto-Focus` camera toggle.
 fn draw_menu_bar(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
+    state: &mut NotefyViewState,
     actions: &mut UiActions,
 ) -> MenuRects {
     let mut rects = MenuRects::EMPTY;
@@ -226,9 +283,13 @@ fn draw_menu_bar(
         .rect_filled(bar_rect, egui::CornerRadius::ZERO, theme::PANEL_BG);
 
     ui.scope_builder(
-        egui::UiBuilder::new().max_rect(bar_rect.shrink2(egui::vec2(6.0, 0.0))),
+        egui::UiBuilder::new().max_rect(bar_rect.shrink2(egui::vec2(10.0, 0.0))),
         |ui| {
             egui::menu::bar(ui, |ui| {
+                // `menu::bar` zeroes button padding; restore a roomier top-bar look.
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+
                 let file = ui.menu_button("File", |ui| {
                     let open = ui.button("Open Audio...");
                     rects.open = open.rect;
@@ -245,8 +306,114 @@ fn draw_menu_bar(
                         actions.export_midi = true;
                         ui.close_menu();
                     }
+                    let copy = ui.add_enabled(
+                        !snapshot.events.is_empty(),
+                        egui::Button::new("Copy MIDI"),
+                    );
+                    rects.copy_midi = copy.rect;
+                    if copy.clicked() {
+                        actions.copy_midi = true;
+                        ui.close_menu();
+                    }
                 });
                 rects.file = file.response.rect;
+
+                let fh = ui
+                    .selectable_label(snapshot.follow_host, "Follow Host")
+                    .on_hover_text(
+                        "Sync recording with DAW transport; when off, auto-records on note input and stops after the configured silence timeout",
+                    );
+                rects.follow_host = fh.rect;
+                if fh.clicked() {
+                    actions.toggle_follow_host = true;
+                }
+
+                ui.separator();
+                let auto_focus = ui
+                    .selectable_label(state.auto_focus, "Auto-Focus")
+                    .on_hover_text(
+                        "Automatically pan and zoom camera to follow the seek bar and new notes",
+                    );
+                rects.auto_focus = auto_focus.rect;
+                if auto_focus.clicked() {
+                    state.auto_focus = !state.auto_focus;
+                    if state.auto_focus {
+                        state.manual_view = false;
+                        state.follow_live = true;
+                    }
+                }
+
+                let clear = ui
+                    .button("Clear")
+                    .on_hover_text("Erase all detected notes and unload the current clip");
+                rects.clear = clear.rect;
+                if clear.clicked() {
+                    actions.clear_history = true;
+                }
+
+                let acc_label = match snapshot.accidental_style {
+                    AccidentalStyle::Sharps => "#",
+                    AccidentalStyle::Flats => "b",
+                };
+                let acc = ui
+                    .button(egui::RichText::new(acc_label).strong())
+                    .on_hover_text("Toggle sharps / flats");
+                rects.accidental = acc.rect;
+                if acc.clicked() {
+                    actions.toggle_accidental_style = true;
+                }
+
+                let Some(loading) = &snapshot.loading else {
+                    return;
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let p = loading.progress.map_or(0.0, |raw| {
+                        if raw.is_finite() {
+                            raw.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    });
+                    if loading.progress.is_some() {
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(64.0, 6.0), egui::Sense::hover());
+                        let fill_rect = egui::Rect::from_min_size(
+                            bar_rect.min,
+                            egui::vec2(bar_rect.width() * p, bar_rect.height()),
+                        );
+                        let painter = ui.painter();
+                        painter.rect_filled(bar_rect, egui::CornerRadius::same(2), theme::BG);
+                        if p > 0.0 {
+                            painter.rect_filled(fill_rect, egui::CornerRadius::same(2), theme::ACCENT);
+                        }
+                        painter.rect_stroke(
+                            bar_rect,
+                            egui::CornerRadius::same(2),
+                            egui::Stroke::new(1.0_f32, theme::GRID),
+                            egui::StrokeKind::Inside,
+                        );
+                        rects.loading_bar = bar_rect;
+                        rects.loading_fill = fill_rect;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {:.0}%",
+                                loading.label,
+                                p * 100.0
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!("Loading {}...", loading.label))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                    ui.add(egui::Spinner::new().size(12.0));
+                });
             });
         },
     );
@@ -429,6 +596,8 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: true,
+            loading: None,
         }
     }
 
@@ -456,6 +625,8 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: true,
+            loading: None,
         };
 
         let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
@@ -541,6 +712,8 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: true,
+            loading: None,
         };
 
         let wheel = |delta_y: f32| {
@@ -649,8 +822,8 @@ mod tests {
 
         let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
 
-        // Click Clear
-        let clear_pos = ui.last_hud_rects.clear.center();
+        // Click Clear (top bar)
+        let clear_pos = ui.last_menu_rects.clear.center();
         let act = click_at(&ctx, &mut ui, &snap, rect, clear_pos);
         assert!(act.clear_history);
         assert!(!act.toggle_accidental_style);
@@ -659,8 +832,8 @@ mod tests {
         let next = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
         assert_eq!(next, UiActions::default());
 
-        // Click #/b
-        let acc_pos = ui.last_hud_rects.accidental.center();
+        // Click #/b (top bar)
+        let acc_pos = ui.last_menu_rects.accidental.center();
         let act = click_at(&ctx, &mut ui, &snap, rect, acc_pos);
         assert!(!act.clear_history);
         assert!(act.toggle_accidental_style);
@@ -709,6 +882,84 @@ mod tests {
         // One-frame pulse: the next normal frame clears it.
         let act = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
         assert_eq!(act.dropped_audio, None);
+    }
+
+    #[test]
+    fn follow_host_button_emits_one_frame_toggle_pulse() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui_state = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = base_snapshot(5.0);
+
+        let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        let follow_host = ui_state.last_menu_rects.follow_host;
+        assert!(follow_host.width() > 0.0, "Follow Host button must exist");
+
+        let act = click_at(&ctx, &mut ui_state, &snap, rect, follow_host.center());
+        assert!(act.toggle_follow_host);
+
+        let next = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        assert!(!next.toggle_follow_host, "toggle is a one-frame pulse");
+    }
+
+    #[test]
+    fn loading_indicator_renders_determinate_bar_and_clamps_hostile_values() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui_state = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let menu_bar =
+            egui::Rect::from_min_size(rect.min, egui::vec2(900.0, theme::MENU_BAR_HEIGHT));
+
+        let frame = |ui_state: &mut NotefyUi, label: &str, progress: Option<f32>| {
+            let snap = VisualizerSnapshot {
+                loading: Some(LoadingProgress {
+                    label: label.to_owned(),
+                    progress,
+                }),
+                ..base_snapshot(5.0)
+            };
+            let _ = run_frame(&ctx, ui_state, &snap, rect, vec![]);
+            ui_state.last_menu_rects
+        };
+
+        let rects = frame(&mut ui_state, "piano.wav", Some(0.5));
+        let bar = rects.loading_bar;
+        assert!(bar.width() >= 48.0, "bar too narrow: {}", bar.width());
+        assert!(bar.height() >= 4.0, "bar too thin: {}", bar.height());
+        assert!(
+            bar.top() >= menu_bar.top()
+                && bar.bottom() <= menu_bar.bottom()
+                && bar.left() >= menu_bar.left()
+                && bar.right() <= menu_bar.right(),
+            "bar {bar:?} must sit inside the menu bar {menu_bar:?}"
+        );
+        assert!(
+            (rects.loading_fill.width() - bar.width() * 0.5).abs() <= 1.0,
+            "fill {} must be half of {}",
+            rects.loading_fill.width(),
+            bar.width()
+        );
+
+        for (progress, expected) in [(f32::NAN, 0.0), (-0.5, 0.0), (2.5, 1.0)] {
+            let rects = frame(&mut ui_state, "hostile.wav", Some(progress));
+            assert!(
+                (rects.loading_fill.width() - rects.loading_bar.width() * expected).abs() <= 1.0,
+                "progress {progress} must clamp fill to {expected} of the bar"
+            );
+        }
+
+        // Indeterminate decoding: spinner and label only.
+        assert_eq!(
+            frame(&mut ui_state, "song.mp3", None).loading_bar,
+            egui::Rect::NOTHING
+        );
+
+        // No loading: nothing painted.
+        let snap = base_snapshot(5.0);
+        let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        assert_eq!(ui_state.last_menu_rects.loading_bar, egui::Rect::NOTHING);
     }
 
     /// Click the `File` button and return the open submenu's item rects.
@@ -763,8 +1014,12 @@ mod tests {
         let empty = base_snapshot(5.0);
         let menu = open_file_menu(&ctx, &mut ui_state, &empty, rect);
         assert!(menu.export.width() > 0.0, "Export MIDI... item must exist");
+        assert!(menu.copy_midi.width() > 0.0, "Copy MIDI item must exist");
         let act = click_at(&ctx, &mut ui_state, &empty, rect, menu.export.center());
         assert!(!act.export_midi);
+        let menu = open_file_menu(&ctx, &mut ui_state, &empty, rect);
+        let act = click_at(&ctx, &mut ui_state, &empty, rect, menu.copy_midi.center());
+        assert!(!act.copy_midi, "Copy MIDI is disabled with no notes");
 
         // One event: the same item emits `export_midi`.
         let events = [NoteEvent {
@@ -791,9 +1046,49 @@ mod tests {
         assert!(act.export_midi);
         assert!(!act.open_audio);
 
+        // Copy MIDI becomes clickable too.
+        let menu = open_file_menu(&ctx, &mut ui_state, &with_events, rect);
+        let act = click_at(
+            &ctx,
+            &mut ui_state,
+            &with_events,
+            rect,
+            menu.copy_midi.center(),
+        );
+        assert!(act.copy_midi);
+        assert!(!act.export_midi);
+        assert!(!act.open_audio);
+
         // One-frame pulse.
         let next = run_frame(&ctx, &mut ui_state, &with_events, rect, vec![]);
         assert!(!next.export_midi);
+        assert!(!next.copy_midi);
+    }
+
+    #[test]
+    fn clear_and_accidental_buttons_live_in_top_bar() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui_state = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = base_snapshot(5.0);
+
+        let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        let menu_bar =
+            egui::Rect::from_min_size(rect.min, egui::vec2(900.0, theme::MENU_BAR_HEIGHT));
+        let rects = ui_state.last_menu_rects;
+        assert!(rects.clear.width() > 0.0, "Clear button must exist");
+        assert!(rects.accidental.width() > 0.0, "#/b button must exist");
+        assert!(menu_bar.contains_rect(rects.clear));
+        assert!(menu_bar.contains_rect(rects.accidental));
+        assert!(
+            rects.clear.left() >= rects.auto_focus.right(),
+            "top buttons must not overlap"
+        );
+        assert!(
+            rects.accidental.left() >= rects.clear.right(),
+            "top buttons must not overlap"
+        );
     }
 
     #[test]
@@ -862,8 +1157,6 @@ mod tests {
                 r.conf_bar.top() > hud.center().y,
                 "meter must sit below the tuning track"
             );
-            assert!(!r.conf_bar.intersects(r.clear));
-            assert!(!r.conf_bar.intersects(r.accidental));
             assert_eq!(r.conf_fill.min, r.conf_bar.min);
             assert!((r.conf_fill.height() - r.conf_bar.height()).abs() < 1e-4);
             assert!(
@@ -910,6 +1203,8 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: true,
+            loading: None,
         }
     }
 
@@ -926,6 +1221,7 @@ mod tests {
         let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
         let canvas = ui.state.last_canvas_rect;
         assert!(canvas.width() > 0.0 && canvas.height() > 0.0);
+        ui.state.auto_focus = false;
         ui.state.follow_live = false;
         ui.state.manual_view = true;
         ui.state.view = (48.0, 72.0);
@@ -967,6 +1263,7 @@ mod tests {
 
         let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
         let canvas = ui.state.last_canvas_rect;
+        ui.state.auto_focus = false;
         ui.state.follow_live = false;
         ui.state.manual_view = true;
         ui.state.view = (48.0, 72.0);
@@ -1038,6 +1335,7 @@ mod tests {
 
         let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
         let canvas = ui.state.last_canvas_rect;
+        ui.state.auto_focus = false;
         ui.state.follow_live = false;
         ui.state.manual_view = true;
         ui.state.view = (48.0, 72.0);
@@ -1146,34 +1444,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hud_fits_at_480px_min_width() {
-        let ctx = egui::Context::default();
-        apply_theme(&ctx);
-        let mut ui_state = NotefyUi::new();
-        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 300.0));
-        let snap = base_snapshot(5.0);
-
-        let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
-        let hud = egui::Rect::from_min_size(
-            egui::Pos2::new(0.0, theme::MENU_BAR_HEIGHT),
-            egui::vec2(480.0, theme::HUD_HEIGHT),
-        );
-        let r = ui_state.last_hud_rects;
-        for (name, btn) in [("clear", r.clear), ("accidental", r.accidental)] {
-            assert!(
-                btn.width() > 0.0 && btn.height() > 0.0,
-                "{name} button has no size: {btn:?}"
-            );
-            assert!(
-                hud.contains_rect(btn),
-                "{name} button {btn:?} overflows the {hud:?} HUD band"
-            );
-        }
-        // Right-to-left row must not overlap itself.
-        assert!(r.clear.right() <= r.accidental.left() + 0.5);
-    }
-
     const CHORD: [NoteInfo; 3] = [
         NoteInfo {
             midi: 60,
@@ -1222,8 +1492,6 @@ mod tests {
             hud.contains_rect(pills),
             "pills {pills:?} clipped by {hud:?}"
         );
-        assert!(!pills.intersects(ui.last_hud_rects.clear));
-        assert!(!pills.intersects(ui.last_hud_rects.accidental));
     }
 
     #[test]
@@ -1270,6 +1538,8 @@ mod tests {
             sample_rate: 0.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 0.0,
+            follow_host: true,
+            loading: None,
         };
         let _ = run_frame(&ctx, &mut ui, &empty, zero_rect, vec![]);
         let _ = run_frame(&ctx, &mut ui, &empty, normal_rect, vec![]);
@@ -1324,6 +1594,8 @@ mod tests {
             sample_rate: -48_000.0,
             accidental_style: AccidentalStyle::Flats,
             window_sec: -10.0,
+            follow_host: true,
+            loading: None,
         };
         let _ = run_frame(&ctx, &mut ui, &hostile, normal_rect, vec![]);
 
@@ -1350,6 +1622,8 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: true,
+            loading: None,
         };
         let t0 = Instant::now();
         let _ = run_frame(&ctx, &mut ui, &huge_snap, normal_rect, vec![]);
@@ -1360,5 +1634,229 @@ mod tests {
             elapsed.as_millis() < budget_ms,
             "100k-event frame took {elapsed:?} (budget {budget_ms} ms)"
         );
+    }
+
+    // ---- timeline UX: seek drag, reset button, off-screen badges, auto-focus ----
+
+    #[test]
+    fn ruler_drag_continues_outside_ruler_row_and_clamps() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = note_snapshot(&[]);
+
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        ui.state.auto_focus = false;
+        ui.state.follow_live = false;
+        ui.state.view_start_sec = 0.0;
+        ui.state.view_span_sec = 10.0;
+        let _ = run_frame_at(&ctx, &mut ui, &snap, rect, vec![], Some(0.1));
+        let ruler = ui.state.last_ruler_rect;
+        assert!(ruler.width() > 0.0);
+
+        let primary = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = egui::pos2(ruler.left() + 0.25 * ruler.width(), ruler.center().y);
+        let below = egui::pos2(ruler.left() + 0.75 * ruler.width(), ruler.bottom() + 120.0);
+        let _ = run_frame_at(
+            &ctx,
+            &mut ui,
+            &snap,
+            rect,
+            vec![egui::Event::PointerMoved(start), primary(start, true)],
+            Some(1.0),
+        );
+        let act = run_frame_at(
+            &ctx,
+            &mut ui,
+            &snap,
+            rect,
+            vec![egui::Event::PointerMoved(below)],
+            Some(1.1),
+        );
+        let t = act
+            .seek_to_sec
+            .expect("drag below the ruler row must keep scrubbing");
+        assert!((t - 7.5).abs() <= 0.05, "seek {t}");
+
+        // Dragging past the left edge clamps to view_start (>= 0).
+        let left = egui::pos2(ruler.left() - 40.0, ruler.bottom() + 80.0);
+        let act = run_frame_at(
+            &ctx,
+            &mut ui,
+            &snap,
+            rect,
+            vec![egui::Event::PointerMoved(left)],
+            Some(1.2),
+        );
+        let t = act
+            .seek_to_sec
+            .expect("drag past the left edge must keep scrubbing");
+        assert!(t.is_finite());
+        assert!((t - ui.state.view_start_sec).abs() < 1e-6, "seek {t}");
+        let _ = run_frame_at(
+            &ctx,
+            &mut ui,
+            &snap,
+            rect,
+            vec![primary(left, false)],
+            Some(1.3),
+        );
+
+        // A primary drag starting on the note canvas does not seek.
+        let canvas = ui.state.last_canvas_rect;
+        let c_start = egui::pos2(canvas.left() + 0.2 * canvas.width(), canvas.center().y);
+        let c_end = egui::pos2(canvas.left() + 0.4 * canvas.width(), canvas.center().y);
+        let _ = run_frame_at(
+            &ctx,
+            &mut ui,
+            &snap,
+            rect,
+            vec![egui::Event::PointerMoved(c_start), primary(c_start, true)],
+            Some(2.0),
+        );
+        let act = run_frame_at(
+            &ctx,
+            &mut ui,
+            &snap,
+            rect,
+            vec![egui::Event::PointerMoved(c_end)],
+            Some(2.1),
+        );
+        assert!(act.seek_to_sec.is_none(), "canvas drag must not seek");
+    }
+
+    #[test]
+    fn reset_seek_button_emits_zero_and_scrolls_to_start() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = VisualizerSnapshot {
+            now_sec: 25.0,
+            ..note_snapshot(&[])
+        };
+
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        ui.state.auto_focus = false;
+        ui.state.follow_live = false;
+        ui.state.view_start_sec = 15.0;
+        ui.state.view_span_sec = 10.0;
+        let _ = run_frame_at(&ctx, &mut ui, &snap, rect, vec![], Some(0.1));
+        assert_eq!(ui.state.view_start_sec, 15.0);
+
+        let reset = ui.state.last_reset_seek_rect;
+        assert!(
+            reset.width() > 0.0 && reset.height() > 0.0,
+            "|< button must be drawn in the ruler gutter: {reset:?}"
+        );
+        let ruler = ui.state.last_ruler_rect;
+        assert!(
+            ruler.left() - reset.right() >= 1.0
+                && reset.top() - ruler.top() >= 1.0
+                && ruler.bottom() - reset.bottom() >= 1.0,
+            "|< button must keep a margin inside the gutter corner: reset={reset:?} ruler={ruler:?}"
+        );
+
+        let act = click_at(&ctx, &mut ui, &snap, rect, reset.center());
+        assert_eq!(act.seek_to_sec, Some(0.0));
+        assert_eq!(ui.state.view_start_sec, 0.0);
+    }
+
+    #[test]
+    fn offscreen_indicator_renders_and_click_jumps_to_note() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let notes = [NoteInfo {
+            midi: 84,
+            name: "C",
+            octave: 6,
+            cents: 0.0,
+        }];
+        let snap = VisualizerSnapshot {
+            active_note: Some(notes[0]),
+            active_notes: &notes,
+            ..note_snapshot(&[])
+        };
+
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        ui.state.auto_focus = false;
+        ui.state.follow_live = false;
+        ui.state.manual_view = true;
+        ui.state.view = (48.0, 72.0);
+        ui.state.view_span_sec = 10.0;
+        ui.state.view_start_sec = 0.0;
+        let _ = run_frame_at(&ctx, &mut ui, &snap, rect, vec![], Some(0.1));
+
+        let above = ui.state.last_offscreen_rects.above;
+        assert!(
+            above.width() > 0.0 && above.height() > 0.0,
+            "C6 badge must render above the C3..C5 view: {above:?}"
+        );
+        assert!(ui.state.last_canvas_rect.contains_rect(above));
+        assert!(84.0 > ui.state.view.1);
+
+        let act = click_at(&ctx, &mut ui, &snap, rect, above.center());
+        assert!(act.audition_note.is_none(), "badge click must not audition");
+        assert!(
+            ui.state.view.0 <= 84.0 && ui.state.view.1 >= 84.0,
+            "click must reveal C6: {:?}",
+            ui.state.view
+        );
+    }
+
+    #[test]
+    fn auto_focus_top_bar_button_toggles_and_manual_scroll_disables_it() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = note_snapshot(&[]);
+
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        assert!(ui.auto_focus());
+        let af = ui.last_menu_rects.auto_focus;
+        assert!(
+            af.width() > 0.0 && af.height() > 0.0,
+            "Auto-Focus toggle must be in the top bar: {af:?}"
+        );
+
+        // Plain wheel over the canvas is manual navigation -> Auto-Focus off.
+        let pos = ui.state.last_canvas_rect.center();
+        for i in 0..3 {
+            let _ = run_frame_at_mods(
+                &ctx,
+                &mut ui,
+                &snap,
+                rect,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, -1.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                Some(0.1 + i as f64 / 60.0),
+                egui::Modifiers::NONE,
+            );
+        }
+        assert!(!ui.auto_focus(), "manual scroll must disable Auto-Focus");
+
+        // Toggling it back on re-engages live follow and auto-framing.
+        ui.state.manual_view = true;
+        ui.state.follow_live = false;
+        let act = click_at(&ctx, &mut ui, &snap, rect, af.center());
+        assert_eq!(act, UiActions::default(), "toggle is UI-local");
+        assert!(ui.auto_focus());
+        assert!(!ui.state.manual_view);
+        assert!(ui.state.follow_live);
     }
 }
