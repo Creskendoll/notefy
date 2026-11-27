@@ -17,6 +17,15 @@ flowchart TD
     P2F["p2-fixes<br/>(Checkpoint 2 hardening + tag)"]
     P3A["p3a-host-parameters<br/>(Agent 1: NotefyParams + settings panel)"]
     P3B["p3b-docs-and-packaging<br/>(Agent 2: README + CI)"]
+    P4A["p4a-permanent-history<br/>(Agent 1: notefy-dsp/history.rs)"]
+    P4B["p4b-timeline-navigation<br/>(Agent 2: notefy-ui FL navigation)"]
+    P4C["p4c-transport-sync<br/>(Sync Checkpoint 4: Host transport sync)"]
+    P5A["p5a-midi-export<br/>(Agent 1: notefy-dsp/midi.rs)"]
+    P5B["p5b-drag-drop-export-ui<br/>(Agent 2: notefy-ui drop + HUD)"]
+    P5C["p5c-clip-import-and-midi-io<br/>(Sync Checkpoint 5: symphonia + rfd)"]
+    P6A["p6a-note-click-ui<br/>(Agent 1: notefy-ui click hit-test)"]
+    P6B["p6b-audition-ring-and-mixer<br/>(Agent 2: audition.rs + lib.rs)"]
+    P6C["p6c-audition-wiring<br/>(Sync Checkpoint 6: End-to-end playback)"]
 
     P0 --> P1A
     P0 --> P1B
@@ -27,6 +36,20 @@ flowchart TD
     P2 --> P2F
     P2F --> P3A
     P2F --> P3B
+    P3A --> P4A
+    P3A --> P4B
+    P3B --> P4A
+    P3B --> P4B
+    P4A --> P4C
+    P4B --> P4C
+    P4C --> P5A
+    P4C --> P5B
+    P5A --> P5C
+    P5B --> P5C
+    P5C --> P6A
+    P5C --> P6B
+    P6A --> P6C
+    P6B --> P6C
 ```
 
 ## Phase & File Ownership Matrix
@@ -43,6 +66,15 @@ All paths are relative to the repo root (crates live under `crates/`).
 | **2 (Sync fixes)** | `p2-fixes` | `p2` | `crates/notefy-plugin/src/{lib,pipeline}.rs`, `crates/notefy-plugin/Cargo.toml` (dev-dep only), `crates/notefy-ui/src/lib.rs` (tests only), `scripts/check-isolation.ps1` (new), `docs/manual-testing.md`, OpenSpec docs; no DSP/UI behaviour change | All gates + `assert_no_alloc` proof + FL Studio sign-off; tags `checkpoint-2` |
 | **3 (Parallel x2)** | `p3a-host-parameters` | `p2-fixes` (tag `checkpoint-2`) | `crates/notefy-plugin/src/{params,settings,lib,editor}.rs` | `.flp` save/reload + resize persistence (user machine) |
 | **3 (Parallel x2)** | `p3b-docs-and-packaging` | `p2-fixes` (tag `checkpoint-2`) | `README.md`, `.github/workflows/ci.yml` (**no Rust source changes**) | CI green on Windows (primary) + Linux/macOS; every README command verified |
+| **4 (Parallel x2)** | `p4a-permanent-history` | `p3a`, `p3b` | `crates/notefy-dsp/src/history.rs` | `cargo test -p notefy-dsp` (no time pruning, >512 events retained) |
+| **4 (Parallel x2)** | `p4b-timeline-navigation` | `p3a`, `p3b` | `crates/notefy-ui/src/{lib,timeline,hud,theme}.rs`, `crates/notefy-ui/examples/preview.rs` | `cargo test -p notefy-ui` + FL Studio navigation shortcuts in preview |
+| **4 (Sync)** | `p4c-transport-sync` | `p4a`, `p4b` | `crates/notefy-plugin/src/{lib,pipeline,params,settings,editor}.rs` | Workspace checks + FL Studio Play/Pause sync & permanent board (`[USER]`) |
+| **5 (Parallel x2)** | `p5a-midi-export` | `p4c` | `crates/notefy-dsp/src/{midi,lib}.rs`, `crates/notefy-dsp/tests/midi.rs` | `cargo test -p notefy-dsp` (valid SMF Format 0 bytes) |
+| **5 (Parallel x2)** | `p5b-drag-drop-export-ui` | `p4c` | `crates/notefy-ui/src/{lib,hud,timeline,theme}.rs` | `cargo test -p notefy-ui` (drop overlay + Open/MIDI buttons) |
+| **5 (Sync)** | `p5c-clip-import-and-midi-io` | `p5a`, `p5b` | `Cargo.{toml,lock}`, `crates/notefy-plugin/{Cargo.toml,src/{clip,pipeline,editor}.rs}` | Workspace checks + isolation + drop audio & export `.mid` (`[USER]`) |
+| **6 (Parallel x2)** | `p6a-note-click-ui` | `p5c` | `crates/notefy-ui/src/{lib,timeline}.rs` | `cargo test -p notefy-ui` (note hit-testing & `audition_note`) |
+| **6 (Parallel x2)** | `p6b-audition-ring-and-mixer` | `p5c` | `crates/notefy-plugin/src/{audition,lib}.rs` | `cargo test -p notefy-plugin` + `assert_no_alloc` |
+| **6 (Sync)** | `p6c-audition-wiring` | `p6a`, `p6b` | `crates/notefy-plugin/src/{pipeline,editor}.rs` | Workspace checks + audible note click playback in standalone/FL Studio (`[USER]`) |
 
 ## Parallel Execution Protocol (how agents avoid colliding)
 
