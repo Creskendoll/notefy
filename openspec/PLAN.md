@@ -26,6 +26,9 @@ flowchart TD
     P6A["p6a-note-click-ui<br/>(Agent 1: notefy-ui click hit-test)"]
     P6B["p6b-audition-ring-and-mixer<br/>(Agent 2: audition.rs + lib.rs)"]
     P6C["p6c-audition-wiring<br/>(Sync Checkpoint 6: End-to-end playback)"]
+    P7A["p7a-hud-menus-and-seekbar-ui<br/>(Agent 1: notefy-ui menus, meter, seek bar)"]
+    P7B["p7b-params-and-history-punchin<br/>(Agent 2: history.rs + params/settings)"]
+    P7C["p7c-seek-recording-and-mute-wiring<br/>(Sync Checkpoint 7: Seek record + mute persistence)"]
 
     P0 --> P1A
     P0 --> P1B
@@ -50,6 +53,10 @@ flowchart TD
     P5C --> P6B
     P6A --> P6C
     P6B --> P6C
+    P6C --> P7A
+    P6C --> P7B
+    P7A --> P7C
+    P7B --> P7C
 ```
 
 ## Phase & File Ownership Matrix
@@ -75,6 +82,9 @@ All paths are relative to the repo root (crates live under `crates/`).
 | **6 (Parallel x2)** | `p6a-note-click-ui` | `p5c` | `crates/notefy-ui/src/{lib,timeline}.rs` | `cargo test -p notefy-ui` (note hit-testing & `audition_note`) |
 | **6 (Parallel x2)** | `p6b-audition-ring-and-mixer` | `p5c` | `crates/notefy-plugin/src/{audition,lib}.rs` | `cargo test -p notefy-plugin` + `assert_no_alloc` |
 | **6 (Sync)** | `p6c-audition-wiring` | `p6a`, `p6b` | `crates/notefy-plugin/src/{pipeline,editor}.rs` | Workspace checks + audible note click playback in standalone/FL Studio (`[USER]`) |
+| **7 (Parallel x2)** | `p7a-hud-menus-and-seekbar-ui` | `p6c` | `crates/notefy-ui/src/{lib,hud,timeline,theme}.rs`, `crates/notefy-ui/examples/preview.rs` | `cargo test -p notefy-ui` (File menu, opt-in conf meter, seek bar, no Freeze/Live, tooltip cleanup) |
+| **7 (Parallel x2)** | `p7b-params-and-history-punchin` | `p6c` | `crates/notefy-dsp/src/history.rs`, `crates/notefy-plugin/src/{params,settings}.rs` (+ test call sites in `lib.rs`) | `cargo test -p notefy-dsp -p notefy-plugin` (`truncate_from`, `show_confidence`, `sync_transport` default true, no `window_sec`) |
+| **7 (Sync)** | `p7c-seek-recording-and-mute-wiring` | `p7a`, `p7b` | `crates/notefy-plugin/src/{lib,pipeline,editor}.rs`, `crates/notefy-ui/src/lib.rs` (shim cleanup) | Workspace checks + FL Studio seek-bar punch-in, left-anchored record & mute persistence (`[USER]`) |
 
 ## Parallel Execution Protocol (how agents avoid colliding)
 
