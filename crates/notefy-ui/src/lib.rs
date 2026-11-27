@@ -9,6 +9,15 @@ pub mod hud;
 pub mod theme;
 pub mod timeline;
 
+/// Progress of an audio file being decoded/analyzed in the background.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadingProgress {
+    /// Display name of the file (e.g. `"piano.wav"`).
+    pub label: String,
+    /// `None` while decoding; `Some(0.0..=1.0)` during note analysis.
+    pub progress: Option<f32>,
+}
+
 /// Everything the visualizer needs for one frame.
 pub struct VisualizerSnapshot<'a> {
     /// Latest frame, `Some` only if `is_voiced`.
@@ -27,6 +36,8 @@ pub struct VisualizerSnapshot<'a> {
     pub window_sec: f32,
     /// Host transport sync (`sync_transport` parameter).
     pub follow_host: bool,
+    /// Present while an opened or dragged-in audio file is being processed.
+    pub loading: Option<LoadingProgress>,
 }
 
 /// An audio file dropped onto the window; the host decodes it.
@@ -61,6 +72,8 @@ pub struct UiActions {
     pub clear_history: bool,
     pub toggle_accidental_style: bool,
     pub export_midi: bool,
+    /// Copy the board's notes to the clipboard as MIDI (host writes a temp `.mid`).
+    pub copy_midi: bool,
     pub open_audio: bool,
     pub dropped_audio: Option<DroppedAudio>,
     /// Note block clicked on the timeline; the host auditions it.
@@ -130,8 +143,13 @@ struct MenuRects {
     file: egui::Rect,
     open: egui::Rect,
     export: egui::Rect,
+    copy_midi: egui::Rect,
     auto_focus: egui::Rect,
     follow_host: egui::Rect,
+    clear: egui::Rect,
+    accidental: egui::Rect,
+    loading_bar: egui::Rect,
+    loading_fill: egui::Rect,
 }
 
 impl MenuRects {
@@ -139,8 +157,13 @@ impl MenuRects {
         file: egui::Rect::NOTHING,
         open: egui::Rect::NOTHING,
         export: egui::Rect::NOTHING,
+        copy_midi: egui::Rect::NOTHING,
         auto_focus: egui::Rect::NOTHING,
         follow_host: egui::Rect::NOTHING,
+        clear: egui::Rect::NOTHING,
+        accidental: egui::Rect::NOTHING,
+        loading_bar: egui::Rect::NOTHING,
+        loading_fill: egui::Rect::NOTHING,
     };
 }
 
@@ -184,16 +207,12 @@ impl NotefyUi {
             let _ = menu_rects;
 
             #[cfg(not(test))]
-            let hud_actions = hud::show(ui, snapshot, self.state.show_confidence_meter);
+            hud::show(ui, snapshot, self.state.show_confidence_meter);
             #[cfg(test)]
-            let hud_actions = {
-                let out = hud::show_with_rects(ui, snapshot, self.state.show_confidence_meter);
-                self.last_hud_rects = out.rects;
-                out.actions
-            };
-            // Keep the menu actions already emitted this frame.
-            actions.clear_history |= hud_actions.clear_history;
-            actions.toggle_accidental_style |= hud_actions.toggle_accidental_style;
+            {
+                self.last_hud_rects =
+                    hud::show_with_rects(ui, snapshot, self.state.show_confidence_meter);
+            }
 
             // 1 px separator between HUD and timeline
             let avail_w = ui.available_width();
@@ -264,9 +283,13 @@ fn draw_menu_bar(
         .rect_filled(bar_rect, egui::CornerRadius::ZERO, theme::PANEL_BG);
 
     ui.scope_builder(
-        egui::UiBuilder::new().max_rect(bar_rect.shrink2(egui::vec2(6.0, 0.0))),
+        egui::UiBuilder::new().max_rect(bar_rect.shrink2(egui::vec2(10.0, 0.0))),
         |ui| {
             egui::menu::bar(ui, |ui| {
+                // `menu::bar` zeroes button padding; restore a roomier top-bar look.
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+
                 let file = ui.menu_button("File", |ui| {
                     let open = ui.button("Open Audio...");
                     rects.open = open.rect;
@@ -283,13 +306,22 @@ fn draw_menu_bar(
                         actions.export_midi = true;
                         ui.close_menu();
                     }
+                    let copy = ui.add_enabled(
+                        !snapshot.events.is_empty(),
+                        egui::Button::new("Copy MIDI"),
+                    );
+                    rects.copy_midi = copy.rect;
+                    if copy.clicked() {
+                        actions.copy_midi = true;
+                        ui.close_menu();
+                    }
                 });
                 rects.file = file.response.rect;
 
                 let fh = ui
                     .selectable_label(snapshot.follow_host, "Follow Host")
                     .on_hover_text(
-                        "Sync recording with DAW transport; when off, auto-records on note input and stops after 5s of silence",
+                        "Sync recording with DAW transport; when off, auto-records on note input and stops after the configured silence timeout",
                     );
                 rects.follow_host = fh.rect;
                 if fh.clicked() {
@@ -310,6 +342,78 @@ fn draw_menu_bar(
                         state.follow_live = true;
                     }
                 }
+
+                let clear = ui
+                    .button("Clear")
+                    .on_hover_text("Erase all detected notes and unload the current clip");
+                rects.clear = clear.rect;
+                if clear.clicked() {
+                    actions.clear_history = true;
+                }
+
+                let acc_label = match snapshot.accidental_style {
+                    AccidentalStyle::Sharps => "#",
+                    AccidentalStyle::Flats => "b",
+                };
+                let acc = ui
+                    .button(egui::RichText::new(acc_label).strong())
+                    .on_hover_text("Toggle sharps / flats");
+                rects.accidental = acc.rect;
+                if acc.clicked() {
+                    actions.toggle_accidental_style = true;
+                }
+
+                let Some(loading) = &snapshot.loading else {
+                    return;
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let p = loading.progress.map_or(0.0, |raw| {
+                        if raw.is_finite() {
+                            raw.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    });
+                    if loading.progress.is_some() {
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(64.0, 6.0), egui::Sense::hover());
+                        let fill_rect = egui::Rect::from_min_size(
+                            bar_rect.min,
+                            egui::vec2(bar_rect.width() * p, bar_rect.height()),
+                        );
+                        let painter = ui.painter();
+                        painter.rect_filled(bar_rect, egui::CornerRadius::same(2), theme::BG);
+                        if p > 0.0 {
+                            painter.rect_filled(fill_rect, egui::CornerRadius::same(2), theme::ACCENT);
+                        }
+                        painter.rect_stroke(
+                            bar_rect,
+                            egui::CornerRadius::same(2),
+                            egui::Stroke::new(1.0_f32, theme::GRID),
+                            egui::StrokeKind::Inside,
+                        );
+                        rects.loading_bar = bar_rect;
+                        rects.loading_fill = fill_rect;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {:.0}%",
+                                loading.label,
+                                p * 100.0
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!("Loading {}...", loading.label))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                    ui.add(egui::Spinner::new().size(12.0));
+                });
             });
         },
     );
@@ -493,6 +597,7 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
             follow_host: true,
+            loading: None,
         }
     }
 
@@ -521,6 +626,7 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
             follow_host: true,
+            loading: None,
         };
 
         let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
@@ -607,6 +713,7 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
             follow_host: true,
+            loading: None,
         };
 
         let wheel = |delta_y: f32| {
@@ -715,8 +822,8 @@ mod tests {
 
         let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
 
-        // Click Clear
-        let clear_pos = ui.last_hud_rects.clear.center();
+        // Click Clear (top bar)
+        let clear_pos = ui.last_menu_rects.clear.center();
         let act = click_at(&ctx, &mut ui, &snap, rect, clear_pos);
         assert!(act.clear_history);
         assert!(!act.toggle_accidental_style);
@@ -725,8 +832,8 @@ mod tests {
         let next = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
         assert_eq!(next, UiActions::default());
 
-        // Click #/b
-        let acc_pos = ui.last_hud_rects.accidental.center();
+        // Click #/b (top bar)
+        let acc_pos = ui.last_menu_rects.accidental.center();
         let act = click_at(&ctx, &mut ui, &snap, rect, acc_pos);
         assert!(!act.clear_history);
         assert!(act.toggle_accidental_style);
@@ -796,6 +903,65 @@ mod tests {
         assert!(!next.toggle_follow_host, "toggle is a one-frame pulse");
     }
 
+    #[test]
+    fn loading_indicator_renders_determinate_bar_and_clamps_hostile_values() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui_state = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let menu_bar =
+            egui::Rect::from_min_size(rect.min, egui::vec2(900.0, theme::MENU_BAR_HEIGHT));
+
+        let frame = |ui_state: &mut NotefyUi, label: &str, progress: Option<f32>| {
+            let snap = VisualizerSnapshot {
+                loading: Some(LoadingProgress {
+                    label: label.to_owned(),
+                    progress,
+                }),
+                ..base_snapshot(5.0)
+            };
+            let _ = run_frame(&ctx, ui_state, &snap, rect, vec![]);
+            ui_state.last_menu_rects
+        };
+
+        let rects = frame(&mut ui_state, "piano.wav", Some(0.5));
+        let bar = rects.loading_bar;
+        assert!(bar.width() >= 48.0, "bar too narrow: {}", bar.width());
+        assert!(bar.height() >= 4.0, "bar too thin: {}", bar.height());
+        assert!(
+            bar.top() >= menu_bar.top()
+                && bar.bottom() <= menu_bar.bottom()
+                && bar.left() >= menu_bar.left()
+                && bar.right() <= menu_bar.right(),
+            "bar {bar:?} must sit inside the menu bar {menu_bar:?}"
+        );
+        assert!(
+            (rects.loading_fill.width() - bar.width() * 0.5).abs() <= 1.0,
+            "fill {} must be half of {}",
+            rects.loading_fill.width(),
+            bar.width()
+        );
+
+        for (progress, expected) in [(f32::NAN, 0.0), (-0.5, 0.0), (2.5, 1.0)] {
+            let rects = frame(&mut ui_state, "hostile.wav", Some(progress));
+            assert!(
+                (rects.loading_fill.width() - rects.loading_bar.width() * expected).abs() <= 1.0,
+                "progress {progress} must clamp fill to {expected} of the bar"
+            );
+        }
+
+        // Indeterminate decoding: spinner and label only.
+        assert_eq!(
+            frame(&mut ui_state, "song.mp3", None).loading_bar,
+            egui::Rect::NOTHING
+        );
+
+        // No loading: nothing painted.
+        let snap = base_snapshot(5.0);
+        let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        assert_eq!(ui_state.last_menu_rects.loading_bar, egui::Rect::NOTHING);
+    }
+
     /// Click the `File` button and return the open submenu's item rects.
     fn open_file_menu(
         ctx: &egui::Context,
@@ -848,8 +1014,12 @@ mod tests {
         let empty = base_snapshot(5.0);
         let menu = open_file_menu(&ctx, &mut ui_state, &empty, rect);
         assert!(menu.export.width() > 0.0, "Export MIDI... item must exist");
+        assert!(menu.copy_midi.width() > 0.0, "Copy MIDI item must exist");
         let act = click_at(&ctx, &mut ui_state, &empty, rect, menu.export.center());
         assert!(!act.export_midi);
+        let menu = open_file_menu(&ctx, &mut ui_state, &empty, rect);
+        let act = click_at(&ctx, &mut ui_state, &empty, rect, menu.copy_midi.center());
+        assert!(!act.copy_midi, "Copy MIDI is disabled with no notes");
 
         // One event: the same item emits `export_midi`.
         let events = [NoteEvent {
@@ -876,9 +1046,49 @@ mod tests {
         assert!(act.export_midi);
         assert!(!act.open_audio);
 
+        // Copy MIDI becomes clickable too.
+        let menu = open_file_menu(&ctx, &mut ui_state, &with_events, rect);
+        let act = click_at(
+            &ctx,
+            &mut ui_state,
+            &with_events,
+            rect,
+            menu.copy_midi.center(),
+        );
+        assert!(act.copy_midi);
+        assert!(!act.export_midi);
+        assert!(!act.open_audio);
+
         // One-frame pulse.
         let next = run_frame(&ctx, &mut ui_state, &with_events, rect, vec![]);
         assert!(!next.export_midi);
+        assert!(!next.copy_midi);
+    }
+
+    #[test]
+    fn clear_and_accidental_buttons_live_in_top_bar() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui_state = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = base_snapshot(5.0);
+
+        let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        let menu_bar =
+            egui::Rect::from_min_size(rect.min, egui::vec2(900.0, theme::MENU_BAR_HEIGHT));
+        let rects = ui_state.last_menu_rects;
+        assert!(rects.clear.width() > 0.0, "Clear button must exist");
+        assert!(rects.accidental.width() > 0.0, "#/b button must exist");
+        assert!(menu_bar.contains_rect(rects.clear));
+        assert!(menu_bar.contains_rect(rects.accidental));
+        assert!(
+            rects.clear.left() >= rects.auto_focus.right(),
+            "top buttons must not overlap"
+        );
+        assert!(
+            rects.accidental.left() >= rects.clear.right(),
+            "top buttons must not overlap"
+        );
     }
 
     #[test]
@@ -947,8 +1157,6 @@ mod tests {
                 r.conf_bar.top() > hud.center().y,
                 "meter must sit below the tuning track"
             );
-            assert!(!r.conf_bar.intersects(r.clear));
-            assert!(!r.conf_bar.intersects(r.accidental));
             assert_eq!(r.conf_fill.min, r.conf_bar.min);
             assert!((r.conf_fill.height() - r.conf_bar.height()).abs() < 1e-4);
             assert!(
@@ -996,6 +1204,7 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
             follow_host: true,
+            loading: None,
         }
     }
 
@@ -1235,34 +1444,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hud_fits_at_480px_min_width() {
-        let ctx = egui::Context::default();
-        apply_theme(&ctx);
-        let mut ui_state = NotefyUi::new();
-        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 300.0));
-        let snap = base_snapshot(5.0);
-
-        let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
-        let hud = egui::Rect::from_min_size(
-            egui::Pos2::new(0.0, theme::MENU_BAR_HEIGHT),
-            egui::vec2(480.0, theme::HUD_HEIGHT),
-        );
-        let r = ui_state.last_hud_rects;
-        for (name, btn) in [("clear", r.clear), ("accidental", r.accidental)] {
-            assert!(
-                btn.width() > 0.0 && btn.height() > 0.0,
-                "{name} button has no size: {btn:?}"
-            );
-            assert!(
-                hud.contains_rect(btn),
-                "{name} button {btn:?} overflows the {hud:?} HUD band"
-            );
-        }
-        // Right-to-left row must not overlap itself.
-        assert!(r.clear.right() <= r.accidental.left() + 0.5);
-    }
-
     const CHORD: [NoteInfo; 3] = [
         NoteInfo {
             midi: 60,
@@ -1311,8 +1492,6 @@ mod tests {
             hud.contains_rect(pills),
             "pills {pills:?} clipped by {hud:?}"
         );
-        assert!(!pills.intersects(ui.last_hud_rects.clear));
-        assert!(!pills.intersects(ui.last_hud_rects.accidental));
     }
 
     #[test]
@@ -1360,6 +1539,7 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 0.0,
             follow_host: true,
+            loading: None,
         };
         let _ = run_frame(&ctx, &mut ui, &empty, zero_rect, vec![]);
         let _ = run_frame(&ctx, &mut ui, &empty, normal_rect, vec![]);
@@ -1415,6 +1595,7 @@ mod tests {
             accidental_style: AccidentalStyle::Flats,
             window_sec: -10.0,
             follow_host: true,
+            loading: None,
         };
         let _ = run_frame(&ctx, &mut ui, &hostile, normal_rect, vec![]);
 
@@ -1442,6 +1623,7 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
             follow_host: true,
+            loading: None,
         };
         let t0 = Instant::now();
         let _ = run_frame(&ctx, &mut ui, &huge_snap, normal_rect, vec![]);

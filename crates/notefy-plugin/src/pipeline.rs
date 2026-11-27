@@ -3,7 +3,7 @@
 use notefy_dsp::history::NoteHistory;
 use notefy_dsp::tracker::{NoteTracker, TrackerConfig};
 use notefy_dsp::{AccidentalStyle, NoteEvent, NoteInfo, PitchEstimate, PitchFrame};
-use notefy_ui::{UiActions, VisualizerSnapshot};
+use notefy_ui::{LoadingProgress, UiActions, VisualizerSnapshot};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -96,7 +96,10 @@ pub struct UiPipeline {
     pending_punch_in: bool,
     /// Clip loaded via drop/`Open`; live frames are ignored while this is `Some`.
     loaded_clip: Option<LoadedClip>,
-    /// Mirrors `params.sync_transport`: when false, auto-record on note and auto-stop after 5s silence.
+    /// Active background clip loading indicator; live frames are ignored while `Some`.
+    loading: Option<LoadingProgress>,
+    /// Mirrors `params.sync_transport`: when false, auto-record on note and auto-stop
+    /// after `silence_stop_sec` of silence.
     follow_host: bool,
     /// True while free-play auto-recording is actively advancing the timeline.
     auto_recording: bool,
@@ -131,6 +134,7 @@ impl UiPipeline {
             record_anchor_raw_samples: None,
             pending_punch_in: false,
             loaded_clip: None,
+            loading: None,
             follow_host: true,
             auto_recording: false,
             last_active_playhead_sec: 0.0,
@@ -172,7 +176,7 @@ impl UiPipeline {
 
         // A loaded clip replaces the live board: keep the ring drained so playback
         // cannot append to the clip's notes.
-        if self.loaded_clip.is_some() {
+        if self.loaded_clip.is_some() || self.loading.is_some() {
             while self.consumer.pop().is_ok() {}
             self.current_pitch = None;
             self.active_notes.clear();
@@ -270,6 +274,7 @@ impl UiPipeline {
             accidental_style: self.config.accidental_style,
             window_sec: self.window_sec,
             follow_host: self.follow_host,
+            loading: self.loading.clone(),
         }
     }
 
@@ -298,6 +303,65 @@ impl UiPipeline {
 
     pub fn follow_host(&self) -> bool {
         self.follow_host
+    }
+
+    /// Begin progressive loading of a new audio clip: clears the board and sets indeterminate loading.
+    pub fn begin_clip_load(&mut self, name: String) {
+        while self.consumer.pop().is_ok() {}
+        self.history.reset();
+        self.tracker.reset();
+        self.current_pitch = None;
+        self.active_notes.clear();
+        self.loaded_clip = None;
+        self.playhead_sec = 0.0;
+        self.record_anchor_raw_samples = None;
+        self.pending_punch_in = false;
+        self.auto_recording = false;
+        self.silence_since_sec = None;
+        self.loading = Some(LoadingProgress {
+            label: name,
+            progress: None,
+        });
+    }
+
+    /// Replace the board with the latest partial analysis so notes draw gradually.
+    pub fn apply_clip_progress(
+        &mut self,
+        progress: f32,
+        events: Vec<NoteEvent>,
+        analyzed_sec: f64,
+    ) {
+        let clamped = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(loading) = &mut self.loading {
+            loading.progress = Some(clamped);
+        }
+        self.history.reset();
+        for ev in events {
+            let is_active = ev.is_active;
+            let end_sec = ev.end_sec;
+            self.history.begin_event(ev);
+            if !is_active {
+                self.history.close_active(end_sec);
+            }
+        }
+        if analyzed_sec.is_finite() {
+            self.playhead_sec = analyzed_sec.max(0.0);
+        }
+    }
+
+    /// Finalize clip loading: install the completed events and `LoadedClip`, clear loading.
+    pub fn finish_clip_load(&mut self, analyzed: AnalyzedClip) {
+        self.loading = None;
+        self.load_analyzed_clip(analyzed);
+    }
+
+    /// Abort/fail clip loading and clear the loading indicator.
+    pub fn fail_clip_load(&mut self) {
+        self.loading = None;
     }
 
     /// Seconds of continuous silence before free-play auto-stops.
@@ -411,6 +475,7 @@ impl UiPipeline {
             self.tracker.reset();
             self.active_notes.clear();
             self.clear_clip();
+            self.loading = None;
             self.playhead_sec = 0.0;
             self.record_anchor_raw_samples = None;
             self.pending_punch_in = false;
@@ -1057,6 +1122,103 @@ mod tests {
         });
         assert!(pipe.loaded_clip().is_none());
         assert!(pipe.snapshot().events.is_empty());
+    }
+
+    #[test]
+    fn progressive_clip_load_updates_events_and_ignores_live_frames() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let t0 = Instant::now();
+
+        pipe.begin_clip_load("test.wav".to_owned());
+        assert_eq!(pipe.snapshot().loading.unwrap().label, "test.wav");
+
+        // Live frames are drained, not recorded, while the clip loads.
+        push_note(&mut prod, 60, 1, 20);
+        pipe.pump_at(&shared, t0);
+        {
+            let snap = pipe.snapshot();
+            assert!(snap.events.is_empty());
+            assert!(snap.current_pitch.is_none());
+            assert_eq!(snap.loading.unwrap().progress, None);
+        }
+
+        let ev = |id, midi, start_sec, end_sec| NoteEvent {
+            id,
+            midi,
+            start_sec,
+            end_sec,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: false,
+        };
+        let ev1 = ev(1, 60, 0.0, 0.5);
+        let ev2 = ev(2, 64, 1.0, 1.5);
+
+        pipe.apply_clip_progress(0.25, vec![ev1], 0.5);
+        {
+            let snap = pipe.snapshot();
+            assert_eq!(snap.events.len(), 1);
+            assert_eq!(snap.events[0].midi, 60);
+            assert_eq!(snap.loading.as_ref().unwrap().progress, Some(0.25));
+            assert_eq!(snap.now_sec, 0.5);
+        }
+
+        pipe.apply_clip_progress(0.75, vec![ev1, ev2], 1.5);
+        {
+            let snap = pipe.snapshot();
+            assert_eq!(snap.events.len(), 2);
+            assert_eq!(snap.events[1].midi, 64);
+            assert_eq!(snap.loading.as_ref().unwrap().progress, Some(0.75));
+            assert_eq!(snap.now_sec, 1.5);
+        }
+
+        pipe.apply_clip_progress(f32::NAN, vec![ev1], 0.5);
+        assert_eq!(pipe.snapshot().loading.unwrap().progress, Some(0.0));
+
+        pipe.finish_clip_load(analyzed_a4_clip());
+        {
+            let snap = pipe.snapshot();
+            assert!(snap.loading.is_none());
+            assert_eq!(snap.events.len(), 1);
+            assert_eq!(snap.events[0].midi, 69);
+            assert_eq!(snap.now_sec, 0.0, "finished clip restarts at 0 s");
+        }
+        assert_eq!(
+            pipe.loaded_clip().map(|c| c.name.as_str()),
+            Some("clip.wav")
+        );
+    }
+
+    #[test]
+    fn clear_history_cancels_loading_state() {
+        let (_prod, _shared, mut pipe) = make_pipeline();
+
+        pipe.begin_clip_load("test.wav".to_owned());
+        pipe.apply_clip_progress(
+            0.5,
+            vec![NoteEvent {
+                id: 1,
+                midi: 60,
+                start_sec: 0.0,
+                end_sec: 0.5,
+                avg_cents: 0.0,
+                confidence: 0.9,
+                is_active: false,
+            }],
+            0.5,
+        );
+        assert!(pipe.snapshot().loading.is_some());
+        assert_eq!(pipe.snapshot().events.len(), 1);
+
+        pipe.apply_actions(UiActions {
+            clear_history: true,
+            ..Default::default()
+        });
+
+        let snap = pipe.snapshot();
+        assert!(snap.loading.is_none());
+        assert!(snap.events.is_empty());
+        assert_eq!(snap.now_sec, 0.0);
     }
 
     #[test]

@@ -325,6 +325,133 @@ pub fn export_midi_to_path(
     std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
+/// Copy `events` to the clipboard as a Standard MIDI File, so a DAW can paste it.
+#[cfg(windows)]
+pub fn copy_midi_to_clipboard(events: &[NoteEvent], tempo_bpm: f64) -> Result<(), String> {
+    win_clipboard::set_midi(&notefy_dsp::midi::events_to_midi_bytes(events, tempo_bpm))
+}
+
+/// MIDI clipboard support is Windows-only (the registered `Standard MIDI File` format).
+#[cfg(not(windows))]
+pub fn copy_midi_to_clipboard(_events: &[NoteEvent], _tempo_bpm: f64) -> Result<(), String> {
+    Err("MIDI clipboard is only supported on Windows".to_owned())
+}
+
+/// Raw SMF bytes in the clipboard format DAWs read for "paste from MIDI clipboard".
+#[cfg(windows)]
+mod win_clipboard {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const GMEM_MOVEABLE: u32 = 0x0002;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClipboardFormatW(name: *const u16) -> u32;
+        fn OpenClipboard(owner: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[cfg(test)]
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClipboardData(format: u32) -> *mut c_void;
+    }
+
+    #[cfg(test)]
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalSize(mem: *mut c_void) -> usize;
+    }
+
+    fn midi_clipboard_format() -> u32 {
+        let name: Vec<u16> = "Standard MIDI File\0".encode_utf16().collect();
+        unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+    }
+
+    pub(super) fn set_midi(bytes: &[u8]) -> Result<(), String> {
+        let format = midi_clipboard_format();
+        if format == 0 {
+            return Err("could not register the Standard MIDI File clipboard format".to_owned());
+        }
+
+        let mem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
+        if mem.is_null() {
+            return Err("could not allocate the MIDI clipboard buffer".to_owned());
+        }
+        unsafe {
+            let dst = GlobalLock(mem);
+            if dst.is_null() {
+                GlobalFree(mem);
+                return Err("could not lock the MIDI clipboard buffer".to_owned());
+            }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>(), bytes.len());
+            GlobalUnlock(mem);
+        }
+
+        if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
+            unsafe { GlobalFree(mem) };
+            return Err("could not open the clipboard".to_owned());
+        }
+        // The clipboard must be closed on every path; the system owns `mem` on success.
+        let copied = unsafe {
+            let copied = EmptyClipboard() != 0 && !SetClipboardData(format, mem).is_null();
+            if !copied {
+                GlobalFree(mem);
+            }
+            CloseClipboard();
+            copied
+        };
+        if copied {
+            Ok(())
+        } else {
+            Err("could not put the MIDI data on the clipboard".to_owned())
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn get_midi() -> Result<Vec<u8>, String> {
+        let format = midi_clipboard_format();
+        if format == 0 {
+            return Err("could not register the Standard MIDI File clipboard format".to_owned());
+        }
+        if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
+            return Err("could not open the clipboard".to_owned());
+        }
+        let bytes = unsafe {
+            let mem = GetClipboardData(format);
+            let mut bytes = Vec::new();
+            if !mem.is_null() {
+                let src = GlobalLock(mem);
+                if !src.is_null() {
+                    bytes.extend_from_slice(std::slice::from_raw_parts(
+                        src.cast::<u8>(),
+                        GlobalSize(mem),
+                    ));
+                    GlobalUnlock(mem);
+                }
+            }
+            CloseClipboard();
+            bytes
+        };
+        if bytes.is_empty() {
+            Err("clipboard has no Standard MIDI File data".to_owned())
+        } else {
+            Ok(bytes)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,5 +711,29 @@ mod tests {
             .count();
         assert_eq!(note_ons, 3, "expected 3 NoteOn messages");
         assert_eq!(note_offs, 3, "expected 3 NoteOff messages");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "writes the real OS clipboard"]
+    fn copy_midi_puts_smf_bytes_on_the_clipboard() {
+        let events = [NoteEvent {
+            id: 1,
+            midi: 69,
+            start_sec: 0.0,
+            end_sec: 0.5,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: false,
+        }];
+
+        copy_midi_to_clipboard(&events, 120.0).unwrap();
+
+        let bytes = win_clipboard::get_midi().unwrap();
+        assert_eq!(&bytes[..4], b"MThd");
+        assert!(
+            bytes.windows(3).any(|w| w == [0x90, 69, 100]),
+            "clipboard SMF must contain the A4 NoteOn"
+        );
     }
 }
