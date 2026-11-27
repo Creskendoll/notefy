@@ -1531,7 +1531,13 @@ mod tests {
             reset.width() > 0.0 && reset.height() > 0.0,
             "|< button must be drawn in the ruler gutter: {reset:?}"
         );
-        assert!(ui.state.last_ruler_rect.left() >= reset.right());
+        let ruler = ui.state.last_ruler_rect;
+        assert!(
+            ruler.left() - reset.right() >= 1.0
+                && reset.top() - ruler.top() >= 1.0
+                && ruler.bottom() - reset.bottom() >= 1.0,
+            "|< button must keep a margin inside the gutter corner: reset={reset:?} ruler={ruler:?}"
+        );
 
         let act = click_at(&ctx, &mut ui, &snap, rect, reset.center());
         assert_eq!(act.seek_to_sec, Some(0.0));

@@ -1232,10 +1232,12 @@ pub(crate) fn show(
         ruler_painter.rect_filled(reset_rect, CornerRadius::ZERO, theme::PANEL_BG);
         let reset_resp = ui
             .scope_builder(
-                egui::UiBuilder::new().max_rect(reset_rect.shrink(2.0)),
+                egui::UiBuilder::new().max_rect(reset_rect.shrink(3.0)),
                 |ui| {
+                    // Tighter padding keeps the hover highlight inside the gutter corner.
+                    ui.spacing_mut().button_padding = egui::vec2(4.0, 0.0);
                     ui.add_sized(
-                        [theme::GUTTER_WIDTH - 4.0, (ruler_h - 4.0).max(12.0)],
+                        [theme::GUTTER_WIDTH - 6.0, (ruler_h - 6.0).max(12.0)],
                         egui::Button::new(egui::RichText::new("|<").monospace().size(11.0)),
                     )
                     .on_hover_text("Reset seek bar to start (0:00)")
