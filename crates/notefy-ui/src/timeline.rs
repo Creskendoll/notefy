@@ -272,6 +272,28 @@ fn reclamp_start(state: &mut NotefyViewState, render_now: f64, max_event_end_sec
     state.view_start_sec = clamp_view_start(state.view_start_sec, state.view_span_sec, total);
 }
 
+/// Apply a horizontal zoom `factor` (< 1 zooms in / fewer seconds, > 1 compresses / more seconds)
+/// around `cursor_frac_x`, dropping live-follow and clamping the start to board bounds.
+pub(crate) fn apply_horizontal_zoom(
+    state: &mut NotefyViewState,
+    factor: f32,
+    cursor_frac_x: f32,
+    render_now: f64,
+    max_event_end_sec: f64,
+) {
+    let (new_start, new_span) = zoom_horizontal_at(
+        state.view_start_sec,
+        state.view_span_sec,
+        cursor_frac_x,
+        factor,
+    );
+    state.view_span_sec = new_span;
+    state.view_start_sec = new_start;
+    // manual horizontal control drops live-follow so cursor anchoring isn't overridden
+    state.follow_live = false;
+    reclamp_start(state, render_now, max_event_end_sec);
+}
+
 /// Mouse-wheel handling. FL Studio defaults:
 /// Ctrl=horizontal zoom@cursor, Alt=vertical zoom@cursor, Shift=horizontal pan, none=vertical scroll.
 /// `scroll_y` in points; one notch ~= `theme::SCROLL_PX_PER_SEMITONE`.
@@ -297,18 +319,13 @@ pub(crate) fn apply_scroll(
         } else {
             theme::H_ZOOM_OUT_FACTOR
         };
-        let factor = base.powf(steps.abs());
-        let (new_start, new_span) = zoom_horizontal_at(
-            state.view_start_sec,
-            state.view_span_sec,
+        apply_horizontal_zoom(
+            state,
+            base.powf(steps.abs()),
             cursor_frac_x,
-            factor,
+            render_now,
+            max_event_end_sec,
         );
-        state.view_span_sec = new_span;
-        state.view_start_sec = new_start;
-        // manual horizontal control drops live-follow so cursor anchoring isn't overridden
-        state.follow_live = false;
-        reclamp_start(state, render_now, max_event_end_sec);
     } else if modifiers.alt {
         let base = if zoom_in {
             theme::H_ZOOM_IN_FACTOR
@@ -704,19 +721,43 @@ pub(crate) fn show(
     // --- FL Studio input handling ---
     let canvas_or_window_focused = !ui.ctx().wants_keyboard_input();
 
-    // Mouse wheel (only when pointer over canvas)
+    // Mouse wheel (only when pointer over canvas).
+    // egui 0.31 routes Ctrl/Cmd+wheel to its separate zoom channel (`zoom_delta`), leaving
+    // `smooth_scroll_delta` at zero, and folds Shift+wheel into the x component. Read that path
+    // directly so Ctrl compresses/zooms the timeline instead of the global UI.
     if response.hovered() {
-        let (scroll_y, modifiers) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers));
-        if scroll_y.is_finite() && scroll_y.abs() > 0.0 {
-            apply_scroll(
-                state,
-                scroll_y,
-                modifiers,
-                cursor_frac_x,
-                cursor_frac_y,
-                render_now_safe,
-                max_ev_end,
-            );
+        let (scroll, modifiers, zoom_delta) =
+            ui.input(|i| (i.smooth_scroll_delta, i.modifiers, i.zoom_delta()));
+        let zoom_mod = modifiers.ctrl || modifiers.command || modifiers.mac_cmd;
+        if zoom_mod {
+            // Playlist-style: wheel down (zoom_delta < 1) compresses (span grows); wheel up zooms in.
+            if zoom_delta.is_finite() && (zoom_delta - 1.0).abs() > 1e-4 {
+                apply_horizontal_zoom(
+                    state,
+                    1.0 / zoom_delta,
+                    cursor_frac_x,
+                    render_now_safe,
+                    max_ev_end,
+                );
+            }
+        } else {
+            // Shift+wheel arrives as horizontal scroll; plain/Alt stay on the vertical delta.
+            let scroll_y = if modifiers.shift && scroll.x.abs() > scroll.y.abs() {
+                scroll.x
+            } else {
+                scroll.y
+            };
+            if scroll_y.is_finite() && scroll_y != 0.0 {
+                apply_scroll(
+                    state,
+                    scroll_y,
+                    modifiers,
+                    cursor_frac_x,
+                    cursor_frac_y,
+                    render_now_safe,
+                    max_ev_end,
+                );
+            }
         }
     }
 

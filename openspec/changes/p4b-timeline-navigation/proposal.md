@@ -14,13 +14,14 @@ Currently the timeline renders a fixed-width `[now - window_sec, now]` window wh
 - **FL Studio default navigation shortcuts & controls:**
   - `Mouse Wheel` → vertical scroll (semitones)
   - `Shift + Mouse Wheel` → horizontal scroll (time)
-  - `Ctrl + Mouse Wheel` → horizontal zoom centered at cursor X
+  - `Ctrl + Mouse Wheel` → Playlist-style horizontal compression/zoom centered at cursor X (wheel **down** shows more seconds / narrower note blocks; wheel **up** zooms back in), read from egui's Ctrl+wheel zoom channel
   - `Alt + Mouse Wheel` → vertical zoom centered at cursor Y
   - `Middle Mouse Drag` → simultaneous 2D pan (horizontal time + vertical semitones)
   - `Ctrl + Right-Click` → zoom-to-fit all captured notes (or reset to 10 s live view if empty)
   - `Home` / `End` → jump to `0.0 s` / snap to live edge (`follow_live = true`); `Ctrl + =` / `Ctrl + -` → horizontal zoom in/out
 - **Horizontal scrollbar & Live indicator:** Add a draggable horizontal scrollbar at the bottom of the timeline and a `Live` follow toggle button in the HUD so users can see their position in the full recording and snap back to live.
 - **External freeze helper:** Add `NotefyUi::set_frozen(&mut self, frozen: bool, now_sec: f64)` so `p4c-transport-sync` can synchronize freeze/play state from DAW transport without changing `VisualizerSnapshot`.
+- **Ctrl+wheel regression coverage:** drive real egui `MouseWheel` events (Ctrl, both directions) through the timeline widget, not just the pure zoom helper; horizontal zoom must not change vertical scale, the egui global UI zoom, or the persisted timeline parameter.
 
 **Out of Scope:**
 - Guitar tab / fretboard mapping (Iteration 2).

@@ -246,6 +246,35 @@ mod tests {
         )
     }
 
+    /// Like `run_frame_at` but also sets `RawInput::modifiers` (what real backends do alongside
+    /// per-event modifiers), so Ctrl+wheel reaches egui's zoom channel and `i.modifiers`.
+    fn run_frame_at_mods(
+        ctx: &egui::Context,
+        ui_state: &mut NotefyUi,
+        snapshot: &VisualizerSnapshot<'_>,
+        screen_rect: egui::Rect,
+        events: Vec<egui::Event>,
+        time: Option<f64>,
+        modifiers: egui::Modifiers,
+    ) -> UiActions {
+        let mut actions = UiActions::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            time,
+            events,
+            modifiers,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    actions = ui_state.show(ui, snapshot);
+                });
+        });
+        actions
+    }
+
     fn base_snapshot(now_sec: f64) -> VisualizerSnapshot<'static> {
         VisualizerSnapshot {
             current_pitch: Some(PitchEstimate {
@@ -437,6 +466,132 @@ mod tests {
         let snap = base_snapshot(60.0);
         let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
         assert_eq!(ui.last_render_now, 60.0);
+    }
+
+    // Regression: real egui 0.31 Ctrl+wheel goes through the zoom channel (`zoom_delta`), not
+    // `smooth_scroll_delta`. Drive actual MouseWheel events through the widget in both directions.
+    #[test]
+    fn ctrl_wheel_compresses_and_zooms_horizontal_timeline() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        // Near the canvas right edge -> cursor-anchoring keeps the live edge ~fixed.
+        let pos = egui::pos2(890.0, 300.0);
+        let events = [NoteEvent {
+            id: 1,
+            midi: 60,
+            start_sec: 85.0,
+            end_sec: 95.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: true,
+        }];
+        let snapshot = VisualizerSnapshot {
+            current_pitch: None,
+            active_note: None,
+            events: &events,
+            now_sec: 100.0,
+            sample_rate: 48_000.0,
+            accidental_style: AccidentalStyle::Sharps,
+            window_sec: 10.0,
+        };
+
+        let wheel = |delta_y: f32| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, delta_y),
+                    modifiers: egui::Modifiers::CTRL,
+                },
+            ]
+        };
+        let hover = || vec![egui::Event::PointerMoved(pos)];
+
+        // Warm up: pointer over canvas, live view at [90, 100], span 10.
+        let _ = run_frame_at_mods(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            hover(),
+            Some(0.0),
+            egui::Modifiers::NONE,
+        );
+        assert!((ui.state.view_span_sec - 10.0).abs() < 1e-3);
+        assert!(ui.state.follow_live);
+        let span0 = ui.state.view_span_sec;
+        let end0 = ui.state.view_start_sec + span0 as f64;
+
+        // Ctrl+wheel DOWN -> compress: span grows (more seconds, narrower blocks).
+        let _ = run_frame_at_mods(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            wheel(-1.0),
+            Some(0.05),
+            egui::Modifiers::CTRL,
+        );
+        for i in 0..40 {
+            let _ = run_frame_at_mods(
+                &ctx,
+                &mut ui,
+                &snapshot,
+                rect,
+                hover(),
+                Some(0.05 + (i + 1) as f64 / 60.0),
+                egui::Modifiers::CTRL,
+            );
+        }
+        let span1 = ui.state.view_span_sec;
+        let end1 = ui.state.view_start_sec + span1 as f64;
+        assert!(
+            span1 > span0 + 0.2,
+            "Ctrl+wheel down must compress (span grew): {span0} -> {span1}"
+        );
+        assert!(
+            (end1 - end0).abs() < 0.15,
+            "cursor anchoring keeps the live edge: {end0} -> {end1}"
+        );
+        assert!(!ui.state.follow_live, "manual zoom drops live-follow");
+
+        // Ctrl+wheel UP -> zoom back in: span shrinks.
+        let _ = run_frame_at_mods(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            wheel(1.0),
+            Some(1.0),
+            egui::Modifiers::CTRL,
+        );
+        for i in 0..40 {
+            let _ = run_frame_at_mods(
+                &ctx,
+                &mut ui,
+                &snapshot,
+                rect,
+                hover(),
+                Some(1.0 + (i + 1) as f64 / 60.0),
+                egui::Modifiers::CTRL,
+            );
+        }
+        let span2 = ui.state.view_span_sec;
+        let end2 = ui.state.view_start_sec + span2 as f64;
+        assert!(
+            span2 < span1 - 0.2,
+            "Ctrl+wheel up must zoom in (span shrank): {span1} -> {span2}"
+        );
+        assert!(
+            (end2 - end1).abs() < 0.2,
+            "cursor anchoring keeps the live edge: {end1} -> {end2}"
+        );
+
+        // Vertical scale and the persisted timeline parameter are untouched by horizontal zoom.
+        assert_eq!(ui.state.view, (48.0, 72.0));
+        assert_eq!(ui.state.last_param_window_sec, 10.0);
     }
 
     #[test]
