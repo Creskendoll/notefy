@@ -48,11 +48,29 @@ impl NotefyUi {
 - `SCROLLBAR_HEIGHT: f32 = 12.0`
 
 ## Input Handling (`timeline.rs`)
+0. **Actual egui 0.31 event path (important):** `Ctrl/Cmd + Wheel` is routed to egui's separate
+   zoom channel (`InputState::zoom_delta()`), so `smooth_scroll_delta` stays **zero** for Ctrl.
+   Reading only `smooth_scroll_delta.y` would silently never zoom. The timeline must read
+   `zoom_delta()` for Ctrl. egui also folds `Shift + Wheel` into `smooth_scroll_delta.x` (y is
+   zeroed), so shift pan reads `x`. Reading `zoom_delta` does **not** touch global UI zoom
+   (egui 0.31 only changes `pixels_per_point` for keyboard zoom shortcuts).
 1. `Scroll`:
-   - `modifiers.ctrl` → `zoom_horizontal_at(cursor_x_frac, delta_y)`
-   - `modifiers.alt` → `zoom_vertical_at(cursor_y_frac, delta_y)`
-   - `modifiers.shift` → `pan_horizontal(-delta_y_steps * H_SCROLL_FRACTION * view_span_sec)`, `follow_live = false`
-   - no modifier → `apply_vertical_scroll(...)`, `manual_view = true`
+   - Ctrl/Cmd (`modifiers.ctrl/command/mac_cmd`) → Playlist-style horizontal compression: if
+     `zoom_delta != 1`, `apply_horizontal_zoom(state, 1.0 / zoom_delta, cursor_frac_x, ...)`.
+     Wheel **down** (`zoom_delta < 1`) → factor > 1 → span grows (more seconds, narrower blocks);
+     wheel **up** (`zoom_delta > 1`) → factor < 1 → span shrinks (zoom in). Cursor timestamp is
+     anchored via `zoom_horizontal_at`; span clamped `[MIN_WINDOW_SEC, MAX_WINDOW_SEC]`, start
+     clamped `[0, max_start]`; `follow_live = false`. (`apply_scroll`'s Ctrl branch keeps the
+     `H_ZOOM_IN_FACTOR`/`H_ZOOM_OUT_FACTOR` mapping for direct/unit use.)
+   - `modifiers.alt` → `zoom_vertical_at(cursor_y_frac, factor)` from `smooth_scroll_delta.y`, `manual_view = true`
+   - `modifiers.shift` → horizontal pan with the egui-normalized `smooth_scroll_delta.x` (fallback `y`),
+     `pan_horizontal(-delta_steps * H_SCROLL_FRACTION * view_span_sec)`, `follow_live = false`
+   - no modifier → `apply_vertical_scroll(smooth_scroll_delta.y)`, `manual_view = true`
+
+   **Regression test:** drive real `egui::Event::MouseWheel` (Ctrl, `MouseWheelUnit::Line`, both
+   `delta.y` signs) through `NotefyUi::show`/`timeline::show` and assert span grows (down) / shrinks
+   (up), the live-edge timestamp stays anchored, vertical `view` is unchanged, and
+   `last_param_window_sec` (the persisted parameter) is untouched.
 2. `Middle Mouse Drag` (`response.dragged_by(PointerButton::Middle)`):
    - Horizontal delta `-drag_delta.x / rect.width() * view_span_sec` (`follow_live = false`)
    - Vertical delta `drag_delta.y / row_h` (`manual_view = true`)

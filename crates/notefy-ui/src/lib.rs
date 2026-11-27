@@ -36,6 +36,11 @@ pub(crate) struct NotefyViewState {
     pub(crate) frozen_now_sec: f64,
     pub(crate) view: (f32, f32),
     pub(crate) manual_view: bool,
+    // P4B timeline navigation
+    pub(crate) view_start_sec: f64,
+    pub(crate) view_span_sec: f32,
+    pub(crate) follow_live: bool,
+    pub(crate) last_param_window_sec: f32,
 }
 
 impl NotefyViewState {
@@ -45,6 +50,10 @@ impl NotefyViewState {
             frozen_now_sec: 0.0,
             view: theme::DEFAULT_VIEW_RANGE,
             manual_view: false,
+            view_start_sec: 0.0,
+            view_span_sec: theme::DEFAULT_WINDOW_SEC,
+            follow_live: true,
+            last_param_window_sec: theme::DEFAULT_WINDOW_SEC,
         }
     }
 
@@ -91,6 +100,7 @@ impl NotefyUi {
                     snapshot,
                     &mut self.state.frozen,
                     &mut self.state.frozen_now_sec,
+                    &mut self.state.follow_live,
                 );
             }
             #[cfg(test)]
@@ -100,6 +110,7 @@ impl NotefyUi {
                     snapshot,
                     &mut self.state.frozen,
                     &mut self.state.frozen_now_sec,
+                    &mut self.state.follow_live,
                 );
                 actions = out.actions;
                 self.last_hud_rects = out.rects;
@@ -127,6 +138,20 @@ impl NotefyUi {
 
     pub fn is_frozen(&self) -> bool {
         self.state.frozen
+    }
+
+    /// Externally lock/unlock the rendered time (`render_now`) without mutating `VisualizerSnapshot`.
+    /// Freezing captures `now_sec` (non-finite -> 0.0); `render_now` stays there until `set_frozen(false, _)`.
+    pub fn set_frozen(&mut self, frozen: bool, now_sec: f64) {
+        self.state.frozen = frozen;
+        if frozen {
+            self.state.frozen_now_sec = if now_sec.is_finite() { now_sec } else { 0.0 };
+        }
+    }
+
+    /// Enable/disable live-edge tracking (`follow_live`); re-enabling snaps back to `render_now - view_span_sec`.
+    pub fn set_follow_live(&mut self, follow: bool) {
+        self.state.follow_live = follow;
     }
 }
 
@@ -219,6 +244,35 @@ mod tests {
                 },
             ],
         )
+    }
+
+    /// Like `run_frame_at` but also sets `RawInput::modifiers` (what real backends do alongside
+    /// per-event modifiers), so Ctrl+wheel reaches egui's zoom channel and `i.modifiers`.
+    fn run_frame_at_mods(
+        ctx: &egui::Context,
+        ui_state: &mut NotefyUi,
+        snapshot: &VisualizerSnapshot<'_>,
+        screen_rect: egui::Rect,
+        events: Vec<egui::Event>,
+        time: Option<f64>,
+        modifiers: egui::Modifiers,
+    ) -> UiActions {
+        let mut actions = UiActions::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            time,
+            events,
+            modifiers,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    actions = ui_state.show(ui, snapshot);
+                });
+        });
+        actions
     }
 
     fn base_snapshot(now_sec: f64) -> VisualizerSnapshot<'static> {
@@ -353,6 +407,191 @@ mod tests {
         let _ = run_frame(&ctx, &mut ui, &snap15, rect, vec![]);
         assert!(ui.is_frozen());
         assert_eq!(ui.last_render_now, 12.0);
+    }
+
+    #[test]
+    fn external_set_frozen_locks_render_now() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+        // live at 12.5
+        let snap12 = base_snapshot(12.5);
+        let _ = run_frame(&ctx, &mut ui, &snap12, rect, vec![]);
+        assert!(!ui.is_frozen());
+        assert_eq!(ui.last_render_now, 12.5);
+
+        // external freeze locks render_now at 12.5 even as snapshot advances to 20.0
+        ui.set_frozen(true, 12.5);
+        assert!(ui.is_frozen());
+        let snap20 = base_snapshot(20.0);
+        let _ = run_frame(&ctx, &mut ui, &snap20, rect, vec![]);
+        assert!(ui.is_frozen());
+        assert_eq!(ui.last_render_now, 12.5);
+
+        // ...and stays locked across further live frames
+        let snap25 = base_snapshot(25.0);
+        let _ = run_frame(&ctx, &mut ui, &snap25, rect, vec![]);
+        assert_eq!(ui.last_render_now, 12.5);
+
+        // external unfreeze resumes live at the supplied now
+        ui.set_frozen(false, 20.0);
+        assert!(!ui.is_frozen());
+        let _ = run_frame(&ctx, &mut ui, &snap20, rect, vec![]);
+        assert_eq!(ui.last_render_now, 20.0);
+
+        // NaN now_sec on freeze is sanitized
+        ui.set_frozen(true, f64::NAN);
+        let _ = run_frame(&ctx, &mut ui, &snap20, rect, vec![]);
+        assert_eq!(ui.last_render_now, 0.0);
+    }
+
+    #[test]
+    fn external_set_follow_live_toggles_tracking() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = base_snapshot(10.0);
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+
+        ui.set_follow_live(false);
+        let snap = base_snapshot(50.0);
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        // not snapped to live edge; view stays clamped to retained range
+        // (re-enable -> snap back to live)
+        ui.set_follow_live(true);
+        let snap = base_snapshot(60.0);
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        assert_eq!(ui.last_render_now, 60.0);
+    }
+
+    // Regression: real egui 0.31 Ctrl+wheel goes through the zoom channel (`zoom_delta`), not
+    // `smooth_scroll_delta`. Drive actual MouseWheel events through the widget in both directions.
+    #[test]
+    fn ctrl_wheel_compresses_and_zooms_horizontal_timeline() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        // Near the canvas right edge -> cursor-anchoring keeps the live edge ~fixed.
+        let pos = egui::pos2(890.0, 300.0);
+        let events = [NoteEvent {
+            id: 1,
+            midi: 60,
+            start_sec: 85.0,
+            end_sec: 95.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: true,
+        }];
+        let snapshot = VisualizerSnapshot {
+            current_pitch: None,
+            active_note: None,
+            events: &events,
+            now_sec: 100.0,
+            sample_rate: 48_000.0,
+            accidental_style: AccidentalStyle::Sharps,
+            window_sec: 10.0,
+        };
+
+        let wheel = |delta_y: f32| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, delta_y),
+                    modifiers: egui::Modifiers::CTRL,
+                },
+            ]
+        };
+        let hover = || vec![egui::Event::PointerMoved(pos)];
+
+        // Warm up: pointer over canvas, live view at [90, 100], span 10.
+        let _ = run_frame_at_mods(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            hover(),
+            Some(0.0),
+            egui::Modifiers::NONE,
+        );
+        assert!((ui.state.view_span_sec - 10.0).abs() < 1e-3);
+        assert!(ui.state.follow_live);
+        let span0 = ui.state.view_span_sec;
+        let end0 = ui.state.view_start_sec + span0 as f64;
+
+        // Ctrl+wheel DOWN -> compress: span grows (more seconds, narrower blocks).
+        let _ = run_frame_at_mods(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            wheel(-1.0),
+            Some(0.05),
+            egui::Modifiers::CTRL,
+        );
+        for i in 0..40 {
+            let _ = run_frame_at_mods(
+                &ctx,
+                &mut ui,
+                &snapshot,
+                rect,
+                hover(),
+                Some(0.05 + (i + 1) as f64 / 60.0),
+                egui::Modifiers::CTRL,
+            );
+        }
+        let span1 = ui.state.view_span_sec;
+        let end1 = ui.state.view_start_sec + span1 as f64;
+        assert!(
+            span1 > span0 + 0.2,
+            "Ctrl+wheel down must compress (span grew): {span0} -> {span1}"
+        );
+        assert!(
+            (end1 - end0).abs() < 0.15,
+            "cursor anchoring keeps the live edge: {end0} -> {end1}"
+        );
+        assert!(!ui.state.follow_live, "manual zoom drops live-follow");
+
+        // Ctrl+wheel UP -> zoom back in: span shrinks.
+        let _ = run_frame_at_mods(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            wheel(1.0),
+            Some(1.0),
+            egui::Modifiers::CTRL,
+        );
+        for i in 0..40 {
+            let _ = run_frame_at_mods(
+                &ctx,
+                &mut ui,
+                &snapshot,
+                rect,
+                hover(),
+                Some(1.0 + (i + 1) as f64 / 60.0),
+                egui::Modifiers::CTRL,
+            );
+        }
+        let span2 = ui.state.view_span_sec;
+        let end2 = ui.state.view_start_sec + span2 as f64;
+        assert!(
+            span2 < span1 - 0.2,
+            "Ctrl+wheel up must zoom in (span shrank): {span1} -> {span2}"
+        );
+        assert!(
+            (end2 - end1).abs() < 0.2,
+            "cursor anchoring keeps the live edge: {end1} -> {end2}"
+        );
+
+        // Vertical scale and the persisted timeline parameter are untouched by horizontal zoom.
+        assert_eq!(ui.state.view, (48.0, 72.0));
+        assert_eq!(ui.state.last_param_window_sec, 10.0);
     }
 
     #[test]
