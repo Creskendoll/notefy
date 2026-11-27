@@ -10,6 +10,8 @@ use nih_plug_egui::egui;
 use nih_plug_egui::widgets::ParamSlider;
 use notefy_dsp::tracker::TrackerConfig;
 
+const ACCIDENTALS_TOOLTIP: &str = "Display sharp (C#) or flat (Db) note names";
+
 /// Build a `TrackerConfig` from the current host parameter values.
 /// `release_hang_ms` and `hysteresis_cents` stay at their v1 defaults.
 pub fn tracker_config(params: &NotefyParams) -> TrackerConfig {
@@ -22,17 +24,12 @@ pub fn tracker_config(params: &NotefyParams) -> TrackerConfig {
     }
 }
 
-pub fn window_sec(params: &NotefyParams) -> f32 {
-    params.timeline_window_sec.value()
-}
-
 /// Apply current UI-thread parameters into `UiPipeline` (only calls `set_config` on change).
 pub fn sync_pipeline(params: &NotefyParams, pipeline: &mut UiPipeline) {
     let cfg = tracker_config(params);
     if cfg != pipeline.config() {
         pipeline.set_config(cfg);
     }
-    pipeline.set_window_sec(window_sec(params));
 }
 
 /// Collapsible Settings drawer rendered inside the editor window.
@@ -60,17 +57,26 @@ pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter) {
                     ui.add(ParamSlider::for_param(&params.min_note_ms, setter));
                     ui.end_row();
 
-                    ui.label("Timeline Window");
-                    ui.add(ParamSlider::for_param(&params.timeline_window_sec, setter));
+                    ui.label("Accidentals").on_hover_text(ACCIDENTALS_TOOLTIP);
+                    ui.add(ParamSlider::for_param(&params.accidental_style, setter))
+                        .on_hover_text(ACCIDENTALS_TOOLTIP);
                     ui.end_row();
 
-                    ui.label("Accidentals");
-                    ui.add(ParamSlider::for_param(&params.accidental_style, setter));
+                    ui.label("Show Confidence Meter");
+                    let mut show_confidence = params.show_confidence_meter.value();
+                    if ui.checkbox(&mut show_confidence, "").changed() {
+                        setter.begin_set_parameter(&params.show_confidence_meter);
+                        setter.set_parameter(&params.show_confidence_meter, show_confidence);
+                        setter.end_set_parameter(&params.show_confidence_meter);
+                    }
                     ui.end_row();
 
                     ui.label("Sync Transport");
                     let mut sync_transport = params.sync_transport.value();
-                    if ui.checkbox(&mut sync_transport, "Follow host").changed() {
+                    if ui
+                        .checkbox(&mut sync_transport, "Follow host playback")
+                        .changed()
+                    {
                         setter.begin_set_parameter(&params.sync_transport);
                         setter.set_parameter(&params.sync_transport, sync_transport);
                         setter.end_set_parameter(&params.sync_transport);
@@ -90,16 +96,9 @@ mod tests {
     fn tracker_config_from_params() {
         let default_params = NotefyParams::default();
         assert_eq!(tracker_config(&default_params), TrackerConfig::default());
-        assert_eq!(window_sec(&default_params), 10.0);
 
-        let custom = NotefyParams::with_test_values(
-            -35.0,
-            0.8,
-            432.0,
-            120.0,
-            25.0,
-            AccidentalStyleParam::Flats,
-        );
+        let custom =
+            NotefyParams::with_test_values(-35.0, 0.8, 432.0, 120.0, AccidentalStyleParam::Flats);
         let cfg = tracker_config(&custom);
         let def = TrackerConfig::default();
         assert!((cfg.min_confidence - 0.8).abs() < 1e-4);
@@ -108,6 +107,5 @@ mod tests {
         assert_eq!(cfg.accidental_style, AccidentalStyle::Flats);
         assert_eq!(cfg.release_hang_ms, def.release_hang_ms);
         assert_eq!(cfg.hysteresis_cents, def.hysteresis_cents);
-        assert!((window_sec(&custom) - 25.0).abs() < 1e-4);
     }
 }
