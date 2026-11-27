@@ -2,12 +2,12 @@
 
 ## 1. Background Streaming Worker
 
-- [ ] 1.1 In `crates/notefy-plugin/src/clip.rs`, add `PROGRESS_EMIT_CHUNKS = 16`, `ClipSource`, `ClipJobUpdate`, and `ClipAnalysisJob` (`spawn`, `name`, `try_recv`, `cancel`, `Drop`) implementing background decode + chunked analysis with `Arc<AtomicBool>` cancellation and `on_update` wakeup callback. Verify `cargo test -p notefy-plugin clip::tests` compiles and existing clip tests pass.
-- [ ] 1.2 Add unit tests `streaming_job_emits_progress_and_finished_for_wav`, `streaming_job_emits_failed_on_corrupt_bytes`, and `streaming_job_cancel_stops_before_finished` in `crates/notefy-plugin/src/clip.rs`. Verify `cargo test -p notefy-plugin clip::tests` passes.
+- [x] 1.1 In `crates/notefy-plugin/src/clip.rs`, add `PROGRESS_EMIT_CHUNKS = 16`, `ClipSource`, `ClipJobUpdate`, and `ClipAnalysisJob` (`spawn`, `name`, `try_recv`, `cancel`, `Drop`) implementing background decode + chunked analysis with `Arc<AtomicBool>` cancellation and `on_update` wakeup callback. Verify `cargo test -p notefy-plugin clip::tests` compiles and existing clip tests pass.
+- [x] 1.2 Add unit tests `streaming_job_emits_progress_and_finished_for_wav`, `streaming_job_emits_failed_on_corrupt_bytes`, and `streaming_job_cancel_stops_before_finished` in `crates/notefy-plugin/src/clip.rs`. Verify `cargo test -p notefy-plugin clip::tests` passes.
 
 ## Manual Validation Checkpoint
 
-- [ ] `[AGENT]` Run all workspace checks:
+- [x] `[AGENT]` Run all workspace checks:
   - `cargo fmt --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`

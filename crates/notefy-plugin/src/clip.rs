@@ -7,7 +7,10 @@ use notefy_dsp::pitch::PitchDetector;
 use notefy_dsp::tracker::{NoteTracker, TrackerConfig};
 use notefy_dsp::{history::NoteHistory, NoteEvent};
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -149,6 +152,169 @@ pub fn analyze_audio_file(
     decode_audio(name, Some(path), None).map(|clip| analyze_clip(clip, config, noise_gate_db))
 }
 
+/// Emit a progressive UI snapshot every N analysis chunks (~16 * 1024 = 16,384 samples ≈ 0.34 s @ 48 kHz).
+const PROGRESS_EMIT_CHUNKS: usize = 16;
+
+/// Input payload for background clip analysis.
+#[derive(Debug, Clone)]
+pub enum ClipSource {
+    Path(PathBuf),
+    Bytes(Arc<[u8]>),
+}
+
+/// Incremental status sent from the background analyzer thread to the UI thread.
+pub enum ClipJobUpdate {
+    /// Decoding has started (progress = 0.0).
+    Decoding,
+    /// Chunked note-tracking progress with a full snapshot of events discovered so far.
+    Progress {
+        /// Fraction in `[0.0, 1.0]`.
+        progress: f32,
+        /// Chronological events discovered so far (may include currently active notes).
+        events: Vec<NoteEvent>,
+        /// Audio time analyzed so far (seconds).
+        analyzed_sec: f64,
+        /// Total clip duration (seconds).
+        duration_sec: f64,
+    },
+    /// Analysis completed; all notes closed (`tracker.finish`).
+    Finished(AnalyzedClip),
+    /// Decoding failed with a human-readable error.
+    Failed(String),
+}
+
+/// Handle to an in-flight background decode + analysis job.
+pub struct ClipAnalysisJob {
+    name: String,
+    rx: Receiver<ClipJobUpdate>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl ClipAnalysisJob {
+    /// Spawn a background thread to decode `source` and stream note analysis updates.
+    /// `on_update` is invoked after every pushed message (e.g. `ctx.request_repaint()`).
+    pub fn spawn(
+        name: String,
+        source: ClipSource,
+        config: TrackerConfig,
+        noise_gate_db: f32,
+        on_update: Box<dyn Fn() + Send + 'static>,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_name = name.clone();
+        let worker_cancel = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            run_job(
+                worker_name,
+                source,
+                config,
+                noise_gate_db,
+                tx,
+                &worker_cancel,
+                &*on_update,
+            );
+        });
+        Self { name, rx, cancel }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Non-blocking poll for the next update from the worker thread.
+    pub fn try_recv(&self) -> Result<ClipJobUpdate, TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Request early termination at the next chunk boundary.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for ClipAnalysisJob {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn run_job(
+    name: String,
+    source: ClipSource,
+    config: TrackerConfig,
+    noise_gate_db: f32,
+    tx: Sender<ClipJobUpdate>,
+    cancel: &AtomicBool,
+    on_update: &dyn Fn(),
+) {
+    let send = |update: ClipJobUpdate| {
+        if tx.send(update).is_err() {
+            return false;
+        }
+        on_update();
+        true
+    };
+
+    if !send(ClipJobUpdate::Decoding) || cancel.load(Ordering::Acquire) {
+        return;
+    }
+
+    let clip = match source {
+        ClipSource::Path(path) => decode_audio(name, Some(&path), None),
+        ClipSource::Bytes(bytes) => decode_audio(name, None, Some(&bytes)),
+    };
+    let clip = match clip {
+        Ok(clip) => clip,
+        Err(msg) => {
+            send(ClipJobUpdate::Failed(msg));
+            return;
+        }
+    };
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+
+    let total_samples = clip.samples.len().max(1);
+    let duration_sec = clip.samples.len() as f64 / clip.sample_rate as f64;
+    let mut detector = PitchDetector::new();
+    detector.prepare(clip.sample_rate);
+    detector.set_noise_gate_db(noise_gate_db);
+    detector.set_max_voices(config.max_voices);
+    let mut tracker = NoteTracker::new(clip.sample_rate, config);
+    let mut history = NoteHistory::new_permanent();
+
+    for (chunk_idx, chunk) in clip.samples.chunks(ANALYSIS_CHUNK).enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        detector.push_samples_poly(chunk, |frame| tracker.process_frame(&frame, &mut history));
+
+        let processed = ((chunk_idx + 1) * ANALYSIS_CHUNK).min(total_samples);
+        if (chunk_idx + 1) % PROGRESS_EMIT_CHUNKS == 0 || processed == total_samples {
+            let update = ClipJobUpdate::Progress {
+                progress: (processed as f32 / total_samples as f32).clamp(0.0, 1.0),
+                events: history.events().to_vec(),
+                analyzed_sec: processed as f64 / clip.sample_rate as f64,
+                duration_sec,
+            };
+            if !send(update) {
+                return;
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    tracker.finish(&mut history);
+    send(ClipJobUpdate::Finished(AnalyzedClip {
+        clip,
+        events: history.events().to_vec(),
+        duration_sec,
+    }));
+}
+
 /// Write `events` as an SMF Format 0 file (UI thread only).
 pub fn export_midi_to_path(
     path: &Path,
@@ -261,6 +427,129 @@ mod tests {
     fn corrupt_audio_bytes_returns_err_without_panic() {
         assert!(decode_audio("bad.wav".to_owned(), None, Some(b"definitely not audio")).is_err());
         assert!(decode_audio("nothing.wav".to_owned(), None, None).is_err());
+    }
+
+    #[test]
+    fn streaming_job_emits_progress_and_finished_for_wav() {
+        let bytes = a4_wav_bytes(2.0);
+        let wakeups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&wakeups);
+        let job = ClipAnalysisJob::spawn(
+            "a4.wav".to_owned(),
+            ClipSource::Bytes(bytes.into()),
+            TrackerConfig::default(),
+            -50.0,
+            Box::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut updates = Vec::new();
+        while std::time::Instant::now() < deadline {
+            match job.try_recv() {
+                Ok(update) => {
+                    let last = matches!(
+                        update,
+                        ClipJobUpdate::Finished(_) | ClipJobUpdate::Failed(_)
+                    );
+                    updates.push(update);
+                    if last {
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+
+        assert!(matches!(updates.first(), Some(ClipJobUpdate::Decoding)));
+        let progress: Vec<_> = updates
+            .iter()
+            .filter_map(|update| match update {
+                ClipJobUpdate::Progress {
+                    progress,
+                    events,
+                    analyzed_sec,
+                    ..
+                } => Some((*progress, events, *analyzed_sec)),
+                _ => None,
+            })
+            .collect();
+        assert!(progress.len() >= 2, "{} progress updates", progress.len());
+        assert!(progress.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert!(progress
+            .iter()
+            .all(|(p, _, analyzed)| (0.0..=1.0).contains(p) && *analyzed >= 0.0));
+        assert!(progress
+            .iter()
+            .any(|(_, events, _)| events.iter().any(|ev| ev.midi == 69)));
+
+        match updates.last() {
+            Some(ClipJobUpdate::Finished(analyzed)) => {
+                assert_eq!(analyzed.events.len(), 1, "{:?}", analyzed.events);
+                assert_eq!(analyzed.events[0].midi, 69);
+                assert!(!analyzed.events[0].is_active);
+                assert!((analyzed.duration_sec - 2.0).abs() < 0.02);
+            }
+            _ => panic!("expected Finished as the last update"),
+        }
+        assert!(wakeups.load(Ordering::Relaxed) >= 4);
+    }
+
+    #[test]
+    fn streaming_job_emits_failed_on_corrupt_bytes() {
+        let job = ClipAnalysisJob::spawn(
+            "bad.wav".to_owned(),
+            ClipSource::Bytes(Arc::from(&b"not audio"[..])),
+            TrackerConfig::default(),
+            -50.0,
+            Box::new(|| {}),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match job.try_recv() {
+                Ok(ClipJobUpdate::Failed(msg)) => {
+                    assert!(!msg.is_empty());
+                    return;
+                }
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        panic!("expected a Failed update");
+    }
+
+    #[test]
+    fn streaming_job_cancel_stops_before_finished() {
+        let job = ClipAnalysisJob::spawn(
+            "a4.wav".to_owned(),
+            ClipSource::Bytes(a4_wav_bytes(10.0).into()),
+            TrackerConfig::default(),
+            -50.0,
+            Box::new(|| {}),
+        );
+        job.cancel();
+        assert!(job.cancel.load(Ordering::Acquire));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match job.try_recv() {
+                Ok(ClipJobUpdate::Finished(_)) => panic!("finished after cancel"),
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        panic!("worker thread did not exit after cancel");
     }
 
     #[test]
