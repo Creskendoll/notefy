@@ -303,6 +303,14 @@ impl UiPipeline {
             self.record_anchor_raw_samples = None;
             self.pending_punch_in = false;
         }
+        if let Some(id) = actions.delete_note_id {
+            let was_active = self.history.active().is_some_and(|ev| ev.id == id);
+            self.history.remove_by_id(id);
+            // The tracker would otherwise keep updating the deleted event.
+            if was_active {
+                self.tracker.reset();
+            }
+        }
         if actions.toggle_accidental_style {
             self.config.accidental_style = match self.config.accidental_style {
                 AccidentalStyle::Sharps => AccidentalStyle::Flats,
@@ -637,6 +645,49 @@ mod tests {
         assert!(snap.events.is_empty());
         assert!(snap.active_note.is_none());
         assert_eq!(snap.now_sec, 0.0, "next take starts at 0 s");
+    }
+
+    #[test]
+    fn delete_note_removes_target_from_events() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let t0 = Instant::now();
+
+        // C4 completed, E4 active.
+        push_note(&mut prod, 60, 1, 20);
+        for i in 21..=40 {
+            prod.push(unvoiced(i)).unwrap();
+        }
+        push_note(&mut prod, 64, 41, 20);
+        pipe.pump_at(&shared, t0);
+
+        let (completed, active) = {
+            let snap = pipe.snapshot();
+            assert_eq!(snap.events.len(), 2);
+            (snap.events[0].id, snap.events[1].id)
+        };
+
+        pipe.apply_actions(UiActions {
+            delete_note_id: Some(completed),
+            ..Default::default()
+        });
+        assert_eq!(pipe.snapshot().events.len(), 1);
+        assert_eq!(pipe.snapshot().events[0].id, active);
+
+        // Deleting the active note also resets the tracker.
+        pipe.apply_actions(UiActions {
+            delete_note_id: Some(active),
+            ..Default::default()
+        });
+        let snap = pipe.snapshot();
+        assert!(snap.events.is_empty());
+        assert!(snap.active_note.is_none());
+
+        // Unknown id is a no-op.
+        pipe.apply_actions(UiActions {
+            delete_note_id: Some(999),
+            ..Default::default()
+        });
+        assert!(pipe.snapshot().events.is_empty());
     }
 
     fn analyzed_a4_clip() -> AnalyzedClip {

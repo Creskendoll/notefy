@@ -160,9 +160,10 @@ pub fn create(
                         settings::sync_pipeline(&state.params, &mut pipeline);
                     }
 
-                    if actions.clear_history {
+                    if actions.clear_history || actions.delete_note_id.is_some() {
                         pipeline.apply_actions(UiActions {
-                            clear_history: true,
+                            clear_history: actions.clear_history,
+                            delete_note_id: actions.delete_note_id,
                             ..Default::default()
                         });
                     }

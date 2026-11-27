@@ -145,6 +145,17 @@ impl NoteHistory {
         self.events.retain(|ev| ev.is_active);
     }
 
+    /// Removes the event with `id`, keeping the rest in chronological order.
+    pub fn remove_by_id(&mut self, id: u64) -> bool {
+        match self.events.iter().position(|ev| ev.id == id) {
+            Some(idx) => {
+                self.events.remove(idx);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Drops everything, including the active event.
     pub fn reset(&mut self) {
         self.events.clear();
@@ -260,6 +271,28 @@ mod tests {
         assert!(h.is_empty());
         assert_eq!(h.len(), 0);
         assert!(h.active().is_none());
+    }
+
+    #[test]
+    fn remove_by_id_removes_only_the_target() {
+        let mut h = NoteHistory::new_permanent();
+        h.begin_event(mk_event(1, 0.0, 0.5));
+        h.close_active(0.5);
+        h.begin_event(mk_event(2, 1.0, 1.5));
+        h.close_active(1.5);
+        h.begin_event(mk_event(3, 2.0, 2.5));
+
+        assert!(h.remove_by_id(2)); // completed event
+        let ids: Vec<u64> = h.events().iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![1, 3]);
+        assert_eq!(h.active().unwrap().id, 3);
+
+        assert!(h.remove_by_id(3)); // active event
+        assert!(h.active().is_none());
+        assert_eq!(h.len(), 1);
+
+        assert!(!h.remove_by_id(42)); // unknown id
+        assert_eq!(h.len(), 1);
     }
 
     #[test]
