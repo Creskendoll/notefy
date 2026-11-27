@@ -1,6 +1,8 @@
 //! `nih_plug_egui` editor wiring `UiPipeline`, `NotefyUi`, and the Settings panel.
 
-use crate::clip::{export_midi_to_path, ClipAnalysisJob, ClipJobUpdate, ClipSource};
+use crate::clip::{
+    copy_midi_to_clipboard, export_midi_to_path, ClipAnalysisJob, ClipJobUpdate, ClipSource,
+};
 use crate::params::{AccidentalStyleParam, NotefyParams};
 use crate::pipeline::{AudioShared, UiPipeline};
 use crate::settings;
@@ -244,6 +246,13 @@ pub fn create(
 
                     if let Some(sec) = actions.seek_to_sec {
                         pipeline.seek_to(sec);
+                    }
+
+                    if actions.copy_midi {
+                        let events = pipeline.snapshot().events.to_vec();
+                        if let Err(err) = copy_midi_to_clipboard(&events, EXPORT_TEMPO_BPM) {
+                            nih_plug::nih_log!("Notefy: could not copy MIDI: {err}");
+                        }
                     }
 
                     if let Some(ev) = actions.audition_note {

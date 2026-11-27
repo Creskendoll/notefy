@@ -24,6 +24,8 @@ rtrb = { workspace = true }
 parking_lot = { workspace = true }
 symphonia = { workspace = true }
 rfd = { workspace = true }
+# `Copy MIDI` clipboard file-drop; already in the egui-winit dependency tree.
+arboard = { version = "3", default-features = false }
 
 # Same git source spec nih_plug uses, so the test reads nih_plug's installed
 # `#[global_allocator]` (the workspace crates.io copy would prove nothing).

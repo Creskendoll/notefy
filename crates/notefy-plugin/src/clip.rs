@@ -325,6 +325,17 @@ pub fn export_midi_to_path(
     std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
+/// Put `events` on the system clipboard as a temporary `.mid` file, so a DAW can paste it.
+pub fn copy_midi_to_clipboard(events: &[NoteEvent], tempo_bpm: f64) -> Result<(), String> {
+    let path = std::env::temp_dir().join("notefy.mid");
+    export_midi_to_path(&path, events, tempo_bpm)?;
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    clipboard
+        .set()
+        .file_list(&[path])
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,5 +595,29 @@ mod tests {
             .count();
         assert_eq!(note_ons, 3, "expected 3 NoteOn messages");
         assert_eq!(note_offs, 3, "expected 3 NoteOff messages");
+    }
+
+    #[test]
+    #[ignore = "writes the real OS clipboard"]
+    fn copy_midi_puts_a_midi_file_on_the_clipboard() {
+        let events = [NoteEvent {
+            id: 1,
+            midi: 69,
+            start_sec: 0.0,
+            end_sec: 0.5,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: false,
+        }];
+
+        copy_midi_to_clipboard(&events, 120.0).unwrap();
+
+        let mut clipboard = arboard::Clipboard::new().unwrap();
+        let files = clipboard.get().file_list().unwrap();
+        let midi = files
+            .iter()
+            .find(|path| path.extension().is_some_and(|ext| ext == "mid"))
+            .unwrap_or_else(|| panic!("no .mid on clipboard: {files:?}"));
+        assert_eq!(&std::fs::read(midi).unwrap()[..4], b"MThd");
     }
 }
