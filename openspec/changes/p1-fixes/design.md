@@ -4,7 +4,7 @@
 
 See `proposal.md` for motivation. Current state after p0/p1:
 
-- `NotefyPlugin::process` (`crates/notefy-plugin/src/lib.rs:90`) is a no-op returning `ProcessStatus::Normal`; `AUDIO_IO_LAYOUTS` is stereo 2→2 + mono 1→1.
+- `NotefyPlugin::process` (`crates/notefy-plugin/src/lib.rs:90`) was a no-op returning `ProcessStatus::Normal` when this plan was written; p2 landed first and moved analysis into `process_channels`, so the `process_buffer` seam now wraps that body. `AUDIO_IO_LAYOUTS` is stereo 2→2 + mono 1→1.
 - `notefy-ui` already has headless tests driving `egui::Context::run` with synthetic pointer clicks (`crates/notefy-ui/src/lib.rs:149-210`), but no test for `response.double_clicked()` in `timeline::show`.
 - `scripts/check-isolation.sh` passes under Git Bash; the `bash` on `PATH` is `C:\WINDOWS\system32\bash.exe` (WSL, no distro installed).
 - p1b's `NoteStats::push_if_consistent` (`crates/notefy-dsp/src/tracker.rs:136`) intentionally excludes frames outside the hysteresis band; p1c paints the active block with `theme::ACTIVE_NOTE` (amber).
@@ -32,12 +32,14 @@ Add to `impl NotefyPlugin`:
 ```rust
 /// Called by `process()`. p2 extends the body with analysis; it must only read
 /// `buffer` and never write to it (nih-plug has already copied input to output).
-fn process_buffer(&mut self, _buffer: &mut Buffer) -> ProcessStatus {
+fn process_buffer(&mut self, buffer: &mut Buffer) -> ProcessStatus {
+    let is_open = self.params.editor_state.is_open();
+    self.process_channels(buffer.as_slice_immutable(), is_open);
     ProcessStatus::Normal
 }
 ```
 
-`process()` becomes a one-line delegate: `self.process_buffer(buffer)`. Nothing else changes.
+`process()` becomes a one-line delegate: `self.process_buffer(buffer)`. The analysis body is unchanged from p2; only the seam is new.
 
 Tests live in the existing `#[cfg(test)] mod tests` in `crates/notefy-plugin/src/lib.rs`, using a local `Buffer` builder that mirrors nih-plug's `buffer.rs` test:
 
@@ -54,7 +56,7 @@ Test names and assertions:
 | `empty_block_is_noop` | `set_slices(0, …)`: returns `Normal`, `buffer.is_empty()`, no panic |
 | `large_block_is_noop` | 2 ch × 4096 samples: returns `Normal`, unchanged, no panic |
 
-Rationale: `process()` cannot be called in a unit test because `Transport` cannot be constructed outside nih-plug; testing the seam p2 will extend is the strongest achievable in-crate proof. Bit comparison (not `==` on floats) makes the check literal for `-0.0`/NaN inputs.
+Rationale: `process()` cannot be called in a unit test because `Transport` cannot be constructed outside nih-plug; testing the seam is the strongest achievable in-crate proof. Bit comparison (not `==` on floats) makes the check literal for `-0.0`/NaN inputs. The closed-editor path is covered here; p2's `process_block_10s_passthrough_and_rt_safe` covers the open-editor analysis path.
 
 Alternative rejected: refactor the whole plugin into a trait-tested core — disproportionate for a no-op passthrough.
 
@@ -116,7 +118,7 @@ Both are pre-archive corrections because neither change has been synced to `open
 
 ## Risks / Trade-offs
 
-- **Merge conflict with p2 on `crates/notefy-plugin/src/lib.rs`** → merge p1-fixes before p2 starts; the helper is private and the tests are inside `mod tests`.
+- **Merge conflict with p2 on `crates/notefy-plugin/src/lib.rs`** → p2 merged first; this change rebased onto it and kept `process_channels` untouched behind the new `process_buffer` seam. Future work must keep `process_buffer` write-free.
 - **Git Bash not installed on another Windows machine** → the wrapper fails fast with an actionable message; Linux CI is unaffected.
 - **Headless double-click timing** → explicit `RawInput.time` values keep the two clicks inside egui's 0.3 s window; the test asserts state, not rendered pixels.
 - **Tests allocate in setup** → acceptable; the audio-path no-allocation guarantee is already enforced by `crates/notefy-dsp/tests/no_alloc.rs` and `assert_process_allocs`.

@@ -10,7 +10,7 @@ Defines the scrolling real-time piano-roll note timeline canvas in `notefy-ui`.
 
 #### Scenario: Sequence and active note rendering
 - **WHEN** `VisualizerSnapshot` contains completed notes (`E2`, `G2`) and an active note (`A2`)
-- **THEN** three distinct labeled blocks appear at their pitch rows, the active block (accent colour) ends exactly at the playhead edge, and `time_to_x(now, now, w, rect) == rect.right()`
+- **THEN** three distinct labeled blocks appear at their pitch rows, the active block (active-note colour `#FFB74D`, `theme::ACTIVE_NOTE`) ends exactly at the playhead edge, and `time_to_x(now, now, w, rect) == rect.right()`
 
 #### Scenario: Events outside the window and tiny events
 - **WHEN** events end more than `window_sec` before `now_sec`, or an event lasts 5 ms

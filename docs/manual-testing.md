@@ -21,7 +21,7 @@ Run from the repository root before touching a DAW. All five must pass.
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-& "C:\Program Files\Git\bin\bash.exe" scripts/check-isolation.sh
+powershell -ExecutionPolicy Bypass -File scripts/check-isolation.ps1
 cargo test -p notefy-dsp --release -- --ignored --nocapture
 ```
 
@@ -32,15 +32,12 @@ Expected:
 | `cargo fmt --check` | exits 0, no output |
 | `cargo clippy …` | exits 0, no warnings |
 | `cargo test --workspace` | `0 failed`; the ignored `perf_budget` is the only ignored test |
-| `check-isolation.sh` | `crate isolation OK (egui 0.31.1 only)` |
+| `scripts/check-isolation.ps1` | `crate isolation OK (egui 0.31.1 only)` |
 | `perf_budget` | prints `…x real-time`, exits 0; must be under `0.5 s` for 10 s of A0 |
 
-> The `bash` on `PATH` is WSL on this machine and WSL has no distribution installed, so call Git
-> Bash explicitly as shown. On Linux CI `bash scripts/check-isolation.sh` is the entry point.
->
-> `scripts/check-isolation.ps1` (a wrapper that finds Git Bash) is added by `p2-fixes` task 5.1;
-> after that lands, replace the `& "…\bash.exe" …` line with
-> `powershell -ExecutionPolicy Bypass -File scripts/check-isolation.ps1`.
+> The `bash` on `PATH` is WSL on this machine and WSL has no distribution installed, so
+> `bash scripts/check-isolation.sh` fails. Use `scripts/check-isolation.ps1` (it locates Git for
+> Windows). On Linux CI the `.sh` is still the entry point.
 
 If any command fails: stop. Manual checks are not meaningful on a red build.
 
@@ -272,17 +269,18 @@ Copy this table into the change's final report (one row per check):
 
 | Date | Machine / OS | Build (commit/tag) | Check | Result | Evidence |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 2026-11-27 | Windows 11 (dev box) | `main @ ac539a1` | M0 pre-flight | pass | fmt/clippy/tests/isolation logs; see `p2-plugin-integration/VERIFICATION.md` |
-| 2026-11-27 | Windows 11 (dev box) | `main @ ac539a1` | M5 automated `--notes` | pass | six-event output, `count=6` (see M5) |
-| 2026-11-27 | Windows 11 (dev box) | `main @ ac539a1` | M5 bundle rebuild | pass | `Notefy.vst3`/`Notefy.clap` written 10:00 |
-| | | | M1 FL Studio | pass / fail / blocked | screenshot + master meter |
-| | | | M2 standalone/preview | pass / fail / blocked | window screenshot |
-| | | | M3 synthetic WAVs | pass / fail | four summary lines |
-| | | | M3 real recording | pass / fail / skipped | tuner comparison |
-| | | | M4 interaction | pass / fail / blocked | notes per row |
-| | | | M4 scaling 100/200 % | pass / fail | screenshots |
+| 2026-11-27 | Windows 10 (dev box) | `main @ ac539a1` | M0 pre-flight (p2 verification) | pass | fmt/clippy/tests/isolation logs; see `p2-plugin-integration/VERIFICATION.md` |
+| 2026-11-27 | Windows 10 (dev box) | `p1-fixes-from-main` (rebased onto `e453082`) | M0 pre-flight | pass | fmt/clippy/workspace tests/isolation clean; `perf_budget` 10 s A0 in 0.1344 s (74.4× real-time) |
+| 2026-11-27 | Windows 10 (dev box) | `main @ ac539a1` | M5 automated `--notes` | pass | six-event output, `count=6` (see M5) |
+| 2026-11-27 | Windows 10 (dev box) | `main @ ac539a1` | M5 bundle rebuild | pass | `Notefy.vst3`/`Notefy.clap` written 10:00 |
+| 2026-11-27 | Windows 10 (dev box) | `p1-fixes-from-main` | M1 FL Studio | blocked: `[USER]` | not run by the agent |
+| 2026-11-27 | Windows 10 (dev box) | `p1-fixes-from-main` | M2 standalone/preview | pass | `--help` lists auto/jack/wasapi/dummy; dummy and wasapi windows titled `Notefy`; preview 900×520 at 160 FPS |
+| 2026-11-27 | Windows 10 (dev box) | `p1-fixes-from-main` | M3 synthetic WAVs | pass | medians 82.41 / 27.50 / 440.07 / 2092.96 Hz (all within ±5 c); repeat generation hash-identical; missing WAV exits 2 |
+| 2026-11-27 | Windows 10 (dev box) | `p1-fixes-from-main` | M3 real recording | blocked: `[USER]` | optional check, not run |
+| 2026-11-27 | Windows 10 (dev box) | `p1-fixes-from-main` | M4 interaction | pass (agent subset) | `Space`/`L`/`E` mode titles changed; edge-case snapshot stayed alive; mouse interactions covered by unit tests |
+| 2026-11-27 | Windows 10 (dev box) | `p1-fixes-from-main` | M4 scaling 100/200 % | blocked: `[USER]` | needs display-scaling review |
 | | | | M5 FL Studio pipeline | pass / fail / blocked | live screenshot + buffer/CPU notes |
-| | | | p1c 3.4 preview screenshot | attached / no display | |
+| 2026-11-27 | Windows 10 (dev box) | `p1-fixes-from-main` | p1c 3.4 preview screenshot | attached | [preview.png](preview.png) |
 
 ## Reporting a failure
 
@@ -301,7 +299,7 @@ Open a new OpenSpec change for a failure; do **not** tick the failed source task
 
 ## Common pitfalls
 
-- **`bash` opens WSL instead of the script.** Call `"C:\Program Files\Git\bin\bash.exe" scripts/check-isolation.sh` (or, after `p2-fixes` 5.1, `scripts/check-isolation.ps1`).
+- **`bash` opens WSL instead of the script.** Use `scripts/check-isolation.ps1` (it locates Git for Windows), or call `"C:\Program Files\Git\bin\bash.exe" scripts/check-isolation.sh` directly.
 - **Plugin missing in FL Studio.** Make sure the whole `Notefy.vst3` folder was copied, not the
   inner `.vst3` binary; rescan in the Plugin Manager and restart FL Studio if the cache is stale.
 - **First build is slow.** The pinned nih-plug / eframe dependencies take several minutes on a
