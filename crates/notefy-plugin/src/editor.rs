@@ -1,5 +1,6 @@
 //! `nih_plug_egui` editor wiring `UiPipeline`, `NotefyUi`, and the Settings panel.
 
+use crate::clip::{analyze_audio_file, analyze_clip, decode_audio, export_midi_to_path};
 use crate::params::{AccidentalStyleParam, NotefyParams};
 use crate::pipeline::{AudioShared, UiPipeline};
 use crate::settings;
@@ -9,7 +10,24 @@ use nih_plug_egui::{create_egui_editor, resizable_window::ResizableWindow};
 use notefy_dsp::PitchEstimate;
 use notefy_ui::{NotefyUi, UiActions};
 use parking_lot::Mutex;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Tempo assumed when exporting the board; Notefy has no tempo parameter.
+const EXPORT_TEMPO_BPM: f64 = 120.0;
+
+fn audio_open_dialog() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("Audio", &["wav", "mp3", "flac", "ogg"])
+        .pick_file()
+}
+
+fn midi_save_dialog() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("MIDI", &["mid"])
+        .set_file_name("notefy.mid")
+        .save_file()
+}
 
 struct EditorUserState {
     ui: NotefyUi,
@@ -76,9 +94,48 @@ pub fn create(
                     if actions.clear_history {
                         pipeline.apply_actions(UiActions {
                             clear_history: true,
-                            toggle_accidental_style: false,
                             ..Default::default()
                         });
+                    }
+
+                    let config = pipeline.config();
+                    let noise_gate_db = state.params.noise_gate_db.value();
+
+                    if let Some(dropped) = actions.dropped_audio {
+                        match decode_audio(
+                            dropped.name,
+                            dropped.path.as_deref(),
+                            dropped.bytes.as_deref(),
+                        ) {
+                            Ok(clip) => {
+                                let analyzed = analyze_clip(clip, config, noise_gate_db);
+                                pipeline.load_analyzed_clip(analyzed);
+                            }
+                            Err(err) => nih_plug::nih_log!("Notefy: {err}"),
+                        }
+                    }
+
+                    if actions.open_audio {
+                        if let Some(path) = audio_open_dialog() {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "audio".to_owned());
+                            match analyze_audio_file(name, &path, config, noise_gate_db) {
+                                Ok(analyzed) => pipeline.load_analyzed_clip(analyzed),
+                                Err(err) => nih_plug::nih_log!("Notefy: {err}"),
+                            }
+                        }
+                    }
+
+                    if actions.export_midi {
+                        if let Some(path) = midi_save_dialog() {
+                            let events = pipeline.snapshot().events.to_vec();
+                            if let Err(err) = export_midi_to_path(&path, &events, EXPORT_TEMPO_BPM)
+                            {
+                                nih_plug::nih_log!("Notefy: could not write MIDI: {err}");
+                            }
+                        }
                     }
 
                     #[cfg(debug_assertions)]

@@ -9,6 +9,8 @@ use notefy_ui::{UiActions, VisualizerSnapshot};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::clip::{AnalyzedClip, LoadedClip};
+
 pub const RING_CAPACITY: usize = 256;
 const DEFAULT_WINDOW_SEC: f32 = 10.0;
 const STALL_TIMEOUT: Duration = Duration::from_millis(250);
@@ -81,6 +83,9 @@ pub struct UiPipeline {
     last_rx: Instant,
     config: TrackerConfig,
     window_sec: f32,
+    /// Clip loaded via drop/`Open`; live frames are ignored while this is `Some`.
+    loaded_clip: Option<LoadedClip>,
+    clip_duration_sec: Option<f64>,
 }
 
 impl UiPipeline {
@@ -98,6 +103,8 @@ impl UiPipeline {
             last_rx: Instant::now(),
             config,
             window_sec: DEFAULT_WINDOW_SEC,
+            loaded_clip: None,
+            clip_duration_sec: None,
         }
     }
 
@@ -118,9 +125,19 @@ impl UiPipeline {
             self.sample_rate = shared.sample_rate();
             self.tracker.set_sample_rate(self.sample_rate);
             self.history.reset();
+            self.clear_clip();
             self.current_pitch = None;
             self.epoch_seen = epoch;
             self.last_rx = now;
+        }
+
+        // A loaded clip replaces the live board: keep the ring drained so playback
+        // cannot append to the clip's notes.
+        if self.loaded_clip.is_some() {
+            while self.consumer.pop().is_ok() {}
+            self.current_pitch = None;
+            self.last_rx = now;
+            return;
         }
 
         while let Ok(est) = self.consumer.pop() {
@@ -143,11 +160,36 @@ impl UiPipeline {
             current_pitch: self.current_pitch,
             active_note: self.tracker.active_note(),
             events: self.history.events(),
-            now_sec: self.tracker.now_sec(),
+            now_sec: self.clip_duration_sec.unwrap_or(self.tracker.now_sec()),
             sample_rate: self.sample_rate,
             accidental_style: self.config.accidental_style,
             window_sec: self.window_sec,
         }
+    }
+
+    /// Replace the live board with an offline-analyzed clip (UI thread only).
+    pub fn load_analyzed_clip(&mut self, analyzed: AnalyzedClip) {
+        while self.consumer.pop().is_ok() {}
+        self.history.reset();
+        self.tracker.reset();
+        self.current_pitch = None;
+        for ev in analyzed.events {
+            let end_sec = ev.end_sec;
+            self.history.begin_event(ev);
+            self.history.close_active(end_sec);
+        }
+        self.loaded_clip = Some(analyzed.clip);
+        self.clip_duration_sec = Some(analyzed.duration_sec);
+    }
+
+    pub fn loaded_clip(&self) -> Option<&LoadedClip> {
+        self.loaded_clip.as_ref()
+    }
+
+    /// Drop the loaded clip so live detection resumes at the current board.
+    pub fn clear_clip(&mut self) {
+        self.loaded_clip = None;
+        self.clip_duration_sec = None;
     }
 
     pub fn config(&self) -> TrackerConfig {
@@ -175,6 +217,7 @@ impl UiPipeline {
     pub fn apply_actions(&mut self, actions: UiActions) {
         if actions.clear_history {
             self.history.clear();
+            self.clear_clip();
         }
         if actions.toggle_accidental_style {
             self.config.accidental_style = match self.config.accidental_style {
@@ -189,7 +232,7 @@ impl UiPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notefy_dsp::midi_to_hz;
+    use notefy_dsp::{midi_to_hz, NoteEvent};
 
     const SR: f32 = 48_000.0;
     const HOP: u64 = 256;
@@ -382,7 +425,6 @@ mod tests {
 
         pipe.apply_actions(UiActions {
             clear_history: true,
-            toggle_accidental_style: false,
             ..Default::default()
         });
 
@@ -390,6 +432,64 @@ mod tests {
         assert_eq!(snap.events.len(), 1);
         assert_eq!(snap.events[0].midi, 64);
         assert!(snap.events[0].is_active);
+    }
+
+    fn analyzed_a4_clip() -> AnalyzedClip {
+        AnalyzedClip {
+            clip: LoadedClip {
+                name: "clip.wav".to_owned(),
+                sample_rate: SR,
+                samples: vec![0.0; 8],
+            },
+            events: vec![NoteEvent {
+                id: 1,
+                midi: 69,
+                start_sec: 0.1,
+                end_sec: 0.9,
+                avg_cents: 2.0,
+                confidence: 0.9,
+                is_active: false,
+            }],
+            duration_sec: 1.0,
+        }
+    }
+
+    #[test]
+    fn load_analyzed_clip_clears_previous_notes() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let t0 = Instant::now();
+
+        push_note(&mut prod, 60, 1, 20);
+        pipe.pump_at(&shared, t0);
+        assert_eq!(pipe.snapshot().events.len(), 1);
+
+        pipe.load_analyzed_clip(analyzed_a4_clip());
+        let snap = pipe.snapshot();
+        assert_eq!(snap.events.len(), 1, "previous C4 must be cleared");
+        assert_eq!(snap.events[0].midi, 69);
+        assert!(!snap.events[0].is_active);
+        assert_eq!(snap.now_sec, 1.0);
+        assert_eq!(
+            pipe.loaded_clip().map(|c| c.name.as_str()),
+            Some("clip.wav")
+        );
+
+        // Live playback must not append to the clip's board.
+        push_note(&mut prod, 57, 21, 20);
+        pipe.pump_at(&shared, t0 + Duration::from_millis(16));
+        let snap = pipe.snapshot();
+        assert_eq!(snap.events.len(), 1);
+        assert_eq!(snap.events[0].midi, 69);
+        assert!(snap.current_pitch.is_none());
+        assert_eq!(snap.now_sec, 1.0);
+
+        // Clear drops the clip and live notes appear again.
+        pipe.apply_actions(UiActions {
+            clear_history: true,
+            ..Default::default()
+        });
+        assert!(pipe.loaded_clip().is_none());
+        assert!(pipe.snapshot().events.is_empty());
     }
 
     #[test]
@@ -451,7 +551,6 @@ mod tests {
         }
 
         pipe.apply_actions(UiActions {
-            clear_history: false,
             toggle_accidental_style: true,
             ..Default::default()
         });
@@ -462,7 +561,6 @@ mod tests {
         }
 
         pipe.apply_actions(UiActions {
-            clear_history: false,
             toggle_accidental_style: true,
             ..Default::default()
         });

@@ -27,6 +27,8 @@ rtrb = "0.3"
 hound = "3.5"
 assert_no_alloc = "1.1"
 parking_lot = "0.12"
+symphonia = { version = "0.5", default-features = false, features = ["wav", "mp3", "flac", "ogg", "pcm", "vorbis"] }
+rfd = "0.15"
 
 notefy-dsp = { path = "crates/notefy-dsp" }
 notefy-ui = { path = "crates/notefy-ui" }
