@@ -383,6 +383,7 @@ mod tests {
         pipe.apply_actions(UiActions {
             clear_history: true,
             toggle_accidental_style: false,
+            ..Default::default()
         });
 
         let snap = pipe.snapshot();
@@ -452,6 +453,7 @@ mod tests {
         pipe.apply_actions(UiActions {
             clear_history: false,
             toggle_accidental_style: true,
+            ..Default::default()
         });
         {
             let snap = pipe.snapshot();
@@ -462,6 +464,7 @@ mod tests {
         pipe.apply_actions(UiActions {
             clear_history: false,
             toggle_accidental_style: true,
+            ..Default::default()
         });
         {
             let snap = pipe.snapshot();
