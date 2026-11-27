@@ -8,8 +8,8 @@
 
 - Extend `VisualizerSnapshot<'a>` in `crates/notefy-ui/src/lib.rs` with `pub active_notes: &'a [NoteInfo]` (keeping `active_note: Option<NoteInfo>` for primary-note cents/Hz readout; `active_notes` holds all active voices sorted by MIDI ascending).
 - Update `crates/notefy-ui/src/hud.rs` to display all active notes when `active_notes.len() > 1` (primary note + cents meter, plus compact note badges/chips for all sounding voices), while keeping the single-note HUD layout identical when `<= 1` note is active.
-- Update `crates/notefy-ui/src/timeline.rs` (`max_event_end`) to scan active/recent events rather than assuming `events.last()` is the sole active event, and verify overlapping `NoteEvent` blocks render without visual overlap artifacts.
-- Update `crates/notefy-ui/examples/preview.rs` with a chord/polyphonic toggle (e.g. `P` key) to preview multi-note HUD and overlapping piano-roll blocks.
+- Update `crates/notefy-ui/src/timeline.rs` (`max_event_end` and `visible_events`) to handle overlapping concurrent active/long notes rather than assuming `events.last()` is the sole active event or that `end_sec` is monotonic.
+- Update `crates/notefy-ui/examples/preview.rs` with a chord/polyphonic toggle (`P` key and `--poly` CLI flag) to preview multi-note HUD and overlapping piano-roll blocks.
 - Update the `VisualizerSnapshot` struct literal in `crates/notefy-plugin/src/pipeline.rs` to supply `active_notes: &[]` so the workspace compiles cleanly at this checkpoint (full wiring happens in `p4-plugin-integration`).
 
 ## Dependencies & Ownership

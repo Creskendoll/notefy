@@ -44,10 +44,12 @@ pub struct PitchFrame {
     - `voice_count = 1`
   - Else `voice_count = 0`.
 - `pub fn primary_estimate(&self) -> PitchEstimate`:
+  - Sanitizes `rms_db`: `let rms_db = if self.rms_db.is_finite() { self.rms_db } else { -120.0 };`.
   - If `let Some(v) = self.voices().first()` and `v.frequency_hz.is_finite() && v.frequency_hz > 0.0`:
-    - `PitchEstimate { frequency_hz: v.frequency_hz, confidence: v.confidence.clamp(0.0, 1.0), rms_db: self.rms_db, is_voiced: true, timestamp_samples: self.timestamp_samples }`
+    - `let confidence = if v.confidence.is_finite() { v.confidence.clamp(0.0, 1.0) } else { 0.0 };`
+    - `PitchEstimate { frequency_hz: v.frequency_hz, confidence, rms_db, is_voiced: true, timestamp_samples: self.timestamp_samples }`
   - Else:
-    - `PitchEstimate { frequency_hz: 0.0, confidence: 0.0, rms_db: self.rms_db, is_voiced: false, timestamp_samples: self.timestamp_samples }`
+    - `PitchEstimate { frequency_hz: 0.0, confidence: 0.0, rms_db, is_voiced: false, timestamp_samples: self.timestamp_samples }`
 
 ### Re-exports (`crates/notefy-dsp/src/lib.rs`)
 

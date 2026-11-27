@@ -19,3 +19,10 @@ When `VisualizerSnapshot.active_notes` contains 2 or more `NoteInfo` entries, th
 #### Scenario: Earlier active event outlives later completed event
 - **WHEN** `events` contains `[NoteEvent { start_sec: 0.0, end_sec: 1.0, is_active: true }, NoteEvent { start_sec: 0.5, end_sec: 0.8, is_active: false }]` and `render_now = 2.5`
 - **THEN** `max_event_end(events, 2.5)` returns `2.5` (not `0.8`)
+
+### Requirement: Timeline visibility retains overlapping sustained notes
+`timeline::visible_events` MUST include any event whose `[start_sec, end_sec]` (or active span) overlaps `[view_end_sec - view_span_sec, view_end_sec]`, even when shorter completed notes appear after it in the slice.
+
+#### Scenario: Sustained bass note precedes shorter completed melody notes
+- **WHEN** `events` contains `[C2 (0.0..=20.0), E4 (1.0..=2.0), G4 (3.0..=4.0)]` and `visible_events(events, 15.0, 5.0)` is called (window `[10.0, 15.0]`)
+- **THEN** the returned slice contains C2 (index `0`) rather than skipping it via binary search on non-monotonic `end_sec`

@@ -23,3 +23,7 @@
 #### Scenario: Convert unvoiced or non-finite monophonic estimate to PitchFrame
 - **WHEN** `PitchFrame::from_mono(est)` is called with `est.is_voiced == false` or `est.frequency_hz = f32::NAN`
 - **THEN** `voice_count` is `0`, `voices()` is empty, and `primary_estimate().is_voiced` is `false`
+
+#### Scenario: primary_estimate sanitizes non-finite confidence and rms_db
+- **WHEN** a `PitchFrame` is constructed directly with `voices[0] = PitchVoice { frequency_hz: 440.0, confidence: f32::NAN }`, `voice_count = 1`, and `rms_db = f32::NAN`
+- **THEN** `primary_estimate()` returns `is_voiced == true`, `confidence == 0.0`, and `rms_db == -120.0` (no `NaN` or `inf` emitted)

@@ -14,7 +14,11 @@ When `max_voices` is in `2..=8`, `PitchDetector` MUST detect simultaneous voiced
 
 #### Scenario: Detect C major triad (C4, E4, G4)
 - **WHEN** `PitchDetector` with `max_voices == 4` processes 0.5 s of synthesized harmonic C4 (261.63 Hz) + E4 (329.63 Hz) + G4 (392.00 Hz) at 48000 Hz
-- **THEN** stabilized voiced frames report `voice_count == 3` with detected frequencies matching C4, E4, and G4 within `±25 cents`
+- **THEN** stabilized voiced frames report `voice_count == 3` with detected frequencies matching C4, E4, and G4 within `±25 cents` and each voice having `confidence >= 0.60` (compatible with `TrackerConfig::default().min_confidence`)
+
+#### Scenario: Detect octave dyad (C4 + C5)
+- **WHEN** `PitchDetector` with `max_voices == 4` processes 0.5 s of synthesized harmonic C4 (261.63 Hz) + C5 (523.25 Hz) at 48000 Hz
+- **THEN** stabilized voiced frames report both C4 and C5 within `±25 cents` without harmonic subtraction erasing C5
 
 #### Scenario: Enforce max_voices upper bound
 - **WHEN** `PitchDetector` with `max_voices == 2` processes a 3-note chord (C4 + E4 + G4)
