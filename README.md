@@ -2,6 +2,18 @@
 
 A real-time monophonic note detection and visualization audio plugin (VST3 / CLAP + standalone) built in Rust. Audio passes through untouched with zero latency.
 
+![Notefy UI preview](docs/preview.png)
+
+## Features & Controls
+
+- **Live pitch & tuning HUD**: displays the active note, frequency, cents meter, and an opt-in confidence meter (**Show Confidence Meter** in Settings).
+- **File menu & drag-and-drop**: `File → Open Audio...` (or drag-and-drop `.wav`, `.mp3`, `.flac`, `.ogg`) to analyze clips offline; `File → Export MIDI...` to export SMF Format 0.
+- **Seek bar & punch-in recording**: left-anchored timeline from `0:00`, interactive top seek bar to punch-in re-record from any timestamp, mute/bypass-safe note persistence, and **Sync Transport** enabled by default in Settings.
+- **Piano-roll navigation & editing**:
+  - **Left-click** a note block to audition it; **right-click** or **right-drag** over notes to delete them.
+  - **Ctrl + Right-Click**: zoom to fit; **Double-click**: restore auto-framing.
+  - **Ctrl + Wheel** / **Alt + Wheel**: horizontal / vertical zoom; **Shift + Wheel** / **Middle-drag**: pan.
+
 ## Quickstart
 
 ### Prerequisites
@@ -43,7 +55,7 @@ Run the standalone `eframe 0.31` UI preview with a scripted 16-second looping me
 cargo run -p notefy-ui --example preview
 ```
 
-Preview keyboard shortcuts: `Space` toggles silence, `L` toggles a sustained long note, `E` toggles a hostile edge-case snapshot.
+Preview keyboard shortcuts: `Space` toggles silence, `L` toggles a sustained long note, `E` toggles a hostile edge-case snapshot, `C` toggles the confidence meter. Pass `--screenshot <path>` to render a PNG of the preview window and exit.
 
 ## Standalone
 
@@ -125,9 +137,9 @@ CLAP install paths (`target/bundled/Notefy.clap`):
 
 ```
 crates/
-├── notefy-dsp     # Pure Rust (std + realfft only) — MPM pitch detector, note tracker, history, WAV CLIs
-├── notefy-ui      # egui 0.31 + notefy-dsp (no nih_plug) — dark theme, HUD, scrolling timeline, preview
-└── notefy-plugin  # nih_plug + nih_plug_egui (pinned git rev) — VST3/CLAP/standalone wrapper & pipeline
+├── notefy-dsp     # Pure Rust (std + realfft only) — MPM pitch detector, note tracker, permanent history, MIDI export, WAV CLIs
+├── notefy-ui      # egui 0.31 + notefy-dsp (no nih_plug) — dark theme, HUD, File menu, seek bar, interactive piano roll, preview
+└── notefy-plugin  # nih_plug + nih_plug_egui (pinned git rev) — VST3/CLAP/standalone wrapper, clip import, audition synth, params & transport sync
 xtask/             # nih_plug_xtask bundler
 ```
 
@@ -139,7 +151,7 @@ xtask/             # nih_plug_xtask bundler
 - **Pitch range**: A0 (27.5 Hz) – C7 (2093 Hz) required (±5 cents on clean tones); display supports A0–C8 (4186 Hz).
 - **Latency**: 0 samples audio passthrough latency; visual detection lag up to ~85 ms for low notes (A0–C2, long window) and ~25 ms above 75 Hz (short window).
 - **Repeated notes**: fast re-attacks of the same pitch without a silent gap merge into one note event.
-- **Audio-time scrolling**: the timeline advances with audio samples and pauses when the host stops calling `process()`.
+- **Audio-time scrolling**: the timeline advances with audio samples and pauses when host transport is paused (with **Sync Transport** enabled by default) or when the host stops calling `process()`.
 
 ## Iteration 2 Roadmap
 
