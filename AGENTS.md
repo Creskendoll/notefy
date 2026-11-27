@@ -1,6 +1,6 @@
 # Notefy — Agent Instructions
 
-Notefy is a real-time monophonic note detection and visualization audio plugin (VST3 / CLAP + standalone) built in Rust.
+Notefy is a real-time monophonic (MPM) and polyphonic (multi-F0, up to 8 voices) note detection and visualization audio plugin (VST3 / CLAP + standalone) built in Rust.
 
 ## 1. Hard Invariants
 
