@@ -7,7 +7,10 @@
 //! - `C`: toggle the opt-in confidence meter (hidden by default)
 //!
 //! The top seek bar requests playback jumps via `UiActions::seek_to_sec`.
+//!
+//! `--screenshot <path>` renders a few seconds, saves a PNG of the window, and exits.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
@@ -215,10 +218,12 @@ struct PreviewApp {
     hostile_events: Vec<NoteEvent>,
     fps_last_update: Instant,
     fps_frames: u32,
+    screenshot: Option<PathBuf>,
+    screenshot_requested: bool,
 }
 
 impl PreviewApp {
-    fn new() -> Self {
+    fn new(screenshot: Option<PathBuf>) -> Self {
         let now = Instant::now();
         let mut hostile_events = Vec::with_capacity(100_000);
         for i in 0..100_000u64 {
@@ -247,7 +252,12 @@ impl PreviewApp {
             });
         }
         Self {
-            ui: NotefyUi::new(),
+            ui: {
+                let mut ui = NotefyUi::new();
+                // Screenshot runs show the meter so the capture includes it.
+                ui.set_show_confidence_meter(screenshot.is_some());
+                ui
+            },
             started_at: now,
             time_offset: 0.0,
             events: Vec::with_capacity(MAX_HISTORY),
@@ -260,6 +270,8 @@ impl PreviewApp {
             hostile_events,
             fps_last_update: now,
             fps_frames: 0,
+            screenshot,
+            screenshot_requested: false,
         }
     }
 
@@ -484,13 +496,110 @@ impl eframe::App for PreviewApp {
         if let Some(t) = actions.seek_to_sec {
             self.time_offset = t - self.started_at.elapsed().as_secs_f64();
         }
+        if let Some(id) = actions.delete_note_id {
+            self.events.retain(|e| e.id != id);
+        }
+
+        if let Some(path) = self.screenshot.clone() {
+            let shot = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(image) = shot {
+                match save_png(&path, &image) {
+                    Ok(()) => eprintln!("screenshot saved: {}", path.display()),
+                    Err(err) => eprintln!("screenshot failed: {err}"),
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if !self.screenshot_requested && self.started_at.elapsed().as_secs_f64() > 3.0 {
+                // Long enough for completed blocks and an active note to be on screen.
+                self.screenshot_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            }
+        }
 
         self.update_fps_title(ctx);
         ctx.request_repaint();
     }
 }
 
+/// Minimal 8-bit RGBA PNG writer (zlib stored blocks), so no image dependency is needed.
+fn save_png(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    0xEDB8_8320 ^ (crc >> 1)
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1_u32, 0_u32);
+        for &byte in data {
+            a = (a + byte as u32) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        (b << 16) | a
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let [w, h] = image.size;
+    let mut raw = Vec::with_capacity((w * 4 + 1) * h);
+    for y in 0..h {
+        raw.push(0); // filter: none
+        for x in 0..w {
+            raw.extend_from_slice(&image.pixels[y * w + x].to_array());
+        }
+    }
+
+    let mut z = vec![0x78, 0x01]; // zlib header, no compression preset
+    let mut blocks = raw.chunks(65_535).peekable();
+    while let Some(block) = blocks.next() {
+        z.push(u8::from(blocks.peek().is_none()));
+        z.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        z.extend_from_slice(block);
+    }
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8 bits/channel, RGBA, no interlace
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &z);
+    chunk(&mut png, b"IEND", &[]);
+    std::fs::write(path, png)
+}
+
 fn main() -> eframe::Result {
+    let mut screenshot = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--screenshot" {
+            screenshot = Some(PathBuf::from(args.next().unwrap_or_else(|| {
+                eprintln!("usage: preview [--screenshot <path>]");
+                std::process::exit(2);
+            })));
+        }
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 520.0])
@@ -501,9 +610,9 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Notefy Preview",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             notefy_ui::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(PreviewApp::new()))
+            Ok(Box::new(PreviewApp::new(screenshot)))
         }),
     )
 }

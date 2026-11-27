@@ -63,6 +63,8 @@ pub struct UiActions {
     pub audition_note: Option<NoteEvent>,
     /// User clicked/dragged the playlist seek bar; the host seeks playback (`p7c`).
     pub seek_to_sec: Option<f64>,
+    /// User right-clicked a completed note; the host removes it from its history.
+    pub delete_note_id: Option<u64>,
 }
 
 pub(crate) struct NotefyViewState {
@@ -826,6 +828,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn confidence_meter_fits_inside_hud_band_when_enabled() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        ui.set_show_confidence_meter(true);
+
+        for (w, h) in [(900.0, 520.0), (480.0, 300.0)] {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+            let _ = run_frame(&ctx, &mut ui, &base_snapshot(5.0), rect, vec![]);
+            let hud = egui::Rect::from_min_size(
+                egui::Pos2::new(0.0, theme::MENU_BAR_HEIGHT),
+                egui::vec2(w, theme::HUD_HEIGHT),
+            );
+            let r = ui.last_hud_rects;
+            assert!(
+                r.conf_bar.height() >= 4.0,
+                "track too thin: {:?}",
+                r.conf_bar
+            );
+            assert!(
+                hud.contains_rect(r.conf_bar),
+                "meter {:?} clipped by HUD {hud:?}",
+                r.conf_bar
+            );
+            assert!(
+                r.conf_bar.top() > hud.center().y,
+                "meter must sit below the tuning track"
+            );
+            assert!(!r.conf_bar.intersects(r.clear));
+            assert!(!r.conf_bar.intersects(r.accidental));
+            assert_eq!(r.conf_fill.min, r.conf_bar.min);
+            assert!((r.conf_fill.height() - r.conf_bar.height()).abs() < 1e-4);
+            assert!(
+                (r.conf_fill.width() - r.conf_bar.width() * 0.92).abs() <= 1.0,
+                "fill {} != 92% of {}",
+                r.conf_fill.width(),
+                r.conf_bar.width()
+            );
+        }
+
+        // 0% confidence still shows the track (it gets a border); only the fill is empty.
+        let mut quiet = base_snapshot(5.0);
+        if let Some(p) = quiet.current_pitch.as_mut() {
+            p.confidence = 0.0;
+        }
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let _ = run_frame(&ctx, &mut ui, &quiet, rect, vec![]);
+        let r = ui.last_hud_rects;
+        assert!(r.conf_bar.width() > 0.0 && r.conf_bar.height() > 0.0);
+        assert_eq!(r.conf_fill.width(), 0.0);
+    }
+
     /// One note block (id 7, A4) at 4..6 s.
     fn note_events() -> [NoteEvent; 1] {
         [NoteEvent {
@@ -964,6 +1019,125 @@ mod tests {
             vec![egui::Event::PointerMoved(end), middle(end, false)],
         );
         assert!(act.audition_note.is_none());
+    }
+
+    #[test]
+    fn right_click_and_right_drag_delete_notes_while_ctrl_right_click_zooms() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let events = note_events();
+        let snapshot = note_snapshot(&events);
+
+        let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
+        let canvas = ui.state.last_canvas_rect;
+        ui.state.follow_live = false;
+        ui.state.manual_view = true;
+        ui.state.view = (48.0, 72.0);
+        ui.state.view_span_sec = 10.0;
+        ui.state.view_start_sec = 0.0;
+
+        let on_note = egui::pos2(
+            timeline::time_to_x(5.0, 10.0, 10.0, canvas),
+            timeline::midi_to_y(69.0, 48.0, 72.0, canvas),
+        );
+        let empty = egui::pos2(
+            timeline::time_to_x(1.0, 10.0, 10.0, canvas),
+            timeline::midi_to_y(69.0, 48.0, 72.0, canvas),
+        );
+        let secondary = |pos, pressed, modifiers| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers,
+        };
+
+        // Plain right-click deletes the completed note under the pointer.
+        let press = run_frame(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            vec![
+                egui::Event::PointerMoved(on_note),
+                secondary(on_note, true, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(press.delete_note_id, Some(7));
+        let release = run_frame(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            vec![secondary(on_note, false, egui::Modifiers::NONE)],
+        );
+        assert!(release.delete_note_id.is_none(), "one-frame pulse");
+
+        // Right-drag from empty space onto the note also deletes it.
+        let _ = run_frame(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            vec![
+                egui::Event::PointerMoved(empty),
+                secondary(empty, true, egui::Modifiers::NONE),
+            ],
+        );
+        let drag = run_frame(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            vec![egui::Event::PointerMoved(on_note)],
+        );
+        assert_eq!(drag.delete_note_id, Some(7));
+        let _ = run_frame(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            vec![secondary(on_note, false, egui::Modifiers::NONE)],
+        );
+
+        // Ctrl + Right-Click still zooms to fit and never deletes.
+        let _ = run_frame_at_mods(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            vec![
+                egui::Event::PointerMoved(on_note),
+                secondary(on_note, true, egui::Modifiers::CTRL),
+            ],
+            Some(1.0),
+            egui::Modifiers::CTRL,
+        );
+        let zoomed = run_frame_at_mods(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            vec![secondary(on_note, false, egui::Modifiers::CTRL)],
+            Some(1.1),
+            egui::Modifiers::CTRL,
+        );
+        assert!(
+            zoomed.delete_note_id.is_none(),
+            "Ctrl+right-click must zoom"
+        );
+        assert!(!ui.state.follow_live);
+        assert!(
+            (ui.state.view_span_sec - 2.2).abs() < 0.01,
+            "span {}",
+            ui.state.view_span_sec
+        );
+        assert!(
+            (ui.state.view.0 - 65.0).abs() < 0.01,
+            "view {:?}",
+            ui.state.view
+        );
     }
 
     #[test]

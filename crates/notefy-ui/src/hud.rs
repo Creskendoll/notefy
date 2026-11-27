@@ -127,6 +127,9 @@ fn show_inner(
     paint_note_readout(&painter, left_rect, snapshot);
     let conf = paint_tuning_bar(&painter, center_rect, snapshot, show_confidence_meter);
     let mut rects = draw_right_controls(ui, right_rect, snapshot, &mut actions);
+    // The button scope re-advances the parent cursor to its own min_rect; keep the full HUD band
+    // so the timeline below can never paint over the confidence meter.
+    ui.advance_cursor_after_rect(hud_rect);
     if let Some((conf_bar, conf_fill)) = conf {
         rects[2] = conf_bar;
         rects[3] = conf_fill;
@@ -205,14 +208,23 @@ fn paint_tuning_bar(
         return None;
     }
 
+    // Track, scale labels, then the optional confidence meter are one centered stack, so the
+    // meter stays inside the HUD band instead of being pushed past the bottom edge.
     let bar_h = 18.0_f32.min(rect.height() * 0.32);
-    let bar_y = if show_confidence_meter {
-        rect.top() + 18.0
+    const LABEL_GAP: f32 = 6.0;
+    const LABEL_H: f32 = 14.0;
+    const CONF_TEXT_H: f32 = 13.0;
+    const CONF_BAR_H: f32 = 6.0;
+    let stack_h = if show_confidence_meter {
+        bar_h + LABEL_GAP + LABEL_H + CONF_TEXT_H + CONF_BAR_H
     } else {
-        rect.center().y - bar_h * 0.5
+        bar_h
     };
+    let stack_top = (rect.center().y - stack_h * 0.5)
+        .max(rect.top())
+        .min((rect.bottom() - stack_h).max(rect.top()));
     let bar_rect = Rect::from_min_size(
-        Pos2::new(rect.left(), bar_y),
+        Pos2::new(rect.left(), stack_top),
         egui::vec2(rect.width(), bar_h),
     );
 
@@ -276,8 +288,8 @@ fn paint_tuning_bar(
     }
 
     // Scale labels below the track
-    let label_y = bar_rect.bottom() + 6.0;
-    if label_y + 10.0 <= rect.bottom() {
+    let label_y = bar_rect.bottom() + LABEL_GAP;
+    if label_y + LABEL_H <= rect.bottom() {
         let font = FontId::monospace(10.5);
         painter.text(
             Pos2::new(bar_rect.left(), label_y),
@@ -311,7 +323,11 @@ fn paint_tuning_bar(
         Some(p) if p.confidence.is_finite() => p.confidence.clamp(0.0, 1.0),
         _ => 0.0,
     };
-    let meter_top = label_y + 14.0;
+    let meter_top = label_y + LABEL_H;
+    if meter_top + CONF_TEXT_H + CONF_BAR_H > rect.bottom() {
+        // Shrunken HUD: no room for the meter; hide it rather than clip it.
+        return None;
+    }
     let font = FontId::monospace(10.0);
     painter.text(
         Pos2::new(rect.left(), meter_top),
@@ -328,8 +344,8 @@ fn paint_tuning_bar(
         theme::TEXT_MUTED,
     );
     let conf_bar = Rect::from_min_size(
-        Pos2::new(rect.left(), meter_top + 13.0),
-        egui::vec2(rect.width(), 6.0),
+        Pos2::new(rect.left(), meter_top + CONF_TEXT_H),
+        egui::vec2(rect.width(), CONF_BAR_H),
     );
     painter.rect_filled(conf_bar, CornerRadius::same(2), theme::BG);
     let conf_fill = Rect::from_min_size(
@@ -339,6 +355,13 @@ fn paint_tuning_bar(
     if conf > 0.0 {
         painter.rect_filled(conf_fill, CornerRadius::same(2), theme::ACCENT);
     }
+    // Border on top of the fill, so the empty track is still visible at 0% confidence.
+    painter.rect_stroke(
+        conf_bar,
+        CornerRadius::same(2),
+        Stroke::new(1.0_f32, theme::GRID),
+        StrokeKind::Inside,
+    );
     Some((conf_bar, conf_fill))
 }
 
