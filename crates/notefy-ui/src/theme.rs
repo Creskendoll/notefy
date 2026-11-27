@@ -17,6 +17,8 @@ pub const ACTIVE_NOTE: Color32 = Color32::from_rgb(0xFF, 0xB7, 0x4D);
 pub const TUNE_GREEN: Color32 = Color32::from_rgb(0x4C, 0xCF, 0x70);
 pub const TUNE_AMBER: Color32 = Color32::from_rgb(0xFF, 0xB7, 0x4D);
 pub const TUNE_RED: Color32 = Color32::from_rgb(0xEF, 0x53, 0x50);
+/// Translucent drop-zone overlay tint (premultiplied accent @ 16% alpha).
+pub const DROP_OVERLAY: Color32 = Color32::from_rgba_premultiplied(0x0C, 0x1E, 0x27, 0x28);
 
 // Layout & geometry constants
 pub const HUD_HEIGHT: f32 = 120.0;

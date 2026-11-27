@@ -77,6 +77,7 @@ pub fn create(
                         pipeline.apply_actions(UiActions {
                             clear_history: true,
                             toggle_accidental_style: false,
+                            ..Default::default()
                         });
                     }
 

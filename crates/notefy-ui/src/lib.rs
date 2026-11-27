@@ -24,11 +24,40 @@ pub struct VisualizerSnapshot<'a> {
     pub window_sec: f32,
 }
 
+/// An audio file dropped onto the window (`p5c` decodes it; this crate never touches bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedAudio {
+    pub name: String,
+    pub path: Option<std::path::PathBuf>,
+    pub bytes: Option<std::sync::Arc<[u8]>>,
+}
+
+impl DroppedAudio {
+    fn from_file(file: egui::DroppedFile) -> Self {
+        let name = if file.name.is_empty() {
+            match file.path.as_deref().and_then(|p| p.file_name()) {
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => "dropped_audio".to_owned(),
+            }
+        } else {
+            file.name
+        };
+        Self {
+            name,
+            path: file.path,
+            bytes: file.bytes,
+        }
+    }
+}
+
 /// Requests the host of the UI (plugin / preview) must apply.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UiActions {
     pub clear_history: bool,
     pub toggle_accidental_style: bool,
+    pub export_midi: bool,
+    pub open_audio: bool,
+    pub dropped_audio: Option<DroppedAudio>,
 }
 
 pub(crate) struct NotefyViewState {
@@ -132,6 +161,10 @@ impl NotefyUi {
             }
             timeline::show(ui, snapshot, &mut self.state, render_now, dt);
         });
+
+        if let Some(file) = ui.ctx().input(|i| i.raw.dropped_files.first().cloned()) {
+            actions.dropped_audio = Some(DroppedAudio::from_file(file));
+        }
 
         actions
     }
@@ -263,6 +296,32 @@ mod tests {
             time,
             events,
             modifiers,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    actions = ui_state.show(ui, snapshot);
+                });
+        });
+        actions
+    }
+
+    /// Frame with drag-and-drop payloads (what `egui-winit` fills in on a real drop).
+    fn run_frame_with_files(
+        ctx: &egui::Context,
+        ui_state: &mut NotefyUi,
+        snapshot: &VisualizerSnapshot<'_>,
+        screen_rect: egui::Rect,
+        hovered: Vec<egui::HoveredFile>,
+        dropped: Vec<egui::DroppedFile>,
+    ) -> UiActions {
+        let mut actions = UiActions::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            hovered_files: hovered,
+            dropped_files: dropped,
             ..Default::default()
         };
         let _ = ctx.run(raw, |ctx| {
@@ -643,6 +702,133 @@ mod tests {
         // Next frame without click must reset
         let next = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
         assert_eq!(next, UiActions::default());
+    }
+
+    #[test]
+    fn dropped_file_populates_ui_actions() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui_state = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = base_snapshot(5.0);
+
+        // Hovering only paints the overlay; nothing is emitted.
+        let act = run_frame_with_files(
+            &ctx,
+            &mut ui_state,
+            &snap,
+            rect,
+            vec![egui::HoveredFile::default()],
+            vec![],
+        );
+        assert_eq!(act.dropped_audio, None);
+
+        // Dropping forwards the file metadata; the name falls back to the path filename.
+        let act = run_frame_with_files(
+            &ctx,
+            &mut ui_state,
+            &snap,
+            rect,
+            vec![],
+            vec![egui::DroppedFile {
+                path: Some(std::path::PathBuf::from("test.wav")),
+                ..Default::default()
+            }],
+        );
+        let dropped = act.dropped_audio.expect("dropped_audio");
+        assert_eq!(dropped.path, Some(std::path::PathBuf::from("test.wav")));
+        assert_eq!(dropped.name, "test.wav");
+        assert_eq!(dropped.bytes, None);
+
+        // One-frame pulse: the next normal frame clears it.
+        let act = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        assert_eq!(act.dropped_audio, None);
+    }
+
+    #[test]
+    fn midi_button_disabled_when_empty_and_enabled_with_events() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui_state = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+        // Empty history: clicking the button rect must not emit `export_midi`.
+        let empty = base_snapshot(5.0);
+        let _ = run_frame(&ctx, &mut ui_state, &empty, rect, vec![]);
+        let pos = ui_state.last_hud_rects.midi.center();
+        let act = click_at(&ctx, &mut ui_state, &empty, rect, pos);
+        assert!(!act.export_midi);
+
+        // One event: the same click emits `export_midi`.
+        let events = [NoteEvent {
+            id: 1,
+            midi: 60,
+            start_sec: 4.0,
+            end_sec: 5.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: false,
+        }];
+        let with_events = VisualizerSnapshot {
+            events: &events,
+            ..empty
+        };
+        let _ = run_frame(&ctx, &mut ui_state, &with_events, rect, vec![]);
+        let pos = ui_state.last_hud_rects.midi.center();
+        let act = click_at(&ctx, &mut ui_state, &with_events, rect, pos);
+        assert!(act.export_midi);
+        assert!(!act.open_audio);
+        assert!(!act.clear_history);
+    }
+
+    #[test]
+    fn open_button_emits_open_audio_action() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui_state = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = base_snapshot(5.0);
+
+        let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        let pos = ui_state.last_hud_rects.open.center();
+        let act = click_at(&ctx, &mut ui_state, &snap, rect, pos);
+        assert!(act.open_audio);
+        assert!(!act.export_midi);
+        assert!(!act.clear_history);
+        assert!(!act.toggle_accidental_style);
+    }
+
+    #[test]
+    fn hud_fits_at_480px_min_width() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui_state = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 300.0));
+        let snap = base_snapshot(5.0);
+
+        let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        let hud = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, theme::HUD_HEIGHT));
+        let r = ui_state.last_hud_rects;
+        for (name, btn) in [
+            ("open", r.open),
+            ("midi", r.midi),
+            ("freeze", r.freeze),
+            ("clear", r.clear),
+            ("accidental", r.accidental),
+            ("live", r.live),
+        ] {
+            assert!(
+                btn.width() > 0.0 && btn.height() > 0.0,
+                "{name} button has no size: {btn:?}"
+            );
+            assert!(
+                hud.contains_rect(btn),
+                "{name} button {btn:?} overflows the {hud:?} HUD band"
+            );
+        }
+        // Right-to-left row must not overlap itself.
+        assert!(r.open.right() <= r.midi.left() + 0.5);
+        assert!(r.midi.right() <= r.freeze.left() + 0.5);
     }
 
     #[test]

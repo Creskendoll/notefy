@@ -38,6 +38,8 @@ pub(crate) struct HudButtonRects {
     pub accidental: Rect,
     #[allow(dead_code)] // populated for tests; read by P4B Live-pill tests
     pub live: Rect,
+    pub midi: Rect,
+    pub open: Rect,
 }
 
 #[cfg(test)]
@@ -48,6 +50,8 @@ impl Default for HudButtonRects {
             clear: Rect::NOTHING,
             accidental: Rect::NOTHING,
             live: Rect::NOTHING,
+            midi: Rect::NOTHING,
+            open: Rect::NOTHING,
         }
     }
 }
@@ -91,10 +95,10 @@ fn show_inner(
     frozen: &mut bool,
     frozen_now_sec: &mut f64,
     follow_live: &mut bool,
-) -> (UiActions, [Rect; 4]) {
+) -> (UiActions, [Rect; 6]) {
     let avail = ui.available_size();
     let mut actions = UiActions::default();
-    let zero_rects = [Rect::NOTHING; 4];
+    let zero_rects = [Rect::NOTHING; 6];
 
     if avail.x <= 0.0 || avail.y <= 0.0 {
         return (actions, zero_rects);
@@ -111,13 +115,13 @@ fn show_inner(
         return (actions, zero_rects);
     }
 
-    // Proportions adapt cleanly down to the 480 px minimum width.
+    // Proportions adapt cleanly down to the 480 px minimum width; the button row is fixed-width
+    // (Open + MIDI + Freeze + Clear + #/b + Live = 264 px), so it gets priority over the tuning bar.
+    let controls_w = 268.0_f32.min(inner.width());
     let left_w = (inner.width() * 0.28)
         .clamp(118.0, 175.0)
-        .min(inner.width());
-    let right_w = (inner.width() * 0.30)
-        .clamp(142.0, 190.0)
-        .min((inner.width() - left_w).max(0.0));
+        .min((inner.width() - controls_w).max(0.0));
+    let right_w = controls_w.min((inner.width() - left_w).max(0.0));
     let center_w = (inner.width() - left_w - right_w - 16.0).max(0.0);
 
     let left_rect = Rect::from_min_size(inner.min, egui::vec2(left_w, inner.height()));
@@ -311,8 +315,8 @@ fn draw_right_controls(
     frozen_now_sec: &mut f64,
     follow_live: &mut bool,
     actions: &mut UiActions,
-) -> [Rect; 4] {
-    let mut rects = [Rect::NOTHING; 4];
+) -> [Rect; 6] {
+    let mut rects = [Rect::NOTHING; 6];
     if rect.width() < 40.0 || rect.height() < 24.0 {
         return rects;
     }
@@ -322,7 +326,7 @@ fn draw_right_controls(
     let meter_rect = Rect::from_min_size(rect.min, egui::vec2(rect.width(), meter_area_h));
     paint_signal_meters(&ui.painter_at(meter_rect), meter_rect, snapshot);
 
-    // Bottom half: Freeze, Clear, #/b buttons
+    // Bottom half: Open, MIDI, Freeze, Clear, #/b, Live buttons
     let btn_top = (meter_rect.bottom() + 8.0)
         .min(rect.bottom() - 26.0)
         .max(rect.top());
@@ -396,6 +400,25 @@ fn draw_right_controls(
                 }
             }
             rects[0] = freeze_resp.rect;
+
+            let midi_resp = ui
+                .add_enabled(
+                    !snapshot.events.is_empty(),
+                    egui::Button::new("MIDI").min_size(egui::vec2(44.0, 26.0)),
+                )
+                .on_hover_text("Export captured notes as a MIDI file");
+            if midi_resp.clicked() {
+                actions.export_midi = true;
+            }
+            rects[4] = midi_resp.rect;
+
+            let open_resp = ui
+                .add_sized([46.0, 26.0], egui::Button::new("Open"))
+                .on_hover_text("Open an audio file");
+            if open_resp.clicked() {
+                actions.open_audio = true;
+            }
+            rects[5] = open_resp.rect;
         });
     });
 
@@ -469,13 +492,15 @@ fn paint_signal_meters(painter: &egui::Painter, rect: Rect, snapshot: &Visualize
 }
 
 #[cfg(test)]
-impl From<[Rect; 4]> for HudButtonRects {
-    fn from(r: [Rect; 4]) -> Self {
+impl From<[Rect; 6]> for HudButtonRects {
+    fn from(r: [Rect; 6]) -> Self {
         Self {
             freeze: r[0],
             clear: r[1],
             accidental: r[2],
             live: r[3],
+            midi: r[4],
+            open: r[5],
         }
     }
 }
