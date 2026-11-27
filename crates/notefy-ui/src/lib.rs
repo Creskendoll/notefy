@@ -25,6 +25,8 @@ pub struct VisualizerSnapshot<'a> {
     pub accidental_style: AccidentalStyle,
     /// Visible time span.
     pub window_sec: f32,
+    /// Host transport sync (`sync_transport` parameter).
+    pub follow_host: bool,
 }
 
 /// An audio file dropped onto the window; the host decodes it.
@@ -67,6 +69,8 @@ pub struct UiActions {
     pub seek_to_sec: Option<f64>,
     /// User right-clicked a completed note; the host removes it from its history.
     pub delete_note_id: Option<u64>,
+    /// User clicked the top-bar `Follow Host` toggle; the host flips `sync_transport`.
+    pub toggle_follow_host: bool,
 }
 
 pub(crate) struct NotefyViewState {
@@ -127,6 +131,7 @@ struct MenuRects {
     open: egui::Rect,
     export: egui::Rect,
     auto_focus: egui::Rect,
+    follow_host: egui::Rect,
 }
 
 impl MenuRects {
@@ -135,6 +140,7 @@ impl MenuRects {
         open: egui::Rect::NOTHING,
         export: egui::Rect::NOTHING,
         auto_focus: egui::Rect::NOTHING,
+        follow_host: egui::Rect::NOTHING,
     };
 }
 
@@ -236,8 +242,8 @@ impl NotefyUi {
     }
 }
 
-/// Slim top menu bar with the `File` submenu (`Open Audio...`, `Export MIDI...`) and the
-/// `Auto-Focus` camera toggle.
+/// Slim top menu bar with the `File` submenu (`Open Audio...`, `Export MIDI...`), the
+/// `Follow Host` transport toggle and the `Auto-Focus` camera toggle.
 fn draw_menu_bar(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
@@ -279,6 +285,16 @@ fn draw_menu_bar(
                     }
                 });
                 rects.file = file.response.rect;
+
+                let fh = ui
+                    .selectable_label(snapshot.follow_host, "Follow Host")
+                    .on_hover_text(
+                        "Sync recording with DAW transport; when off, auto-records on note input and stops after 5s of silence",
+                    );
+                rects.follow_host = fh.rect;
+                if fh.clicked() {
+                    actions.toggle_follow_host = true;
+                }
 
                 ui.separator();
                 let auto_focus = ui
@@ -476,6 +492,7 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: true,
         }
     }
 
@@ -503,6 +520,7 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: true,
         };
 
         let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
@@ -588,6 +606,7 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: true,
         };
 
         let wheel = |delta_y: f32| {
@@ -756,6 +775,25 @@ mod tests {
         // One-frame pulse: the next normal frame clears it.
         let act = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
         assert_eq!(act.dropped_audio, None);
+    }
+
+    #[test]
+    fn follow_host_button_emits_one_frame_toggle_pulse() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui_state = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = base_snapshot(5.0);
+
+        let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        let follow_host = ui_state.last_menu_rects.follow_host;
+        assert!(follow_host.width() > 0.0, "Follow Host button must exist");
+
+        let act = click_at(&ctx, &mut ui_state, &snap, rect, follow_host.center());
+        assert!(act.toggle_follow_host);
+
+        let next = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        assert!(!next.toggle_follow_host, "toggle is a one-frame pulse");
     }
 
     /// Click the `File` button and return the open submenu's item rects.
@@ -957,6 +995,7 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: true,
         }
     }
 
@@ -1320,6 +1359,7 @@ mod tests {
             sample_rate: 0.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 0.0,
+            follow_host: true,
         };
         let _ = run_frame(&ctx, &mut ui, &empty, zero_rect, vec![]);
         let _ = run_frame(&ctx, &mut ui, &empty, normal_rect, vec![]);
@@ -1374,6 +1414,7 @@ mod tests {
             sample_rate: -48_000.0,
             accidental_style: AccidentalStyle::Flats,
             window_sec: -10.0,
+            follow_host: true,
         };
         let _ = run_frame(&ctx, &mut ui, &hostile, normal_rect, vec![]);
 
@@ -1400,6 +1441,7 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: true,
         };
         let t0 = Instant::now();
         let _ = run_frame(&ctx, &mut ui, &huge_snap, normal_rect, vec![]);

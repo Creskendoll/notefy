@@ -1875,6 +1875,7 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: notefy_dsp::AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: true,
         };
         let midis: Vec<u8> = active_row_midis(poly.active_notes, poly.active_note).collect();
         assert_eq!(midis, vec![60, 64, 67], "all sounding rows light up");
@@ -2316,6 +2317,7 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: notefy_dsp::AccidentalStyle::Sharps,
             window_sec,
+            follow_host: true,
         };
 
         let _ = run_ui_frame(&ctx, &mut ui, &snapshot(10.0), screen, vec![], Some(0.0));
@@ -2373,6 +2375,7 @@ mod tests {
             sample_rate: 48_000.0,
             accidental_style: notefy_dsp::AccidentalStyle::Sharps,
             window_sec: 10.0,
+            follow_host: true,
         };
 
         let _ = run_ui_frame(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.0));

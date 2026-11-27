@@ -20,6 +20,7 @@ notefy-dsp = { workspace = true }
 notefy-ui = { workspace = true }
 nih_plug = { workspace = true }
 nih_plug_egui = { workspace = true }
+egui-baseview = { workspace = true }
 rtrb = { workspace = true }
 parking_lot = { workspace = true }
 symphonia = { workspace = true }

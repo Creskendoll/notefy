@@ -14,6 +14,18 @@ use notefy_dsp::MAX_VOICES;
 const ACCIDENTALS_TOOLTIP: &str = "Display sharp (C#) or flat (Db) note names";
 const MAX_VOICES_TOOLTIP: &str = "1 = monophonic MPM; 2-8 = polyphonic multi-F0";
 
+/// Settings rows, most frequently adjusted first.
+pub const SETTINGS_ORDER: [&str; 8] = [
+    "Max Voices",
+    "Noise Gate",
+    "Min Confidence",
+    "Min Note Duration",
+    "Silence Auto-Stop",
+    "Accidentals",
+    "Show Confidence Meter",
+    "A4 Reference",
+];
+
 /// Build a `TrackerConfig` from the current host parameter values.
 /// `release_hang_ms` and `hysteresis_cents` stay at their v1 defaults.
 pub fn tracker_config(params: &NotefyParams) -> TrackerConfig {
@@ -33,6 +45,8 @@ pub fn sync_pipeline(params: &NotefyParams, pipeline: &mut UiPipeline) {
     if cfg != pipeline.config() {
         pipeline.set_config(cfg);
     }
+    pipeline.set_follow_host(params.sync_transport.value());
+    pipeline.set_silence_stop_sec(params.silence_stop_sec.value() as f64);
 }
 
 /// Collapsible Settings drawer rendered inside the editor window.
@@ -44,6 +58,11 @@ pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter) {
                 .num_columns(2)
                 .spacing([8.0, 4.0])
                 .show(ui, |ui| {
+                    ui.label("Max Voices").on_hover_text(MAX_VOICES_TOOLTIP);
+                    ui.add(ParamSlider::for_param(&params.max_voices, setter))
+                        .on_hover_text(MAX_VOICES_TOOLTIP);
+                    ui.end_row();
+
                     ui.label("Noise Gate");
                     ui.add(ParamSlider::for_param(&params.noise_gate_db, setter));
                     ui.end_row();
@@ -52,17 +71,13 @@ pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter) {
                     ui.add(ParamSlider::for_param(&params.min_confidence, setter));
                     ui.end_row();
 
-                    ui.label("A4 Reference");
-                    ui.add(ParamSlider::for_param(&params.a4_hz, setter));
-                    ui.end_row();
-
                     ui.label("Min Note Duration");
                     ui.add(ParamSlider::for_param(&params.min_note_ms, setter));
                     ui.end_row();
 
-                    ui.label("Max Voices").on_hover_text(MAX_VOICES_TOOLTIP);
-                    ui.add(ParamSlider::for_param(&params.max_voices, setter))
-                        .on_hover_text(MAX_VOICES_TOOLTIP);
+                    ui.label("Silence Auto-Stop")
+                        .on_hover_text("Seconds of silence before free-play recording stops");
+                    ui.add(ParamSlider::for_param(&params.silence_stop_sec, setter));
                     ui.end_row();
 
                     ui.label("Accidentals").on_hover_text(ACCIDENTALS_TOOLTIP);
@@ -79,16 +94,8 @@ pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter) {
                     }
                     ui.end_row();
 
-                    ui.label("Sync Transport");
-                    let mut sync_transport = params.sync_transport.value();
-                    if ui
-                        .checkbox(&mut sync_transport, "Follow host playback")
-                        .changed()
-                    {
-                        setter.begin_set_parameter(&params.sync_transport);
-                        setter.set_parameter(&params.sync_transport, sync_transport);
-                        setter.end_set_parameter(&params.sync_transport);
-                    }
+                    ui.label("A4 Reference");
+                    ui.add(ParamSlider::for_param(&params.a4_hz, setter));
                     ui.end_row();
                 });
         });
@@ -99,6 +106,42 @@ mod tests {
     use super::*;
     use crate::params::AccidentalStyleParam;
     use notefy_dsp::AccidentalStyle;
+
+    #[test]
+    fn settings_order_matches_priority_list() {
+        assert_eq!(
+            SETTINGS_ORDER,
+            [
+                "Max Voices",
+                "Noise Gate",
+                "Min Confidence",
+                "Min Note Duration",
+                "Silence Auto-Stop",
+                "Accidentals",
+                "Show Confidence Meter",
+                "A4 Reference",
+            ]
+        );
+        assert!(!SETTINGS_ORDER.contains(&"Sync Transport"));
+    }
+
+    #[test]
+    fn sync_pipeline_forwards_follow_host_and_silence_stop() {
+        use crate::pipeline::{AudioShared, UiPipeline, RING_CAPACITY};
+
+        let (_prod, cons) = rtrb::RingBuffer::new(RING_CAPACITY);
+        let shared = AudioShared::new(48_000.0);
+        let mut pipeline = UiPipeline::new(cons, &shared);
+        let params = NotefyParams::default()
+            .with_sync_transport(false)
+            .with_silence_stop(1.5);
+
+        assert_eq!(pipeline.silence_stop_sec(), 3.0);
+        sync_pipeline(&params, &mut pipeline);
+
+        assert!(!pipeline.follow_host());
+        assert!((pipeline.silence_stop_sec() - 1.5).abs() < 1e-4);
+    }
 
     #[test]
     fn tracker_config_from_params() {

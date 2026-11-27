@@ -160,6 +160,14 @@ pub fn create(
                         settings::sync_pipeline(&state.params, &mut pipeline);
                     }
 
+                    if actions.toggle_follow_host {
+                        let next = !state.params.sync_transport.value();
+                        setter.begin_set_parameter(&state.params.sync_transport);
+                        setter.set_parameter(&state.params.sync_transport, next);
+                        setter.end_set_parameter(&state.params.sync_transport);
+                        settings::sync_pipeline(&state.params, &mut pipeline);
+                    }
+
                     if actions.clear_history || actions.delete_note_id.is_some() {
                         pipeline.apply_actions(UiActions {
                             clear_history: actions.clear_history,
