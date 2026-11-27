@@ -14,7 +14,9 @@ pub struct VisualizerSnapshot<'a> {
     /// Latest frame, `Some` only if `is_voiced`.
     pub current_pitch: Option<PitchEstimate>,
     pub active_note: Option<NoteInfo>,
-    /// Chronological; includes the active event as the last element.
+    /// All currently sounding notes, sorted ascending by `midi`. Empty when silent.
+    pub active_notes: &'a [NoteInfo],
+    /// Chronological; may include several concurrent active events.
     pub events: &'a [NoteEvent],
     /// Audio time of the playhead.
     pub now_sec: f64,
@@ -421,6 +423,7 @@ mod tests {
                 octave: 4,
                 cents: 3.0,
             }),
+            active_notes: &[],
             events: &[],
             now_sec,
             sample_rate: 48_000.0,
@@ -447,6 +450,7 @@ mod tests {
         let snapshot = VisualizerSnapshot {
             current_pitch: None,
             active_note: None,
+            active_notes: &[],
             events: &events,
             now_sec: 10.0,
             sample_rate: 48_000.0,
@@ -531,6 +535,7 @@ mod tests {
         let snapshot = VisualizerSnapshot {
             current_pitch: None,
             active_note: None,
+            active_notes: &[],
             events: &events,
             now_sec: 100.0,
             sample_rate: 48_000.0,
@@ -899,6 +904,7 @@ mod tests {
         VisualizerSnapshot {
             current_pitch: None,
             active_note: None,
+            active_notes: &[],
             events,
             now_sec: 10.0,
             sample_rate: 48_000.0,
@@ -1168,6 +1174,84 @@ mod tests {
         assert!(r.clear.right() <= r.accidental.left() + 0.5);
     }
 
+    const CHORD: [NoteInfo; 3] = [
+        NoteInfo {
+            midi: 60,
+            name: "C",
+            octave: 4,
+            cents: -2.0,
+        },
+        NoteInfo {
+            midi: 64,
+            name: "E",
+            octave: 4,
+            cents: 3.0,
+        },
+        NoteInfo {
+            midi: 67,
+            name: "G",
+            octave: 4,
+            cents: -4.0,
+        },
+    ];
+
+    #[test]
+    fn hud_renders_multiple_active_notes_without_panic() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = VisualizerSnapshot {
+            active_note: Some(CHORD[0]),
+            active_notes: &CHORD,
+            ..base_snapshot(5.0)
+        };
+
+        let act = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        assert_eq!(act, UiActions::default(), "pills are display-only");
+        let hud = egui::Rect::from_min_size(
+            egui::Pos2::new(0.0, theme::MENU_BAR_HEIGHT),
+            egui::vec2(900.0, theme::HUD_HEIGHT),
+        );
+        let pills = ui.last_hud_rects.pills;
+        assert!(
+            pills.width() > 0.0 && pills.height() > 0.0,
+            "chord badges must be painted: {pills:?}"
+        );
+        assert!(
+            hud.contains_rect(pills),
+            "pills {pills:?} clipped by {hud:?}"
+        );
+        assert!(!pills.intersects(ui.last_hud_rects.clear));
+        assert!(!pills.intersects(ui.last_hud_rects.accidental));
+    }
+
+    #[test]
+    fn hud_single_note_fallback() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+        // Primary note missing: the HUD falls back to `active_notes[0]` with no badge strip.
+        let one = VisualizerSnapshot {
+            active_note: None,
+            active_notes: &CHORD[..1],
+            ..base_snapshot(5.0)
+        };
+        let _ = run_frame(&ctx, &mut ui, &one, rect, vec![]);
+        assert_eq!(ui.last_hud_rects.pills, egui::Rect::NOTHING);
+
+        // Silent: unchanged monophonic layout.
+        let none = VisualizerSnapshot {
+            active_note: None,
+            active_notes: &[],
+            ..base_snapshot(5.0)
+        };
+        let _ = run_frame(&ctx, &mut ui, &none, rect, vec![]);
+        assert_eq!(ui.last_hud_rects.pills, egui::Rect::NOTHING);
+    }
+
     #[test]
     fn show_survives_hostile_snapshots() {
         let ctx = egui::Context::default();
@@ -1180,6 +1264,7 @@ mod tests {
         let empty = VisualizerSnapshot {
             current_pitch: None,
             active_note: None,
+            active_notes: &[],
             events: &[],
             now_sec: 0.0,
             sample_rate: 0.0,
@@ -1233,6 +1318,7 @@ mod tests {
                 octave: 9,
                 cents: f32::NAN,
             }),
+            active_notes: &[],
             events: &hostile_events,
             now_sec: f64::NAN,
             sample_rate: -48_000.0,
@@ -1258,6 +1344,7 @@ mod tests {
         let huge_snap = VisualizerSnapshot {
             current_pitch: None,
             active_note: None,
+            active_notes: &[],
             events: &huge,
             now_sec: 25_000.0,
             sample_rate: 48_000.0,

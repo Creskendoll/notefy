@@ -199,6 +199,7 @@ impl UiPipeline {
         VisualizerSnapshot {
             current_pitch: self.current_pitch,
             active_note: self.tracker.active_note(),
+            active_notes: &[],
             events: self.history.events(),
             now_sec: self.playhead_sec,
             sample_rate: self.sample_rate,

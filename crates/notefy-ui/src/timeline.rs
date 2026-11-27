@@ -7,7 +7,7 @@
 use egui::{
     Align2, CornerRadius, FontId, Id, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind,
 };
-use notefy_dsp::{midi_to_label, NoteEvent};
+use notefy_dsp::{midi_to_label, NoteEvent, NoteInfo};
 use std::time::{Duration, Instant};
 
 use crate::{theme, NotefyViewState, VisualizerSnapshot};
@@ -53,19 +53,23 @@ fn finite_or(v: f64, fallback: f64) -> f64 {
     }
 }
 
-/// Largest event end on a chronological slice; `render_now` for the active event.
+/// Largest event end across a chronological slice; every active event ends at `render_now`.
 pub(crate) fn max_event_end(events: &[NoteEvent], render_now: f64) -> f64 {
     let render_now = finite_or(render_now, 0.0);
-    let Some(last) = events.last() else {
-        return 0.0;
-    };
-    if last.is_active {
-        render_now
-    } else {
-        let end = finite_or(last.end_sec, 0.0);
-        let start = finite_or(last.start_sec, 0.0);
-        end.max(start).max(0.0)
+    let mut max_end = 0.0_f64;
+    for ev in events {
+        let end = if ev.is_active {
+            render_now
+        } else {
+            let e = finite_or(ev.end_sec, 0.0);
+            let s = finite_or(ev.start_sec, 0.0);
+            e.max(s)
+        };
+        if end > max_end {
+            max_end = end;
+        }
     }
+    max_end.max(0.0)
 }
 
 /// `total_duration_sec = max(render_now, max_event_end_sec, view_span_sec)`, always finite & >= span.
@@ -184,7 +188,9 @@ pub(crate) fn midi_to_y(midi: f32, lo: f32, hi: f32, rect: Rect) -> f32 {
     rect.bottom() - t * rect.height()
 }
 
-/// Return the contiguous chronological subslice overlapping `[view_end - view_span, view_end]` in O(log N).
+/// Return the contiguous chronological subslice overlapping `[view_end - view_span, view_end]`.
+/// `end_sec` is not monotonic with overlapping polyphonic notes, so the lower bound is a linear
+/// scan rather than a binary search; the sort key `start_sec` is still chronological.
 pub(crate) fn visible_events(
     ev: &[NoteEvent],
     view_end_sec: f64,
@@ -195,15 +201,10 @@ pub(crate) fn visible_events(
     }
     let t_min = view_end_sec - clamp_span(view_span_sec) as f64;
     let end_idx = ev.partition_point(|e| e.start_sec.is_finite() && e.start_sec <= view_end_sec);
-    let start_idx = ev[..end_idx].partition_point(|e| {
-        if e.is_active {
-            false
-        } else if e.end_sec.is_finite() {
-            e.end_sec.max(e.start_sec) < t_min
-        } else {
-            true
-        }
-    });
+    let start_idx = ev[..end_idx]
+        .iter()
+        .position(|e| e.is_active || (e.end_sec.is_finite() && e.end_sec.max(e.start_sec) >= t_min))
+        .unwrap_or(end_idx);
     &ev[start_idx..end_idx]
 }
 
@@ -645,6 +646,31 @@ pub(crate) fn midi_row_rect(midi: u8, lo: f32, hi: f32, rect: Rect) -> Rect {
         Pos2::new(rect.left(), midi_to_y(midi as f32 + 0.5, lo, hi, rect)),
         Pos2::new(rect.right(), midi_to_y(midi as f32 - 0.5, lo, hi, rect)),
     )
+}
+
+/// MIDI rows to highlight: every sounding note, or the primary note when `active_notes` is empty.
+fn active_row_midis<'a>(
+    active_notes: &'a [NoteInfo],
+    active_note: Option<NoteInfo>,
+) -> impl Iterator<Item = u8> + 'a {
+    active_notes.iter().map(|n| n.midi).chain(
+        active_note
+            .filter(|_| active_notes.is_empty())
+            .map(|n| n.midi),
+    )
+}
+
+/// Subtle background wash plus edge lines over one semitone row.
+fn paint_active_row(painter: &egui::Painter, midi: u8, lo: f32, hi: f32, rect: Rect) {
+    let row = midi_row_rect(midi, lo, hi, rect);
+    painter.rect_filled(
+        row,
+        CornerRadius::ZERO,
+        theme::ACTIVE_NOTE.gamma_multiply(0.10),
+    );
+    let edge = Stroke::new(1.0_f32, theme::ACTIVE_NOTE.gamma_multiply(0.25));
+    painter.line_segment([row.left_top(), row.right_top()], edge);
+    painter.line_segment([row.left_bottom(), row.right_bottom()], edge);
 }
 
 /// Note block geometry. The active note grows with its live `end_sec` (never to `rect.right()`).
@@ -1111,18 +1137,10 @@ pub(crate) fn show(
         }
     }
 
-    // The note being recorded highlights its whole semitone row, and is also drawn as a block
-    // that grows from `start_sec` to its live `end_sec`.
-    if let Some(note) = snapshot.active_note {
-        let row = midi_row_rect(note.midi, lo, hi, canvas_rect);
-        painter.rect_filled(
-            row,
-            CornerRadius::ZERO,
-            theme::ACTIVE_NOTE.gamma_multiply(0.18),
-        );
-        let edge = Stroke::new(1.0_f32, theme::ACTIVE_NOTE.gamma_multiply(0.55));
-        painter.line_segment([row.left_top(), row.right_top()], edge);
-        painter.line_segment([row.left_bottom(), row.right_bottom()], edge);
+    // Every sounding note highlights its whole semitone row; each block also grows from
+    // `start_sec` to its live `end_sec`.
+    for midi in active_row_midis(snapshot.active_notes, snapshot.active_note) {
+        paint_active_row(&painter, midi, lo, hi, canvas_rect);
     }
 
     // Visible note blocks (completed notes + the note being recorded)
@@ -1352,6 +1370,40 @@ mod tests {
     }
 
     #[test]
+    fn max_event_end_handles_overlapping_active_and_closed_events() {
+        // Active event started earlier but outlives a later, shorter completed event.
+        let events = [
+            mk_event(1, 36, 0.0, 1.0, true),
+            mk_event(2, 64, 0.5, 0.8, false),
+        ];
+        assert_eq!(max_event_end(&events, 2.5), 2.5);
+        // No active event: the latest completed end wins, not `events.last()`.
+        let closed = [
+            mk_event(1, 36, 0.0, 9.0, false),
+            mk_event(2, 64, 1.0, 2.0, false),
+        ];
+        assert_eq!(max_event_end(&closed, 2.5), 9.0);
+        assert_eq!(max_event_end(&[], 2.5), 0.0);
+    }
+
+    #[test]
+    fn visible_events_keeps_long_polyphonic_note_spanning_window() {
+        // Sustained bass ends after two short completed notes: `end_sec` is not monotonic.
+        let events = [
+            mk_event(1, 36, 0.0, 20.0, false),
+            mk_event(2, 64, 1.0, 2.0, false),
+            mk_event(3, 67, 3.0, 4.0, false),
+        ];
+        let vis = visible_events(&events, 15.0, 5.0); // window [10, 15]
+        assert_eq!(
+            vis.first().map(|e| e.id),
+            Some(1),
+            "sustained bass retained"
+        );
+        assert_eq!(vis.len(), 3);
+    }
+
+    #[test]
     fn auto_frame_bass_to_treble_converges() {
         let mut range = (28.0_f32, 52.0_f32);
         let events = [
@@ -1473,6 +1525,61 @@ mod tests {
         assert!((row.height() - row_height(lo, hi, r)).abs() < 1e-3);
         assert!(row.contains(Pos2::new(r.center().x, midi_to_y(69.0, lo, hi, r))));
         assert!(!row.contains(Pos2::new(r.center().x, midi_to_y(67.0, lo, hi, r))));
+    }
+
+    #[test]
+    fn active_rows_highlight_every_sounding_note() {
+        let chord = [
+            NoteInfo {
+                midi: 60,
+                name: "C",
+                octave: 4,
+                cents: 0.0,
+            },
+            NoteInfo {
+                midi: 64,
+                name: "E",
+                octave: 4,
+                cents: 0.0,
+            },
+            NoteInfo {
+                midi: 67,
+                name: "G",
+                octave: 4,
+                cents: 0.0,
+            },
+        ];
+        let poly = crate::VisualizerSnapshot {
+            current_pitch: None,
+            active_note: Some(chord[0]),
+            active_notes: &chord,
+            events: &[],
+            now_sec: 10.0,
+            sample_rate: 48_000.0,
+            accidental_style: notefy_dsp::AccidentalStyle::Sharps,
+            window_sec: 10.0,
+        };
+        let midis: Vec<u8> = active_row_midis(poly.active_notes, poly.active_note).collect();
+        assert_eq!(midis, vec![60, 64, 67], "all sounding rows light up");
+
+        // Empty `active_notes` falls back to the primary note.
+        let mono = crate::VisualizerSnapshot {
+            active_note: Some(chord[2]),
+            active_notes: &[],
+            ..poly
+        };
+        let midis: Vec<u8> = active_row_midis(mono.active_notes, mono.active_note).collect();
+        assert_eq!(midis, vec![67]);
+
+        // Silent board highlights nothing.
+        let silent = crate::VisualizerSnapshot {
+            active_note: None,
+            ..mono
+        };
+        assert_eq!(
+            active_row_midis(silent.active_notes, silent.active_note).count(),
+            0
+        );
     }
 
     // ---- P4B.6 required navigation tests ----
@@ -1827,6 +1934,7 @@ mod tests {
         let snapshot = |window_sec| crate::VisualizerSnapshot {
             current_pitch: None,
             active_note: None,
+            active_notes: &[],
             events: &events,
             now_sec: 600.0,
             sample_rate: 48_000.0,
@@ -1883,6 +1991,7 @@ mod tests {
         let snapshot = crate::VisualizerSnapshot {
             current_pitch: None,
             active_note: None,
+            active_notes: &[],
             events: &[],
             now_sec: 14.0,
             sample_rate: 48_000.0,

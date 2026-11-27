@@ -3,7 +3,7 @@
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
 };
-use notefy_dsp::{midi_to_label, AccidentalStyle};
+use notefy_dsp::{midi_to_label, AccidentalStyle, MAX_VOICES};
 
 use crate::{theme, UiActions, VisualizerSnapshot};
 
@@ -38,6 +38,8 @@ pub(crate) struct HudButtonRects {
     /// Confidence meter track / fill; `NOTHING` when the meter is disabled.
     pub conf_bar: Rect,
     pub conf_fill: Rect,
+    /// Chord badge strip; `NOTHING` when 0 or 1 note is active.
+    pub pills: Rect,
 }
 
 #[cfg(test)]
@@ -48,6 +50,7 @@ impl Default for HudButtonRects {
             accidental: Rect::NOTHING,
             conf_bar: Rect::NOTHING,
             conf_fill: Rect::NOTHING,
+            pills: Rect::NOTHING,
         }
     }
 }
@@ -85,10 +88,10 @@ fn show_inner(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
     show_confidence_meter: bool,
-) -> (UiActions, [Rect; 4]) {
+) -> (UiActions, [Rect; 5]) {
     let avail = ui.available_size();
     let mut actions = UiActions::default();
-    let zero_rects = [Rect::NOTHING; 4];
+    let zero_rects = [Rect::NOTHING; 5];
 
     if avail.x <= 0.0 || avail.y <= 0.0 {
         return (actions, zero_rects);
@@ -125,8 +128,19 @@ fn show_inner(
     );
 
     paint_note_readout(&painter, left_rect, snapshot);
-    let conf = paint_tuning_bar(&painter, center_rect, snapshot, show_confidence_meter);
+    // Polyphonic: reserve a badge strip above the tuning bar so chord labels never clip.
+    let (pills_rect, bar_rect_area) = if snapshot.active_notes.len() > 1 {
+        let split = (center_rect.top() + 22.0).min(center_rect.bottom());
+        (
+            Rect::from_min_max(center_rect.min, Pos2::new(center_rect.right(), split)),
+            Rect::from_min_max(Pos2::new(center_rect.left(), split), center_rect.max),
+        )
+    } else {
+        (Rect::NOTHING, center_rect)
+    };
+    let conf = paint_tuning_bar(&painter, bar_rect_area, snapshot, show_confidence_meter);
     let mut rects = draw_right_controls(ui, right_rect, snapshot, &mut actions);
+    rects[4] = paint_note_pills(&painter, pills_rect, snapshot);
     // The button scope re-advances the parent cursor to its own min_rect; keep the full HUD band
     // so the timeline below can never paint over the confidence meter.
     ui.advance_cursor_after_rect(hud_rect);
@@ -138,8 +152,61 @@ fn show_inner(
     (actions, rects)
 }
 
+/// Compact rounded badges for every sounding note; returns the painted strip.
+fn paint_note_pills(
+    painter: &egui::Painter,
+    rect: Rect,
+    snapshot: &VisualizerSnapshot<'_>,
+) -> Rect {
+    const PAD_X: f32 = 6.0;
+    const PAD_Y: f32 = 2.0;
+    const GAP: f32 = 4.0;
+    if rect.width() <= 0.0 || rect.height() < 2.0 * PAD_Y {
+        return Rect::NOTHING;
+    }
+    let font = FontId::monospace(11.0);
+    let mut cursor_x = rect.left();
+    let mut pills = Rect::NOTHING;
+    for note in snapshot.active_notes.iter().take(MAX_VOICES) {
+        let galley = painter.layout_no_wrap(
+            midi_to_label(note.midi, snapshot.accidental_style),
+            font.clone(),
+            theme::TEXT,
+        );
+        let pill = Rect::from_min_size(
+            Pos2::new(cursor_x, rect.top() + PAD_Y),
+            egui::vec2(
+                galley.size().x + 2.0 * PAD_X,
+                (galley.size().y + 2.0 * PAD_Y).min(rect.height() - PAD_Y),
+            ),
+        );
+        if pill.right() > rect.right() {
+            break; // never overflow the HUD band
+        }
+        painter.rect_filled(pill, CornerRadius::same(4), theme::BG);
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, theme::ACTIVE_NOTE),
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            Pos2::new(pill.left() + PAD_X, pill.center().y - galley.size().y * 0.5),
+            galley,
+            theme::TEXT,
+        );
+        pills = pills.union(pill);
+        cursor_x = pill.right() + GAP;
+    }
+    pills
+}
+
 fn paint_note_readout(painter: &egui::Painter, rect: Rect, snapshot: &VisualizerSnapshot<'_>) {
-    let (note_text, note_color, cents_text, cents_color) = match snapshot.active_note {
+    // Fall back to the lowest sounding note when no primary note is supplied.
+    let primary = snapshot
+        .active_note
+        .or_else(|| snapshot.active_notes.first().copied());
+    let (note_text, note_color, cents_text, cents_color) = match primary {
         Some(note) => {
             let label = midi_to_label(note.midi, snapshot.accidental_style);
             let safe_cents = if note.cents.is_finite() {
@@ -160,7 +227,7 @@ fn paint_note_readout(painter: &egui::Painter, rect: Rect, snapshot: &Visualizer
         ),
     };
 
-    let hz_text = match (snapshot.active_note, snapshot.current_pitch) {
+    let hz_text = match (primary, snapshot.current_pitch) {
         (Some(_), Some(p)) if p.frequency_hz.is_finite() && p.frequency_hz > 0.0 => {
             format!("{:.1} Hz", p.frequency_hz)
         }
@@ -207,6 +274,9 @@ fn paint_tuning_bar(
     if rect.width() < 40.0 || rect.height() < 24.0 {
         return None;
     }
+    let primary = snapshot
+        .active_note
+        .or_else(|| snapshot.active_notes.first().copied());
 
     // Track, scale labels, then the optional confidence meter are one centered stack, so the
     // meter stays inside the HUD band instead of being pushed past the bottom edge.
@@ -268,7 +338,7 @@ fn paint_tuning_bar(
     }
 
     // Active tuning needle (hidden when idle)
-    if let Some(note) = snapshot.active_note {
+    if let Some(note) = primary {
         let frac = cents_to_frac(note.cents);
         let needle_x = bar_rect.left() + frac * bar_rect.width();
         let center_x = bar_rect.center().x;
@@ -370,8 +440,8 @@ fn draw_right_controls(
     rect: Rect,
     snapshot: &VisualizerSnapshot<'_>,
     actions: &mut UiActions,
-) -> [Rect; 4] {
-    let mut rects = [Rect::NOTHING; 4];
+) -> [Rect; 5] {
+    let mut rects = [Rect::NOTHING; 5];
     if rect.width() < 40.0 || rect.height() < 24.0 {
         return rects;
     }
@@ -405,13 +475,14 @@ fn draw_right_controls(
 }
 
 #[cfg(test)]
-impl From<[Rect; 4]> for HudButtonRects {
-    fn from(r: [Rect; 4]) -> Self {
+impl From<[Rect; 5]> for HudButtonRects {
+    fn from(r: [Rect; 5]) -> Self {
         Self {
             clear: r[0],
             accidental: r[1],
             conf_bar: r[2],
             conf_fill: r[3],
+            pills: r[4],
         }
     }
 }
