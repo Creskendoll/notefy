@@ -1,31 +1,78 @@
-//! Notefy plugin glue. p2 wires the DSP pipeline; p0 only proves the host wrapper,
-//! the placeholder editor and transparent passthrough work.
+//! Notefy VST3 / CLAP / standalone audio plugin glue.
 
 // Upstream nih-plug's VST3 export macro expands with a trailing semicolon.
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
 use nih_plug::prelude::*;
-use nih_plug_egui::{create_egui_editor, egui::Vec2, resizable_window::ResizableWindow};
-use notefy_dsp::AccidentalStyle;
-use notefy_ui::{NotefyUi, VisualizerSnapshot};
+use notefy_dsp::pitch::PitchDetector;
+use notefy_dsp::PitchEstimate;
 use std::sync::Arc;
 
+pub mod editor;
 pub mod params;
-
-// Declared in p0 for p2; keeps Cargo's unused-dependency lint quiet until it is used.
-extern crate rtrb as _;
+pub mod pipeline;
 
 use params::NotefyParams;
+use pipeline::{AudioShared, RING_CAPACITY};
+
+const INITIAL_SAMPLE_RATE: f32 = 48_000.0;
 
 pub struct NotefyPlugin {
     params: Arc<NotefyParams>,
+    shared: Arc<AudioShared>,
+    detector: PitchDetector,
+    producer: rtrb::Producer<PitchEstimate>,
+    consumer: Option<rtrb::Consumer<PitchEstimate>>,
+    was_editor_open: bool,
 }
 
 impl Default for NotefyPlugin {
     fn default() -> Self {
+        let (producer, consumer) = rtrb::RingBuffer::new(RING_CAPACITY);
         Self {
             params: Arc::new(NotefyParams::default()),
+            shared: Arc::new(AudioShared::new(INITIAL_SAMPLE_RATE)),
+            detector: PitchDetector::new(),
+            producer,
+            consumer: Some(consumer),
+            was_editor_open: false,
         }
+    }
+}
+
+impl NotefyPlugin {
+    /// Real-time-safe analysis step: skips when editor is closed, resets on reopen,
+    /// and pushes estimates into the bounded ring without modifying samples.
+    fn process_channels(&mut self, channels: &[&mut [f32]], editor_open: bool) {
+        if !editor_open {
+            self.was_editor_open = false;
+            return;
+        }
+
+        if !self.was_editor_open {
+            self.was_editor_open = true;
+            self.detector.reset();
+            self.shared.bump_epoch();
+        }
+
+        let producer = &mut self.producer;
+        let shared = &self.shared;
+        let mut on_estimate = |est: PitchEstimate| {
+            if producer.push(est).is_err() {
+                shared.record_drop();
+            }
+        };
+
+        match channels {
+            [left, right, ..] => self.detector.push_stereo(left, right, &mut on_estimate),
+            [mono] => self.detector.push_samples(mono, &mut on_estimate),
+            [] => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_block(&mut self, l: &mut [f32], r: &mut [f32]) {
+        self.process_channels(&[l, r], true);
     }
 }
 
@@ -60,39 +107,40 @@ impl Plugin for NotefyPlugin {
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        let egui_state = self.params.editor_state.clone();
-        create_egui_editor(
-            egui_state.clone(),
-            NotefyUi::new(),
-            |ctx, _ui_state| notefy_ui::apply_theme(ctx),
-            move |ctx, _setter, ui_state| {
-                ResizableWindow::new("notefy")
-                    .min_size(Vec2::new(480.0, 300.0))
-                    .show(ctx, &egui_state, |ui| {
-                        // OWNER: p2 — feed real pitch estimates and note events here.
-                        let snapshot = VisualizerSnapshot {
-                            current_pitch: None,
-                            active_note: None,
-                            events: &[],
-                            now_sec: 0.0,
-                            sample_rate: 48_000.0,
-                            accidental_style: AccidentalStyle::Sharps,
-                            window_sec: 10.0,
-                        };
-                        ui_state.show(ui, &snapshot);
-                    });
-            },
+        let consumer = self.consumer.take()?;
+        editor::create(
+            self.params.editor_state.clone(),
+            self.shared.clone(),
+            consumer,
         )
     }
 
-    /// Transparent passthrough: nih-plug hands the buffers in place, so doing nothing
-    /// is bit-exact and adds no latency.
+    fn initialize(
+        &mut self,
+        _audio_io_layout: &AudioIOLayout,
+        buffer_config: &BufferConfig,
+        _context: &mut impl InitContext<Self>,
+    ) -> bool {
+        self.detector.prepare(buffer_config.sample_rate);
+        self.shared.set_sample_rate(buffer_config.sample_rate);
+        self.shared.bump_epoch();
+        true
+    }
+
+    fn reset(&mut self) {
+        self.detector.reset();
+        self.shared.bump_epoch();
+    }
+
+    /// Transparent passthrough: analyzes audio in place without modifying samples.
     fn process(
         &mut self,
-        _buffer: &mut Buffer,
+        buffer: &mut Buffer,
         _aux: &mut AuxiliaryBuffers,
         _context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let is_open = self.params.editor_state.is_open();
+        self.process_channels(buffer.as_slice_immutable(), is_open);
         ProcessStatus::Normal
     }
 }
@@ -118,6 +166,7 @@ nih_export_clap!(NotefyPlugin);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::TAU;
 
     #[test]
     fn default_constructs() {
@@ -143,5 +192,93 @@ mod tests {
     #[test]
     fn vst3_class_id_is_16_bytes() {
         assert_eq!(NotefyPlugin::VST3_CLASS_ID.len(), 16);
+    }
+
+    #[test]
+    fn editor_closed_skips_detection_and_reopen_bumps_epoch() {
+        let mut plugin = NotefyPlugin::default();
+        plugin.detector.prepare(48_000.0);
+        let mut l = vec![0.5f32; 512];
+        let mut r = vec![0.5f32; 512];
+        let epoch0 = plugin.shared.epoch();
+
+        // Editor closed: detector does not run and samples stay bit-identical.
+        plugin.process_channels(&[&mut l, &mut r], false);
+        assert_eq!(plugin.detector.samples_processed(), 0);
+        assert_eq!(plugin.shared.epoch(), epoch0);
+
+        // Editor opens: epoch bumps once and detector runs.
+        plugin.process_channels(&[&mut l, &mut r], true);
+        assert_eq!(plugin.shared.epoch(), epoch0 + 1);
+        assert_eq!(plugin.detector.samples_processed(), 512);
+
+        // Staying open does not bump epoch again.
+        plugin.process_channels(&[&mut l, &mut r], true);
+        assert_eq!(plugin.shared.epoch(), epoch0 + 1);
+        assert_eq!(plugin.detector.samples_processed(), 1024);
+
+        // Close then reopen resets detector and bumps epoch.
+        plugin.process_channels(&[&mut l, &mut r], false);
+        plugin.process_channels(&[&mut l, &mut r], true);
+        assert_eq!(plugin.shared.epoch(), epoch0 + 2);
+        assert_eq!(plugin.detector.samples_processed(), 512);
+    }
+
+    #[test]
+    fn process_block_10s_passthrough_and_rt_safe() {
+        let sample_rate = 48_000.0f32;
+        let mut plugin = NotefyPlugin::default();
+        plugin.detector.prepare(sample_rate);
+        plugin.shared.set_sample_rate(sample_rate);
+        let mut consumer = plugin.consumer.take().unwrap();
+
+        let total_samples = 48_000 * 10;
+        let block_size = 512;
+        let mut l = vec![0.0f32; block_size];
+        let mut r = vec![0.0f32; block_size];
+        let mut orig_l = vec![0.0f32; block_size];
+        let mut orig_r = vec![0.0f32; block_size];
+
+        let mut received = 0usize;
+        let mut sample_idx = 0usize;
+        while sample_idx < total_samples {
+            let n = (total_samples - sample_idx).min(block_size);
+            // Switch between A0 (long window) and A4 (short window) mid-way.
+            let freq = if sample_idx < total_samples / 2 {
+                27.5
+            } else {
+                440.0
+            };
+            for i in 0..n {
+                let t = (sample_idx + i) as f32 / sample_rate;
+                let s = 0.6 * (TAU * freq * t).sin();
+                l[i] = s;
+                r[i] = s * 0.9;
+                orig_l[i] = l[i];
+                orig_r[i] = r[i];
+            }
+
+            plugin.process_block(&mut l[..n], &mut r[..n]);
+
+            // Audio output must stay bit-identical to input.
+            for i in 0..n {
+                assert_eq!(l[i].to_bits(), orig_l[i].to_bits());
+                assert_eq!(r[i].to_bits(), orig_r[i].to_bits());
+            }
+
+            // Drain ring for the first 8 s; leave undrained for the last 2 s to exercise drop counting.
+            if sample_idx < 48_000 * 8 {
+                while consumer.pop().is_ok() {
+                    received += 1;
+                }
+            }
+            sample_idx += n;
+        }
+
+        assert!(received > 1000, "expected >1000 estimates, got {received}");
+        assert!(
+            plugin.shared.dropped_frames() > 0,
+            "expected ring overflow drop count when consumer stops draining"
+        );
     }
 }

@@ -49,7 +49,7 @@ pub struct UiPipeline {                      // UI thread only, behind parking_l
 Same code path as the plugin: `PitchDetector::push_*` → `NoteTracker::process` → `NoteHistory`; prints `start_sec end_sec label cents confidence` per completed event and a final count. Uses `TrackerConfig::default()`.
 
 ### Automated e2e test (`tests/pipeline.rs`)
-Generate in memory: pluck/saw melody `E2 0.5 s, G2 0.5 s, A2 0.5 s, silence 0.3 s, A0 0.8 s, A4 0.5 s, C6 0.4 s` at 44.1 **and** 48 kHz, push in blocks of 512 (and 64) → detector → tracker. Expect exactly 6 events with the right `midi` (40, 43, 45, 21, 69, 84), `start_sec` within ±60 ms of the scripted start (window latency), `end_sec` within ±100 ms, and no extra events. This test is the gate for Checkpoint 2.
+Generate in memory: pluck/saw melody `E2 0.5 s, G2 0.5 s, A2 0.5 s, silence 0.3 s, A0 0.8 s, A4 0.5 s, C6 0.4 s` at 44.1 **and** 48 kHz, push in blocks of 512 (and 64) → detector → tracker. Expect exactly 6 events with the right `midi` (40, 43, 45, 21, 69, 84), `start_sec` within ±60 ms for short-window notes (≥ 75 Hz) and ±100 ms for long-window notes (< 75 Hz, i.e. A0; matches `CONTRACTS.md §3` / `PLAN.md` ~85 ms long-window lag), `end_sec` within ±100 ms, and no extra events. This test is the gate for Checkpoint 2.
 
 ## Risks / Trade-offs
 - **Interface mismatches between `p1a`/`p1b`/`p1c`** are resolved here; every fix must be reported so contracts stay truthful (update `CONTRACTS.md` if a signature changed).
