@@ -1,25 +1,167 @@
 # Notefy
 
-A real-time monophonic note detection and visualization audio plugin (VST3 / CLAP) built in Rust.
+A real-time monophonic note detection and visualization audio plugin (VST3 / CLAP + standalone) built in Rust. Audio passes through untouched with zero latency.
 
-## What it does
+## Quickstart
 
-Notefy listens to incoming monophonic audio (piano, guitar, voice, bass, etc. across A0–C7), detects the pitch in real time, and displays the played notes on a live HUD and scrolling note timeline inside your DAW. Audio passes through untouched.
+### Prerequisites
 
-## Building
+- **Rust**: toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`1.100.0`, installed automatically by `rustup`).
+- **Windows (primary dev platform)**: Visual Studio Build Tools with the C++ workload (`cl.exe` / `link.exe`).
+- **Linux (native / CI)**: install system packages once with `sudo bash scripts/linux-deps.sh`.
+- **macOS (native)**: Xcode Command Line Tools (`xcode-select --install`).
+
+### Test & Build
+
+```sh
+cargo test --workspace
+cargo xtask bundle notefy-plugin --release
+```
+
+Bundles are written to `target/bundled/Notefy.vst3` and `target/bundled/Notefy.clap`.
+
+## Test Material & CLI
+
+No audio recordings are committed to the repository. Generate deterministic synthetic test WAVs with `gen_test_wav` (`--kind sine|saw|pluck|piano|melody`) and analyze them with `analyze_wav`:
+
+```sh
+# Generate a synthetic melody WAV
+cargo run -p notefy-dsp --example gen_test_wav -- --kind melody --melody "E2:0.5,G2:0.5,A2:0.5,A4:0.5" --rate 48000 --out target/test_melody.wav
+
+# Frame-by-frame pitch CSV (default --gate-db -50)
+cargo run -p notefy-dsp --example analyze_wav -- target/test_melody.wav
+
+# Stabilized note events
+cargo run -p notefy-dsp --example analyze_wav -- target/test_melody.wav --notes
+```
+
+## UI Preview
+
+Run the standalone `eframe 0.31` UI preview with a scripted 16-second looping melody (no DAW or audio device needed):
+
+```sh
+cargo run -p notefy-ui --example preview
+```
+
+Preview keyboard shortcuts: `Space` toggles silence, `L` toggles a sustained long note, `E` toggles a hostile edge-case snapshot.
+
+## Standalone
+
+Run the plugin directly as a standalone desktop application:
+
+```sh
+cargo run -p notefy-plugin -- --help
+cargo run -p notefy-plugin -- --backend auto
+```
+
+Supported `--backend` values:
+
+- **Windows** *(verified)*: `auto` (default), `wasapi`, `jack`, `dummy` (opens the window without audio). Pass `--input-device ""` to list available input devices.
+- **Linux** *(from `crates/notefy-plugin/src/main.rs`; not verified on Windows)*: `auto` (default), `alsa`, `jack`, `dummy`.
+- **macOS** *(not verified on Windows)*: `auto` (default), `coreaudio`, `jack`, `dummy`.
+
+## Building Plugin Bundles
+
+> **Cross-compilation is not supported** (OpenGL/`baseview` and OS audio libraries require native toolchains). Build natively on the target OS, or download pre-built artifacts (`Notefy-Windows`, `Notefy-macOS`, `Notefy-Linux`) from GitHub Actions CI.
+
+### Windows
+
+```powershell
+cargo xtask bundle notefy-plugin --release
+```
+
+Or use the helper script, which locates Visual Studio Build Tools automatically and copies bundles into `builds/`:
 
 ```powershell
 ./scripts/build.ps1
-```
-
-Runs `cargo xtask bundle notefy-plugin --release` and copies the bundles to `builds/` in the project root.
-
-Add `-Install` to also copy `Notefy.vst3` into `C:\Program Files\Common Files\VST3` so FL Studio picks it up. This writes to Program Files, so run it from an elevated (Administrator) PowerShell:
-
-```powershell
+# Also copy Notefy.vst3 into C:\Program Files\Common Files\VST3 (run as Administrator):
 ./scripts/build.ps1 -Install
 ```
 
-## Status
+### Linux & macOS (native)
 
-Currently in the specification and planning stage — see [`openspec/PLAN.md`](openspec/PLAN.md) for the architecture and implementation plan.
+```sh
+# Linux only (once):
+sudo bash scripts/linux-deps.sh
+
+cargo xtask bundle notefy-plugin --release
+```
+
+### Crate Isolation Check
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File scripts/check-isolation.ps1
+```
+
+```sh
+# Linux / macOS
+bash scripts/check-isolation.sh
+```
+
+## Installing in FL Studio
+
+Copy `target/bundled/Notefy.vst3` (the entire `.vst3` folder) to your system VST3 directory:
+
+| OS | VST3 Path |
+| :--- | :--- |
+| **Windows** | `C:\Program Files\Common Files\VST3\` |
+| **macOS** | `/Library/Audio/Plug-Ins/VST3/` (or `~/Library/Audio/Plug-Ins/VST3/`) |
+| **Linux** *(other hosts; FL Studio has no Linux build)* | `~/.vst3/` |
+
+**macOS Gatekeeper note** *(unverified locally)*: unsigned CI bundles may be quarantined by macOS. Clear the quarantine flag before scanning:
+
+```sh
+xattr -dr com.apple.quarantine /Library/Audio/Plug-Ins/VST3/Notefy.vst3
+```
+
+**Scanning and loading in FL Studio** *(menu names vary by FL Studio version; manual step)*:
+
+1. Open *Options → Manage plugins* (Plugin Manager).
+2. Ensure your VST3 folder is in the plugin search paths, then click **Find installed plugins** / *Start scan*.
+3. Confirm **Notefy** is listed as a **VST3** **Effect** (`Fx|Analyzer`).
+4. Load Notefy in a **Mixer track insert slot**. Notefy is an effect/analyzer and will not appear as a generator in the Channel rack.
+
+## Other DAWs (VST3 & CLAP)
+
+Notefy is DAW-agnostic (standard VST3 and CLAP via `nih-plug`) and works in other hosts such as Reaper, Ableton Live (VST3), and Bitwig Studio (CLAP / VST3).
+
+CLAP install paths (`target/bundled/Notefy.clap`):
+
+- **Windows**: `C:\Program Files\Common Files\CLAP\`
+- **macOS**: `/Library/Audio/Plug-Ins/CLAP/` (or `~/Library/Audio/Plug-Ins/CLAP/`)
+- **Linux**: `~/.clap/`
+
+## Architecture
+
+```
+crates/
+├── notefy-dsp     # Pure Rust (std + realfft only) — MPM pitch detector, note tracker, history, WAV CLIs
+├── notefy-ui      # egui 0.31 + notefy-dsp (no nih_plug) — dark theme, HUD, scrolling timeline, preview
+└── notefy-plugin  # nih_plug + nih_plug_egui (pinned git rev) — VST3/CLAP/standalone wrapper & pipeline
+xtask/             # nih_plug_xtask bundler
+```
+
+**Threading model**: the real-time audio thread runs only `PitchDetector` (zero heap allocations, locks, or I/O; skipped while the editor is closed) and sends `PitchEstimate` frames over a lock-free `rtrb` ring buffer (capacity 256) plus atomics (`sample_rate`, `reset_epoch`) to the UI thread, which owns `NoteTracker` and `NoteHistory`. See [`openspec/CONTRACTS.md`](openspec/CONTRACTS.md) for frozen types, signatures, and defaults.
+
+## Scope & Limitations (Iteration 1)
+
+- **Monophonic only**: designed for single-line piano, guitar, voice, and bass. Chords / polyphonic input are not supported and produce best-effort low-confidence or unvoiced output.
+- **Pitch range**: A0 (27.5 Hz) – C7 (2093 Hz) required (±5 cents on clean tones); display supports A0–C8 (4186 Hz).
+- **Latency**: 0 samples audio passthrough latency; visual detection lag up to ~85 ms for low notes (A0–C2, long window) and ~25 ms above 75 Hz (short window).
+- **Repeated notes**: fast re-attacks of the same pitch without a silent gap merge into one note event.
+- **Audio-time scrolling**: the timeline advances with audio samples and pauses when the host stops calling `process()`.
+
+## Iteration 2 Roadmap
+
+- Guitar tab / fretboard mapping (out of scope for Iteration 1).
+
+## Troubleshooting
+
+- **`link.exe` not found on Windows**: run from a Visual Studio Developer Prompt, or build with `./scripts/build.ps1`.
+- **Notefy missing from FL Studio Channel rack**: Notefy is an effect (`Fx|Analyzer`); add it to a **Mixer insert slot**.
+- **macOS refuses to load `Notefy.vst3`**: run `xattr -dr com.apple.quarantine` on the bundle (see above).
+
+## License
+
+Licensed under **GPL-3.0-or-later** — see [`LICENSE`](LICENSE) (required by the GPLv3 VST3 bindings).
