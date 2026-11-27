@@ -71,6 +71,7 @@ pub struct UiPipeline {
     just_opened: bool,
     last_rx: Instant,
     config: TrackerConfig,
+    window_sec: f32,
 }
 
 impl UiPipeline {
@@ -87,6 +88,7 @@ impl UiPipeline {
             just_opened: false,
             last_rx: Instant::now(),
             config,
+            window_sec: DEFAULT_WINDOW_SEC,
         }
     }
 
@@ -135,8 +137,26 @@ impl UiPipeline {
             now_sec: self.tracker.now_sec(),
             sample_rate: self.sample_rate,
             accidental_style: self.config.accidental_style,
-            window_sec: DEFAULT_WINDOW_SEC,
+            window_sec: self.window_sec,
         }
+    }
+
+    pub fn config(&self) -> TrackerConfig {
+        self.config
+    }
+
+    /// Never splits the active note; `NoteTracker::set_config` guarantees that.
+    pub fn set_config(&mut self, config: TrackerConfig) {
+        self.config = config;
+        self.tracker.set_config(config);
+    }
+
+    pub fn window_sec(&self) -> f32 {
+        self.window_sec
+    }
+
+    pub fn set_window_sec(&mut self, sec: f32) {
+        self.window_sec = sec.clamp(2.0, 30.0);
     }
 
     pub fn apply_actions(&mut self, actions: UiActions) {
@@ -326,6 +346,42 @@ mod tests {
         assert_eq!(snap.events.len(), 1);
         assert_eq!(snap.events[0].midi, 64);
         assert!(snap.events[0].is_active);
+    }
+
+    #[test]
+    fn set_config_updates_snapshot_and_style() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let t0 = Instant::now();
+
+        // C#4 / Db4 (MIDI 61).
+        push_note(&mut prod, 61, 1, 20);
+        pipe.pump_at(&shared, t0);
+
+        let mut config = pipe.config();
+        config.accidental_style = AccidentalStyle::Flats;
+        pipe.set_config(config);
+
+        let snap = pipe.snapshot();
+        assert_eq!(snap.accidental_style, AccidentalStyle::Flats);
+        assert_eq!(snap.active_note.unwrap().name, "Db");
+        assert_eq!(pipe.config().accidental_style, AccidentalStyle::Flats);
+    }
+
+    #[test]
+    fn window_sec_is_clamped() {
+        let (_prod, _shared, mut pipe) = make_pipeline();
+        assert_eq!(pipe.window_sec(), 10.0);
+
+        pipe.set_window_sec(1.0);
+        assert_eq!(pipe.window_sec(), 2.0);
+        assert_eq!(pipe.snapshot().window_sec, 2.0);
+
+        pipe.set_window_sec(99.0);
+        assert_eq!(pipe.window_sec(), 30.0);
+        assert_eq!(pipe.snapshot().window_sec, 30.0);
+
+        pipe.set_window_sec(12.5);
+        assert_eq!(pipe.snapshot().window_sec, 12.5);
     }
 
     #[test]

@@ -105,7 +105,7 @@ The implementation follows `design.md` for the ring, atomics, epoch handling, `j
 
 ### Resolved during this verification pass (docs only)
 
-- `docs/manual-testing.md` now has a runnable M0 (Git Bash direct), an M5 section with the verified `--notes` command/output, the FL Studio p2 checklist, and result rows. The PowerShell wrapper is still `p2-fixes` 5.1.
+- `docs/manual-testing.md` now has a runnable M0 (Git Bash direct), an M5 section with the verified `--notes` command/output, the FL Studio p2 checklist, and result rows. The PowerShell wrapper landed in `p2-fixes` 5.1.
 - `p1a/design.md`, `CONTRACTS.md §7` and the p2 design record the 75 Hz cutoff.
 - `p1-fixes` artifacts carry a superseded banner; `PLAN.md` routes p3 through `p2-fixes`.
 

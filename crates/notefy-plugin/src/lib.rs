@@ -172,6 +172,8 @@ nih_export_clap!(NotefyPlugin);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::UiPipeline;
+    use assert_no_alloc::assert_no_alloc;
     use std::f32::consts::TAU;
 
     #[test]
@@ -247,45 +249,119 @@ mod tests {
 
         let mut received = 0usize;
         let mut sample_idx = 0usize;
-        while sample_idx < total_samples {
-            let n = (total_samples - sample_idx).min(block_size);
-            // Switch between A0 (long window) and A4 (short window) mid-way.
-            let freq = if sample_idx < total_samples / 2 {
-                27.5
-            } else {
-                440.0
-            };
-            for i in 0..n {
-                let t = (sample_idx + i) as f32 / sample_rate;
-                let s = 0.6 * (TAU * freq * t).sin();
-                l[i] = s;
-                r[i] = s * 0.9;
-                orig_l[i] = l[i];
-                orig_r[i] = r[i];
-            }
-
-            plugin.process_block(&mut l[..n], &mut r[..n]);
-
-            // Audio output must stay bit-identical to input.
-            for i in 0..n {
-                assert_eq!(l[i].to_bits(), orig_l[i].to_bits());
-                assert_eq!(r[i].to_bits(), orig_r[i].to_bits());
-            }
-
-            // Drain ring for the first 8 s; leave undrained for the last 2 s to exercise drop counting.
-            if sample_idx < 48_000 * 8 {
-                while consumer.pop().is_ok() {
-                    received += 1;
+        let mut passthrough_mismatch = false;
+        // Preallocated; wrap the whole block loop so any allocation (in nih_plug's
+        // installed global allocator) aborts here in debug builds.
+        assert_no_alloc(|| {
+            while sample_idx < total_samples {
+                let n = (total_samples - sample_idx).min(block_size);
+                // Switch between A0 (long window) and A4 (short window) mid-way.
+                let freq = if sample_idx < total_samples / 2 {
+                    27.5
+                } else {
+                    440.0
+                };
+                for i in 0..n {
+                    let t = (sample_idx + i) as f32 / sample_rate;
+                    let s = 0.6 * (TAU * freq * t).sin();
+                    l[i] = s;
+                    r[i] = s * 0.9;
+                    orig_l[i] = l[i];
+                    orig_r[i] = r[i];
                 }
-            }
-            sample_idx += n;
-        }
 
+                plugin.process_block(&mut l[..n], &mut r[..n]);
+
+                // Audio output must stay bit-identical to input.
+                for i in 0..n {
+                    if l[i].to_bits() != orig_l[i].to_bits()
+                        || r[i].to_bits() != orig_r[i].to_bits()
+                    {
+                        passthrough_mismatch = true;
+                    }
+                }
+
+                // Drain ring for the first 8 s; leave undrained for the last 2 s to exercise drop counting.
+                if sample_idx < 48_000 * 8 {
+                    while consumer.pop().is_ok() {
+                        received += 1;
+                    }
+                }
+                sample_idx += n;
+            }
+        });
+
+        assert!(!passthrough_mismatch, "processed audio differs from input");
         assert!(received > 1000, "expected >1000 estimates, got {received}");
         assert!(
             plugin.shared.dropped_frames() > 0,
             "expected ring overflow drop count when consumer stops draining"
         );
+    }
+
+    #[test]
+    fn editor_closed_process_allocates_nothing() {
+        let mut plugin = NotefyPlugin::default();
+        let mut channels: Vec<Vec<f32>> = vec![vec![0.3; 512], vec![0.3; 512]];
+        let mut buffer = buffer_from(&mut channels);
+
+        let status = assert_no_alloc(|| plugin.process_buffer(&mut buffer));
+
+        assert_eq!(status, ProcessStatus::Normal);
+        assert_eq!(plugin.detector.samples_processed(), 0);
+    }
+
+    #[test]
+    fn reset_bumps_epoch_and_restarts_detector() {
+        let mut plugin = NotefyPlugin::default();
+        plugin.detector.prepare(48_000.0);
+        let mut l = vec![0.5f32; 256];
+        let mut r = vec![0.5f32; 256];
+        plugin.process_block(&mut l, &mut r);
+        assert_eq!(plugin.detector.samples_processed(), 256);
+
+        let epoch = plugin.shared.epoch();
+        plugin.reset();
+        assert_eq!(plugin.shared.epoch(), epoch + 1);
+        assert_eq!(plugin.detector.samples_processed(), 0);
+    }
+
+    #[test]
+    fn sample_rate_change_reinitializes_snapshot() {
+        const BLOCK: usize = 512;
+        let mut plugin = NotefyPlugin::default();
+        let consumer = plugin.consumer.take().unwrap();
+        let mut pipe = UiPipeline::new(consumer, &plugin.shared);
+        let mut l = vec![0.0f32; BLOCK];
+        let mut r = vec![0.0f32; BLOCK];
+
+        for rate in [48_000.0f32, 96_000.0] {
+            plugin.detector.prepare(rate);
+            plugin.shared.set_sample_rate(rate);
+            plugin.shared.bump_epoch();
+            pipe.pump(&plugin.shared);
+
+            for block in 0..(rate as usize / BLOCK) {
+                for i in 0..BLOCK {
+                    let t = (block * BLOCK + i) as f32 / rate;
+                    let s = 0.6 * (TAU * 440.0 * t).sin();
+                    l[i] = s;
+                    r[i] = s;
+                }
+                plugin.process_block(&mut l, &mut r);
+                pipe.pump(&plugin.shared);
+            }
+
+            let snap = pipe.snapshot();
+            assert_eq!(snap.sample_rate, rate);
+            assert!(snap.active_note.is_some(), "no note detected at {rate} Hz");
+            assert!(!snap.events.is_empty());
+            assert!(
+                (0.9..=1.1).contains(&snap.now_sec),
+                "stale playhead at {rate} Hz: {}",
+                snap.now_sec
+            );
+        }
     }
 
     fn buffer_from(channels: &mut [Vec<f32>]) -> Buffer<'_> {
