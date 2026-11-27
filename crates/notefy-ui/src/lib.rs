@@ -3,6 +3,7 @@
 //! This crate must not depend on `nih_plug` (see `openspec/CONTRACTS.md` §1).
 
 use notefy_dsp::{AccidentalStyle, NoteEvent, NoteInfo, PitchEstimate};
+use std::time::Instant;
 
 pub mod hud;
 pub mod theme;
@@ -51,13 +52,15 @@ impl DroppedAudio {
 }
 
 /// Requests the host of the UI (plugin / preview) must apply.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct UiActions {
     pub clear_history: bool,
     pub toggle_accidental_style: bool,
     pub export_midi: bool,
     pub open_audio: bool,
     pub dropped_audio: Option<DroppedAudio>,
+    /// Note block clicked on the timeline (`p6a`); the host auditions it.
+    pub audition_note: Option<NoteEvent>,
 }
 
 pub(crate) struct NotefyViewState {
@@ -70,6 +73,11 @@ pub(crate) struct NotefyViewState {
     pub(crate) view_span_sec: f32,
     pub(crate) follow_live: bool,
     pub(crate) last_param_window_sec: f32,
+    // P6A note click: last clicked event id + wall-clock time (200 ms highlight)
+    pub(crate) last_clicked: Option<(u64, Instant)>,
+    /// Canvas geometry painted last frame (tests can address note blocks precisely).
+    #[cfg(test)]
+    pub(crate) last_canvas_rect: egui::Rect,
 }
 
 impl NotefyViewState {
@@ -83,6 +91,9 @@ impl NotefyViewState {
             view_span_sec: theme::DEFAULT_WINDOW_SEC,
             follow_live: true,
             last_param_window_sec: theme::DEFAULT_WINDOW_SEC,
+            last_clicked: None,
+            #[cfg(test)]
+            last_canvas_rect: egui::Rect::NOTHING,
         }
     }
 
@@ -159,7 +170,7 @@ impl NotefyUi {
             {
                 self.last_render_now = render_now;
             }
-            timeline::show(ui, snapshot, &mut self.state, render_now, dt);
+            actions.audition_note = timeline::show(ui, snapshot, &mut self.state, render_now, dt);
         });
 
         if let Some(file) = ui.ctx().input(|i| i.raw.dropped_files.first().cloned()) {
@@ -796,6 +807,146 @@ mod tests {
         assert!(!act.export_midi);
         assert!(!act.clear_history);
         assert!(!act.toggle_accidental_style);
+    }
+
+    /// One note block (id 7, A4) at 4..6 s.
+    fn note_events() -> [NoteEvent; 1] {
+        [NoteEvent {
+            id: 7,
+            midi: 69,
+            start_sec: 4.0,
+            end_sec: 6.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: false,
+        }]
+    }
+
+    /// Snapshot at `now = 10 s` with a 10 s window (view [0,10] s).
+    fn note_snapshot(events: &[NoteEvent]) -> VisualizerSnapshot<'_> {
+        VisualizerSnapshot {
+            current_pitch: None,
+            active_note: None,
+            events,
+            now_sec: 10.0,
+            sample_rate: 48_000.0,
+            accidental_style: AccidentalStyle::Sharps,
+            window_sec: 10.0,
+        }
+    }
+
+    #[test]
+    fn clicking_note_block_emits_audition_note() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let events = note_events();
+        let snapshot = note_snapshot(&events);
+
+        // Warm up, then pin the viewport so block geometry is deterministic.
+        let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
+        let canvas = ui.state.last_canvas_rect;
+        assert!(canvas.width() > 0.0 && canvas.height() > 0.0);
+        ui.state.follow_live = false;
+        ui.state.manual_view = true;
+        ui.state.view = (48.0, 72.0);
+        ui.state.view_span_sec = 10.0;
+        ui.state.view_start_sec = 0.0;
+
+        let pos = egui::pos2(
+            timeline::time_to_x(5.0, 10.0, 10.0, canvas),
+            timeline::midi_to_y(69.0, 48.0, 72.0, canvas),
+        );
+        assert_eq!(
+            timeline::hit_test(&events, pos, 10.0, 10.0, 48.0, 72.0, canvas),
+            Some(0),
+            "test point must be inside the drawn block"
+        );
+
+        let act = click_at(&ctx, &mut ui, &snapshot, rect, pos);
+        let clicked = act.audition_note.expect("audition_note must be emitted");
+        assert_eq!(clicked.id, 7);
+        assert_eq!(clicked.midi, 69);
+        assert!(
+            ui.state.last_clicked.is_some_and(|(id, _)| id == 7),
+            "clicked note must be recorded for the highlight"
+        );
+
+        // One-frame pulse.
+        let next = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
+        assert!(next.audition_note.is_none());
+    }
+
+    #[test]
+    fn clicking_empty_canvas_emits_none() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let events = note_events();
+        let snapshot = note_snapshot(&events);
+
+        let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
+        let canvas = ui.state.last_canvas_rect;
+        ui.state.follow_live = false;
+        ui.state.manual_view = true;
+        ui.state.view = (48.0, 72.0);
+        ui.state.view_span_sec = 10.0;
+        ui.state.view_start_sec = 0.0;
+
+        let pos = egui::pos2(
+            timeline::time_to_x(1.0, 10.0, 10.0, canvas),
+            timeline::midi_to_y(69.0, 48.0, 72.0, canvas),
+        );
+        assert_eq!(
+            timeline::hit_test(&events, pos, 10.0, 10.0, 48.0, 72.0, canvas),
+            None,
+            "test point must be empty canvas"
+        );
+
+        let act = click_at(&ctx, &mut ui, &snapshot, rect, pos);
+        assert!(act.audition_note.is_none());
+        assert!(ui.state.last_clicked.is_none());
+    }
+
+    #[test]
+    fn middle_drag_over_note_does_not_emit_audition_note() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let events = note_events();
+        let snapshot = note_snapshot(&events);
+        let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
+        let canvas = ui.state.last_canvas_rect;
+
+        let start = egui::pos2(
+            timeline::time_to_x(5.0, 10.0, 10.0, canvas),
+            timeline::midi_to_y(69.0, 48.0, 72.0, canvas),
+        );
+        let end = start + egui::vec2(40.0, 0.0);
+        let middle = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_frame(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            vec![egui::Event::PointerMoved(start), middle(start, true)],
+        );
+        let act = run_frame(
+            &ctx,
+            &mut ui,
+            &snapshot,
+            rect,
+            vec![egui::Event::PointerMoved(end), middle(end, false)],
+        );
+        assert!(act.audition_note.is_none());
     }
 
     #[test]

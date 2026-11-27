@@ -8,8 +8,12 @@ use egui::{
     Align2, CornerRadius, FontId, Id, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use notefy_dsp::{midi_to_label, NoteEvent};
+use std::time::{Duration, Instant};
 
 use crate::{theme, NotefyViewState, VisualizerSnapshot};
+
+/// How long the clicked note block keeps its highlight border.
+const CLICK_HIGHLIGHT: Duration = Duration::from_millis(200);
 
 // ---- span / time sanitizing -------------------------------------------------
 
@@ -655,6 +659,19 @@ pub(crate) fn hit_test(
     None
 }
 
+/// Return the topmost event block under `pos` (newest wins), or `None` over empty space.
+pub(crate) fn hit_test_note(
+    events: &[NoteEvent],
+    pos: Pos2,
+    view_end_sec: f64,
+    view_span_sec: f32,
+    lo: f32,
+    hi: f32,
+    rect: Rect,
+) -> Option<NoteEvent> {
+    hit_test(events, pos, view_end_sec, view_span_sec, lo, hi, rect).map(|i| events[i])
+}
+
 fn is_black_key(midi: i32) -> bool {
     matches!(midi.rem_euclid(12), 1 | 3 | 6 | 8 | 10)
 }
@@ -680,16 +697,18 @@ fn paint_drop_overlay(painter: &egui::Painter, rect: Rect) {
 // ---- main widget ------------------------------------------------------------
 
 /// Render the scrolling piano-roll timeline (gutter + grid + blocks + playhead + hover tooltip + scrollbar).
+///
+/// Returns the note block clicked with the primary button this frame (`p6a` audition request).
 pub(crate) fn show(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
     state: &mut NotefyViewState,
     render_now: f64,
     dt: f32,
-) {
+) -> Option<NoteEvent> {
     let avail = ui.available_size();
     if avail.x <= 0.0 || avail.y <= 1.0 {
-        return;
+        return None;
     }
 
     // Reserve bottom strip for the horizontal scrollbar.
@@ -701,7 +720,7 @@ pub(crate) fn show(
     if full_rect.width() <= theme::GUTTER_WIDTH + 1.0 || full_rect.height() <= 1.0 {
         // still allocate scrollbar space to keep layout stable
         ui.allocate_exact_size(egui::vec2(avail.x, scrollbar_h), Sense::hover());
-        return;
+        return None;
     }
 
     let gutter_rect = Rect::from_min_size(
@@ -712,6 +731,10 @@ pub(crate) fn show(
         Pos2::new(gutter_rect.right(), full_rect.top()),
         full_rect.max,
     );
+    #[cfg(test)]
+    {
+        state.last_canvas_rect = canvas_rect;
+    }
 
     // --- sync `snapshot.window_sec` -> `view_span_sec` (don't clobber interactive zoom) ---
     let param_window = clamp_span(sanitize_window_sec(snapshot.window_sec));
@@ -935,6 +958,24 @@ pub(crate) fn show(
     let vis = visible_events(snapshot.events, view_end_sec, span);
     let block_rounding = CornerRadius::same(theme::BLOCK_ROUNDING);
 
+    // P6A: hover cursor + primary-click audition, using the same block geometry as painting.
+    let hovered_note = if response.hovered() {
+        hover_pos.and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect))
+    } else {
+        None
+    };
+    if hovered_note.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let clicked_note = response
+        .clicked_by(PointerButton::Primary)
+        .then(|| response.interact_pointer_pos())
+        .flatten()
+        .and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect));
+    if let Some(ev) = clicked_note {
+        state.last_clicked = Some((ev.id, Instant::now()));
+    }
+
     for ev in vis {
         let Some(block) = event_rect(ev, view_end_sec, span, lo, hi, canvas_rect) else {
             continue;
@@ -953,6 +994,20 @@ pub(crate) fn show(
                 Stroke::new(1.5_f32, theme::TEXT),
                 StrokeKind::Inside,
             );
+        }
+
+        // 200 ms click highlight on the auditioned block.
+        if state
+            .last_clicked
+            .is_some_and(|(id, at)| id == ev.id && at.elapsed() < CLICK_HIGHLIGHT)
+        {
+            painter.rect_stroke(
+                block,
+                block_rounding,
+                Stroke::new(1.5_f32, theme::ACCENT),
+                StrokeKind::Inside,
+            );
+            ui.ctx().request_repaint();
         }
 
         if block.width() >= theme::MIN_LABEL_WIDTH && block.height() >= 9.0 {
@@ -984,42 +1039,37 @@ pub(crate) fn show(
     }
 
     // Hover tooltip inspection
-    if response.hovered() {
-        if let Some(pos) = hover_pos {
-            if let Some(idx) = hit_test(vis, pos, view_end_sec, span, lo, hi, canvas_rect) {
-                let ev = &vis[idx];
-                let eff_end = if ev.is_active {
-                    view_end_sec
-                } else {
-                    ev.end_sec.max(ev.start_sec)
-                };
-                let rel_start = ev.start_sec - view_end_sec;
-                let rel_end = eff_end - view_end_sec;
-                let dur_ms = ((eff_end - ev.start_sec).max(0.0) * 1000.0).round() as u64;
-                let cents = if ev.avg_cents.is_finite() {
-                    ev.avg_cents
-                } else {
-                    0.0
-                };
-                let conf_pct = if ev.confidence.is_finite() {
-                    ev.confidence.clamp(0.0, 1.0) * 100.0
-                } else {
-                    0.0
-                };
-                let label = midi_to_label(ev.midi, snapshot.accidental_style);
+    if let Some(ev) = &hovered_note {
+        let eff_end = if ev.is_active {
+            view_end_sec
+        } else {
+            ev.end_sec.max(ev.start_sec)
+        };
+        let rel_start = ev.start_sec - view_end_sec;
+        let rel_end = eff_end - view_end_sec;
+        let dur_ms = ((eff_end - ev.start_sec).max(0.0) * 1000.0).round() as u64;
+        let cents = if ev.avg_cents.is_finite() {
+            ev.avg_cents
+        } else {
+            0.0
+        };
+        let conf_pct = if ev.confidence.is_finite() {
+            ev.confidence.clamp(0.0, 1.0) * 100.0
+        } else {
+            0.0
+        };
+        let label = midi_to_label(ev.midi, snapshot.accidental_style);
 
-                egui::show_tooltip_at_pointer(
-                    ui.ctx(),
-                    ui.layer_id(),
-                    Id::new("notefy_note_tooltip"),
-                    |ui| {
-                        ui.strong(label);
-                        ui.label(format!("{rel_start:.2} s -> {rel_end:.2} s ({dur_ms} ms)"));
-                        ui.label(format!("Cents: {cents:+.1} c | Conf: {conf_pct:.0}%"));
-                    },
-                );
-            }
-        }
+        egui::show_tooltip_at_pointer(
+            ui.ctx(),
+            ui.layer_id(),
+            Id::new("notefy_note_tooltip"),
+            |ui| {
+                ui.strong(label);
+                ui.label(format!("{rel_start:.2} s -> {rel_end:.2} s ({dur_ms} ms)"));
+                ui.label(format!("Cents: {cents:+.1} c | Conf: {conf_pct:.0}%"));
+            },
+        );
     }
 
     // --- bottom horizontal scrollbar ---
@@ -1068,6 +1118,8 @@ pub(crate) fn show(
             }
         }
     }
+
+    clicked_note
 }
 
 #[cfg(test)]
