@@ -61,49 +61,61 @@ pub struct UiActions {
     pub dropped_audio: Option<DroppedAudio>,
     /// Note block clicked on the timeline (`p6a`); the host auditions it.
     pub audition_note: Option<NoteEvent>,
+    /// User clicked/dragged the playlist seek bar; the host seeks playback (`p7c`).
+    pub seek_to_sec: Option<f64>,
 }
 
 pub(crate) struct NotefyViewState {
-    pub(crate) frozen: bool,
-    pub(crate) frozen_now_sec: f64,
     pub(crate) view: (f32, f32),
     pub(crate) manual_view: bool,
+    /// Opt-in compact confidence bar under the cents tuning bar.
+    pub(crate) show_confidence_meter: bool,
     // P4B timeline navigation
     pub(crate) view_start_sec: f64,
     pub(crate) view_span_sec: f32,
+    /// Follow the playhead (left-anchored until it passes the visible right edge).
     pub(crate) follow_live: bool,
-    pub(crate) last_param_window_sec: f32,
     // P6A note click: last clicked event id + wall-clock time (200 ms highlight)
     pub(crate) last_clicked: Option<(u64, Instant)>,
     /// Canvas geometry painted last frame (tests can address note blocks precisely).
     #[cfg(test)]
     pub(crate) last_canvas_rect: egui::Rect,
+    #[cfg(test)]
+    pub(crate) last_ruler_rect: egui::Rect,
 }
 
 impl NotefyViewState {
     fn new() -> Self {
         Self {
-            frozen: false,
-            frozen_now_sec: 0.0,
             view: theme::DEFAULT_VIEW_RANGE,
             manual_view: false,
+            show_confidence_meter: false,
             view_start_sec: 0.0,
             view_span_sec: theme::DEFAULT_WINDOW_SEC,
             follow_live: true,
-            last_param_window_sec: theme::DEFAULT_WINDOW_SEC,
             last_clicked: None,
             #[cfg(test)]
             last_canvas_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_ruler_rect: egui::Rect::NOTHING,
         }
     }
+}
 
-    pub(crate) fn effective_now(&self, live_now: f64) -> f64 {
-        if self.frozen {
-            self.frozen_now_sec
-        } else {
-            live_now
-        }
-    }
+/// Rects of the top `File` menu; empty unless the submenu is open.
+#[derive(Clone, Copy)]
+struct MenuRects {
+    file: egui::Rect,
+    open: egui::Rect,
+    export: egui::Rect,
+}
+
+impl MenuRects {
+    const EMPTY: Self = Self {
+        file: egui::Rect::NOTHING,
+        open: egui::Rect::NOTHING,
+        export: egui::Rect::NOTHING,
+    };
 }
 
 /// UI-local view state. Freeze never leaves this struct.
@@ -111,6 +123,8 @@ pub struct NotefyUi {
     state: NotefyViewState,
     #[cfg(test)]
     last_hud_rects: hud::HudButtonRects,
+    #[cfg(test)]
+    last_menu_rects: MenuRects,
     #[cfg(test)]
     last_render_now: f64,
 }
@@ -121,6 +135,8 @@ impl NotefyUi {
             state: NotefyViewState::new(),
             #[cfg(test)]
             last_hud_rects: hud::HudButtonRects::default(),
+            #[cfg(test)]
+            last_menu_rects: MenuRects::EMPTY,
             #[cfg(test)]
             last_render_now: 0.0,
         }
@@ -133,28 +149,25 @@ impl NotefyUi {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
         ui.vertical(|ui| {
-            #[cfg(not(test))]
-            {
-                actions = hud::show(
-                    ui,
-                    snapshot,
-                    &mut self.state.frozen,
-                    &mut self.state.frozen_now_sec,
-                    &mut self.state.follow_live,
-                );
-            }
+            let menu_rects = draw_menu_bar(ui, snapshot, &mut actions);
             #[cfg(test)]
             {
-                let out = hud::show_with_rects(
-                    ui,
-                    snapshot,
-                    &mut self.state.frozen,
-                    &mut self.state.frozen_now_sec,
-                    &mut self.state.follow_live,
-                );
-                actions = out.actions;
-                self.last_hud_rects = out.rects;
+                self.last_menu_rects = menu_rects;
             }
+            #[cfg(not(test))]
+            let _ = menu_rects;
+
+            #[cfg(not(test))]
+            let hud_actions = hud::show(ui, snapshot, self.state.show_confidence_meter);
+            #[cfg(test)]
+            let hud_actions = {
+                let out = hud::show_with_rects(ui, snapshot, self.state.show_confidence_meter);
+                self.last_hud_rects = out.rects;
+                out.actions
+            };
+            // Keep the menu actions already emitted this frame.
+            actions.clear_history |= hud_actions.clear_history;
+            actions.toggle_accidental_style |= hud_actions.toggle_accidental_style;
 
             // 1 px separator between HUD and timeline
             let avail_w = ui.available_width();
@@ -165,12 +178,12 @@ impl NotefyUi {
                     .rect_filled(sep_rect, egui::CornerRadius::ZERO, theme::GRID);
             }
 
-            let render_now = self.state.effective_now(snapshot.now_sec);
+            let render_now = snapshot.now_sec;
             #[cfg(test)]
             {
                 self.last_render_now = render_now;
             }
-            actions.audition_note = timeline::show(ui, snapshot, &mut self.state, render_now, dt);
+            timeline::show(ui, snapshot, &mut self.state, render_now, dt, &mut actions);
         });
 
         if let Some(file) = ui.ctx().input(|i| i.raw.dropped_files.first().cloned()) {
@@ -180,23 +193,82 @@ impl NotefyUi {
         actions
     }
 
+    /// Compatibility shim for `notefy-plugin` (`p7c` removes the call): freeze was removed from the UI.
     pub fn is_frozen(&self) -> bool {
-        self.state.frozen
+        false
     }
 
-    /// Externally lock/unlock the rendered time (`render_now`) without mutating `VisualizerSnapshot`.
-    /// Freezing captures `now_sec` (non-finite -> 0.0); `render_now` stays there until `set_frozen(false, _)`.
-    pub fn set_frozen(&mut self, frozen: bool, now_sec: f64) {
-        self.state.frozen = frozen;
-        if frozen {
-            self.state.frozen_now_sec = if now_sec.is_finite() { now_sec } else { 0.0 };
-        }
-    }
+    /// Compatibility shim for `notefy-plugin` (`p7c` removes the call): no-op.
+    pub fn set_frozen(&mut self, _frozen: bool, _now_sec: f64) {}
 
-    /// Enable/disable live-edge tracking (`follow_live`); re-enabling snaps back to `render_now - view_span_sec`.
+    /// Enable/disable playhead following (the `Live` toggle was removed from the HUD).
     pub fn set_follow_live(&mut self, follow: bool) {
         self.state.follow_live = follow;
     }
+
+    pub fn set_show_confidence_meter(&mut self, show: bool) {
+        self.state.show_confidence_meter = show;
+    }
+
+    pub fn show_confidence_meter(&self) -> bool {
+        self.state.show_confidence_meter
+    }
+}
+
+/// Slim top menu bar with the `File` submenu (`Open Audio...`, `Export MIDI...`).
+fn draw_menu_bar(
+    ui: &mut egui::Ui,
+    snapshot: &VisualizerSnapshot<'_>,
+    actions: &mut UiActions,
+) -> MenuRects {
+    let mut rects = MenuRects::EMPTY;
+    let width = ui.available_width();
+    if width <= 0.0 || ui.available_height() <= 0.0 {
+        return rects;
+    }
+
+    let (bar_rect, _) = ui.allocate_exact_size(
+        egui::vec2(width, theme::MENU_BAR_HEIGHT),
+        egui::Sense::hover(),
+    );
+    ui.painter()
+        .rect_filled(bar_rect, egui::CornerRadius::ZERO, theme::PANEL_BG);
+
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(bar_rect.shrink2(egui::vec2(6.0, 0.0))),
+        |ui| {
+            egui::menu::bar(ui, |ui| {
+                let file = ui.menu_button("File", |ui| {
+                    let open = ui.button("Open Audio...");
+                    rects.open = open.rect;
+                    if open.clicked() {
+                        actions.open_audio = true;
+                        ui.close_menu();
+                    }
+                    let export = ui.add_enabled(
+                        !snapshot.events.is_empty(),
+                        egui::Button::new("Export MIDI..."),
+                    );
+                    rects.export = export.rect;
+                    if export.clicked() {
+                        actions.export_midi = true;
+                        ui.close_menu();
+                    }
+                });
+                rects.file = file.response.rect;
+            });
+        },
+    );
+
+    ui.painter().line_segment(
+        [
+            egui::Pos2::new(bar_rect.left(), bar_rect.bottom() - 0.5),
+            egui::Pos2::new(bar_rect.right(), bar_rect.bottom() - 0.5),
+        ],
+        egui::Stroke::new(1.0_f32, theme::GRID),
+    );
+
+    rects
 }
 
 impl Default for NotefyUi {
@@ -449,72 +521,16 @@ mod tests {
     }
 
     #[test]
-    fn freeze_uses_frozen_now() {
+    fn freeze_shims_are_inert() {
         let ctx = egui::Context::default();
         apply_theme(&ctx);
         let mut ui = NotefyUi::new();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
-
-        // Initial frame at now = 12.0 to populate button rects
-        let snap12 = base_snapshot(12.0);
-        let act = run_frame(&ctx, &mut ui, &snap12, rect, vec![]);
-        assert_eq!(act, UiActions::default());
+        ui.set_frozen(true, 12.0);
         assert!(!ui.is_frozen());
+        let snap = base_snapshot(12.0);
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
         assert_eq!(ui.last_render_now, 12.0);
-
-        // Click Freeze ON at now = 12.0
-        let freeze_pos = ui.last_hud_rects.freeze.center();
-        let act = click_at(&ctx, &mut ui, &snap12, rect, freeze_pos);
-        assert_eq!(
-            act,
-            UiActions::default(),
-            "freeze must never emit UiActions"
-        );
-        assert!(ui.is_frozen());
-
-        // Subsequent frame at now = 15.0 still renders timeline at frozen_now = 12.0
-        let snap15 = base_snapshot(15.0);
-        let _ = run_frame(&ctx, &mut ui, &snap15, rect, vec![]);
-        assert!(ui.is_frozen());
-        assert_eq!(ui.last_render_now, 12.0);
-    }
-
-    #[test]
-    fn external_set_frozen_locks_render_now() {
-        let ctx = egui::Context::default();
-        apply_theme(&ctx);
-        let mut ui = NotefyUi::new();
-        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
-
-        // live at 12.5
-        let snap12 = base_snapshot(12.5);
-        let _ = run_frame(&ctx, &mut ui, &snap12, rect, vec![]);
-        assert!(!ui.is_frozen());
-        assert_eq!(ui.last_render_now, 12.5);
-
-        // external freeze locks render_now at 12.5 even as snapshot advances to 20.0
-        ui.set_frozen(true, 12.5);
-        assert!(ui.is_frozen());
-        let snap20 = base_snapshot(20.0);
-        let _ = run_frame(&ctx, &mut ui, &snap20, rect, vec![]);
-        assert!(ui.is_frozen());
-        assert_eq!(ui.last_render_now, 12.5);
-
-        // ...and stays locked across further live frames
-        let snap25 = base_snapshot(25.0);
-        let _ = run_frame(&ctx, &mut ui, &snap25, rect, vec![]);
-        assert_eq!(ui.last_render_now, 12.5);
-
-        // external unfreeze resumes live at the supplied now
-        ui.set_frozen(false, 20.0);
-        assert!(!ui.is_frozen());
-        let _ = run_frame(&ctx, &mut ui, &snap20, rect, vec![]);
-        assert_eq!(ui.last_render_now, 20.0);
-
-        // NaN now_sec on freeze is sanitized
-        ui.set_frozen(true, f64::NAN);
-        let _ = run_frame(&ctx, &mut ui, &snap20, rect, vec![]);
-        assert_eq!(ui.last_render_now, 0.0);
     }
 
     #[test]
@@ -659,29 +675,8 @@ mod tests {
             "cursor anchoring keeps the live edge: {end1} -> {end2}"
         );
 
-        // Vertical scale and the persisted timeline parameter are untouched by horizontal zoom.
+        // Vertical scale is untouched by horizontal zoom.
         assert_eq!(ui.state.view, (48.0, 72.0));
-        assert_eq!(ui.state.last_param_window_sec, 10.0);
-    }
-
-    #[test]
-    fn unfreeze_resumes_live() {
-        let ctx = egui::Context::default();
-        apply_theme(&ctx);
-        let mut ui = NotefyUi::new();
-        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
-
-        let snap12 = base_snapshot(12.0);
-        let _ = run_frame(&ctx, &mut ui, &snap12, rect, vec![]);
-        let freeze_pos = ui.last_hud_rects.freeze.center();
-        let _ = click_at(&ctx, &mut ui, &snap12, rect, freeze_pos);
-        assert!(ui.is_frozen());
-
-        // Click Freeze OFF at now = 15.0 -> resumes live 15.0
-        let snap15 = base_snapshot(15.0);
-        let _ = click_at(&ctx, &mut ui, &snap15, rect, freeze_pos);
-        assert!(!ui.is_frozen());
-        assert_eq!(ui.last_render_now, 15.0);
     }
 
     #[test]
@@ -756,21 +751,62 @@ mod tests {
         assert_eq!(act.dropped_audio, None);
     }
 
+    /// Click the `File` button and return the open submenu's item rects.
+    fn open_file_menu(
+        ctx: &egui::Context,
+        ui_state: &mut NotefyUi,
+        snapshot: &VisualizerSnapshot<'_>,
+        screen_rect: egui::Rect,
+    ) -> MenuRects {
+        let _ = run_frame(ctx, ui_state, snapshot, screen_rect, vec![]);
+        // A previous disabled-item click can leave the menu open; close it first.
+        if ui_state.last_menu_rects.open.width() > 0.0 {
+            let file = ui_state.last_menu_rects.file;
+            let _ = click_at(ctx, ui_state, snapshot, screen_rect, file.center());
+            let _ = run_frame(ctx, ui_state, snapshot, screen_rect, vec![]);
+        }
+        let file = ui_state.last_menu_rects.file;
+        assert!(file.width() > 0.0, "File button must be allocated");
+        let _ = click_at(ctx, ui_state, snapshot, screen_rect, file.center());
+        let _ = run_frame(ctx, ui_state, snapshot, screen_rect, vec![]);
+        ui_state.last_menu_rects
+    }
+
     #[test]
-    fn midi_button_disabled_when_empty_and_enabled_with_events() {
+    fn file_menu_open_audio_emits_action() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui_state = NotefyUi::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let snap = base_snapshot(5.0);
+
+        let menu = open_file_menu(&ctx, &mut ui_state, &snap, rect);
+        assert!(menu.open.width() > 0.0, "Open Audio... item must exist");
+
+        let act = click_at(&ctx, &mut ui_state, &snap, rect, menu.open.center());
+        assert!(act.open_audio);
+        assert!(!act.export_midi);
+
+        // One-frame pulse.
+        let next = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+        assert!(!next.open_audio);
+    }
+
+    #[test]
+    fn file_menu_export_midi_disabled_when_empty_and_enabled_with_events() {
         let ctx = egui::Context::default();
         apply_theme(&ctx);
         let mut ui_state = NotefyUi::new();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
 
-        // Empty history: clicking the button rect must not emit `export_midi`.
+        // Empty history: the item renders but clicking it emits nothing.
         let empty = base_snapshot(5.0);
-        let _ = run_frame(&ctx, &mut ui_state, &empty, rect, vec![]);
-        let pos = ui_state.last_hud_rects.midi.center();
-        let act = click_at(&ctx, &mut ui_state, &empty, rect, pos);
+        let menu = open_file_menu(&ctx, &mut ui_state, &empty, rect);
+        assert!(menu.export.width() > 0.0, "Export MIDI... item must exist");
+        let act = click_at(&ctx, &mut ui_state, &empty, rect, menu.export.center());
         assert!(!act.export_midi);
 
-        // One event: the same click emits `export_midi`.
+        // One event: the same item emits `export_midi`.
         let events = [NoteEvent {
             id: 1,
             midi: 60,
@@ -784,29 +820,57 @@ mod tests {
             events: &events,
             ..empty
         };
-        let _ = run_frame(&ctx, &mut ui_state, &with_events, rect, vec![]);
-        let pos = ui_state.last_hud_rects.midi.center();
-        let act = click_at(&ctx, &mut ui_state, &with_events, rect, pos);
+        let menu = open_file_menu(&ctx, &mut ui_state, &with_events, rect);
+        let act = click_at(
+            &ctx,
+            &mut ui_state,
+            &with_events,
+            rect,
+            menu.export.center(),
+        );
         assert!(act.export_midi);
         assert!(!act.open_audio);
-        assert!(!act.clear_history);
+
+        // One-frame pulse.
+        let next = run_frame(&ctx, &mut ui_state, &with_events, rect, vec![]);
+        assert!(!next.export_midi);
     }
 
     #[test]
-    fn open_button_emits_open_audio_action() {
+    fn confidence_meter_hidden_by_default_and_toggles_cleanly() {
         let ctx = egui::Context::default();
         apply_theme(&ctx);
-        let mut ui_state = NotefyUi::new();
+        let mut ui = NotefyUi::new();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
-        let snap = base_snapshot(5.0);
+        let snap = base_snapshot(5.0); // confidence 0.92
 
-        let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
-        let pos = ui_state.last_hud_rects.open.center();
-        let act = click_at(&ctx, &mut ui_state, &snap, rect, pos);
-        assert!(act.open_audio);
-        assert!(!act.export_midi);
-        assert!(!act.clear_history);
-        assert!(!act.toggle_accidental_style);
+        assert!(!ui.show_confidence_meter());
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        assert_eq!(ui.last_hud_rects.conf_bar, egui::Rect::NOTHING);
+        assert_eq!(ui.last_hud_rects.conf_fill, egui::Rect::NOTHING);
+
+        ui.set_show_confidence_meter(true);
+        assert!(ui.show_confidence_meter());
+        let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+        let bar = ui.last_hud_rects.conf_bar;
+        let fill = ui.last_hud_rects.conf_fill;
+        assert!(bar.width() > 0.0 && bar.height() > 0.0);
+        assert!(
+            (fill.width() - bar.width() * 0.92).abs() <= 1.0,
+            "fill {} != 92% of {}",
+            fill.width(),
+            bar.width()
+        );
+
+        // Non-finite confidence must not panic and clamps to an empty fill.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut hostile = base_snapshot(5.0);
+            if let Some(p) = hostile.current_pitch.as_mut() {
+                p.confidence = bad;
+            }
+            let _ = run_frame(&ctx, &mut ui, &hostile, rect, vec![]);
+            assert_eq!(ui.last_hud_rects.conf_fill.width(), 0.0);
+        }
     }
 
     /// One note block (id 7, A4) at 4..6 s.
@@ -958,16 +1022,12 @@ mod tests {
         let snap = base_snapshot(5.0);
 
         let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
-        let hud = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, theme::HUD_HEIGHT));
+        let hud = egui::Rect::from_min_size(
+            egui::Pos2::new(0.0, theme::MENU_BAR_HEIGHT),
+            egui::vec2(480.0, theme::HUD_HEIGHT),
+        );
         let r = ui_state.last_hud_rects;
-        for (name, btn) in [
-            ("open", r.open),
-            ("midi", r.midi),
-            ("freeze", r.freeze),
-            ("clear", r.clear),
-            ("accidental", r.accidental),
-            ("live", r.live),
-        ] {
+        for (name, btn) in [("clear", r.clear), ("accidental", r.accidental)] {
             assert!(
                 btn.width() > 0.0 && btn.height() > 0.0,
                 "{name} button has no size: {btn:?}"
@@ -978,8 +1038,7 @@ mod tests {
             );
         }
         // Right-to-left row must not overlap itself.
-        assert!(r.open.right() <= r.midi.left() + 0.5);
-        assert!(r.midi.right() <= r.freeze.left() + 0.5);
+        assert!(r.clear.right() <= r.accidental.left() + 0.5);
     }
 
     #[test]

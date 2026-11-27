@@ -4,6 +4,9 @@
 //! - `Space`: toggle silence (closes active note, pauses new notes)
 //! - `L`: toggle sustained long-note test
 //! - `E`: toggle hostile edge-case snapshot (NaN/inf, end < start, out-of-range MIDI, 100k events)
+//! - `C`: toggle the opt-in confidence meter (hidden by default)
+//!
+//! The top seek bar requests playback jumps via `UiActions::seek_to_sec`.
 
 use std::time::Instant;
 
@@ -200,6 +203,8 @@ const SCRIPT: &[ScriptNote] = &[
 struct PreviewApp {
     ui: NotefyUi,
     started_at: Instant,
+    /// Added to wall-clock elapsed time so the seek bar can jump playback.
+    time_offset: f64,
     events: Vec<NoteEvent>,
     next_id: u64,
     active_step_key: Option<(u64, usize)>,
@@ -244,6 +249,7 @@ impl PreviewApp {
         Self {
             ui: NotefyUi::new(),
             started_at: now,
+            time_offset: 0.0,
             events: Vec::with_capacity(MAX_HISTORY),
             next_id: 1,
             active_step_key: None,
@@ -391,7 +397,7 @@ impl PreviewApp {
                 ""
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                "Notefy Preview — {fps} FPS{mode} | Space: Silence  L: Long  E: Edge"
+                "Notefy Preview — {fps} FPS{mode} | Space: Silence  L: Long  E: Edge  C: Conf"
             )));
             self.fps_frames = 0;
             self.fps_last_update = Instant::now();
@@ -418,9 +424,13 @@ impl eframe::App for PreviewApp {
             if i.key_pressed(egui::Key::E) {
                 self.edge_case_mode = !self.edge_case_mode;
             }
+            if i.key_pressed(egui::Key::C) {
+                let show = !self.ui.show_confidence_meter();
+                self.ui.set_show_confidence_meter(show);
+            }
         });
 
-        let now_sec = self.started_at.elapsed().as_secs_f64();
+        let now_sec = (self.started_at.elapsed().as_secs_f64() + self.time_offset).max(0.0);
         let (active_note, current_pitch) = self.step_script(now_sec);
 
         let mut actions = notefy_ui::UiActions::default();
@@ -470,6 +480,9 @@ impl eframe::App for PreviewApp {
                 AccidentalStyle::Sharps => AccidentalStyle::Flats,
                 AccidentalStyle::Flats => AccidentalStyle::Sharps,
             };
+        }
+        if let Some(t) = actions.seek_to_sec {
+            self.time_offset = t - self.started_at.elapsed().as_secs_f64();
         }
 
         self.update_fps_title(ctx);
