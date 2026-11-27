@@ -1,10 +1,13 @@
-//! CLI that runs `PitchDetector` over a WAV file and prints CSV estimates plus a summary.
+//! CLI that runs `PitchDetector` over a WAV file and prints CSV estimates (default)
+//! or stabilized note events (`--notes`).
 //!
 //! Usage:
-//!   analyze_wav <file.wav> [--gate-db -50]
+//!   analyze_wav <file.wav> [--gate-db -50] [--notes]
 
+use notefy_dsp::history::NoteHistory;
 use notefy_dsp::pitch::PitchDetector;
-use notefy_dsp::PitchEstimate;
+use notefy_dsp::tracker::{NoteTracker, TrackerConfig};
+use notefy_dsp::{midi_to_label, PitchEstimate};
 use std::io::{self, BufWriter, Write};
 use std::process;
 
@@ -48,66 +51,12 @@ fn read_wav_interleaved(path: &str) -> Result<(hound::WavSpec, Vec<f32>), String
     Ok((spec, samples))
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut file_path: Option<String> = None;
-    let mut gate_db = -50.0f32;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--gate-db" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .unwrap_or_else(|| fail("missing value for --gate-db"));
-                gate_db = v
-                    .parse()
-                    .unwrap_or_else(|_| fail(&format!("invalid --gate-db '{v}'")));
-                if !gate_db.is_finite() {
-                    fail("--gate-db must be finite");
-                }
-            }
-            arg if arg.starts_with('-') => fail(&format!("unknown option '{arg}'")),
-            arg => {
-                if file_path.is_some() {
-                    fail(&format!("unexpected extra argument '{arg}'"));
-                }
-                file_path = Some(arg.to_string());
-            }
-        }
-        i += 1;
-    }
-
-    let path = file_path.unwrap_or_else(|| fail("usage: analyze_wav <file.wav> [--gate-db -50]"));
-    let (spec, interleaved) = read_wav_interleaved(&path).unwrap_or_else(|e| fail(&e));
-
-    let sample_rate = spec.sample_rate as f32;
-    let channels = spec.channels as usize;
-
-    let mut detector = PitchDetector::new();
-    detector.prepare(sample_rate);
-    detector.set_noise_gate_db(gate_db);
-
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    let _ = writeln!(out, "time_sec,freq_hz,confidence,rms_db,voiced");
-
-    let mut total_frames = 0u64;
-    let mut voiced_freqs: Vec<f32> = Vec::new();
-    let mut on_estimate = |est: PitchEstimate| {
-        total_frames += 1;
-        if est.is_voiced {
-            voiced_freqs.push(est.frequency_hz);
-        }
-        let time_sec = est.timestamp_samples as f64 / sample_rate as f64;
-        let _ = writeln!(
-            out,
-            "{time_sec:.4},{:.2},{:.4},{:.2},{}",
-            est.frequency_hz, est.confidence, est.rms_db, est.is_voiced
-        );
-    };
-
+fn feed_detector(
+    detector: &mut PitchDetector,
+    interleaved: &[f32],
+    channels: usize,
+    mut on_estimate: impl FnMut(PitchEstimate),
+) {
     const CHUNK_FRAMES: usize = 1024;
     match channels {
         1 => {
@@ -141,6 +90,96 @@ fn main() {
             }
         }
     }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut file_path: Option<String> = None;
+    let mut gate_db = -50.0f32;
+    let mut notes_mode = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--gate-db" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .unwrap_or_else(|| fail("missing value for --gate-db"));
+                gate_db = v
+                    .parse()
+                    .unwrap_or_else(|_| fail(&format!("invalid --gate-db '{v}'")));
+                if !gate_db.is_finite() {
+                    fail("--gate-db must be finite");
+                }
+            }
+            "--notes" => notes_mode = true,
+            arg if arg.starts_with('-') => fail(&format!("unknown option '{arg}'")),
+            arg => {
+                if file_path.is_some() {
+                    fail(&format!("unexpected extra argument '{arg}'"));
+                }
+                file_path = Some(arg.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let path = file_path
+        .unwrap_or_else(|| fail("usage: analyze_wav <file.wav> [--gate-db -50] [--notes]"));
+    let (spec, interleaved) = read_wav_interleaved(&path).unwrap_or_else(|e| fail(&e));
+
+    let sample_rate = spec.sample_rate as f32;
+    let channels = spec.channels as usize;
+
+    let mut detector = PitchDetector::new();
+    detector.prepare(sample_rate);
+    detector.set_noise_gate_db(gate_db);
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+
+    if notes_mode {
+        let config = TrackerConfig::default();
+        let mut tracker = NoteTracker::new(sample_rate, config);
+        let mut history = NoteHistory::new(usize::MAX, f64::INFINITY);
+
+        feed_detector(&mut detector, &interleaved, channels, |est| {
+            tracker.process(&est, &mut history);
+        });
+        tracker.finish(&mut history);
+
+        let _ = writeln!(out, "start_sec end_sec label cents confidence");
+        let events = history.events();
+        for ev in events {
+            let label = midi_to_label(ev.midi, config.accidental_style);
+            let _ = writeln!(
+                out,
+                "{:.4} {:.4} {} {:+.1} {:.2}",
+                ev.start_sec, ev.end_sec, label, ev.avg_cents, ev.confidence
+            );
+        }
+        let _ = writeln!(out, "count={}", events.len());
+        let _ = out.flush();
+        return;
+    }
+
+    let _ = writeln!(out, "time_sec,freq_hz,confidence,rms_db,voiced");
+
+    let mut total_frames = 0u64;
+    let mut voiced_freqs: Vec<f32> = Vec::new();
+    feed_detector(&mut detector, &interleaved, channels, |est| {
+        total_frames += 1;
+        if est.is_voiced {
+            voiced_freqs.push(est.frequency_hz);
+        }
+        let time_sec = est.timestamp_samples as f64 / sample_rate as f64;
+        let _ = writeln!(
+            out,
+            "{time_sec:.4},{:.2},{:.4},{:.2},{}",
+            est.frequency_hz, est.confidence, est.rms_db, est.is_voiced
+        );
+    });
 
     let voiced_ratio = if total_frames > 0 {
         voiced_freqs.len() as f64 / total_frames as f64

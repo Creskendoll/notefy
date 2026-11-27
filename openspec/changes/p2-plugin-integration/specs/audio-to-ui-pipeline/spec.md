@@ -25,7 +25,7 @@ When the editor is open, it SHALL drain ring frames into `NoteTracker` and `Note
 
 #### Scenario: Automated end-to-end melody
 - **WHEN** `tests/pipeline.rs` feeds the scripted melody (E2, G2, A2, silence, A0, A4, C6) at 44.1 and 48 kHz in 64- and 512-sample blocks
-- **THEN** exactly six `NoteEvent`s with MIDI 40, 43, 45, 21, 69, 84 are produced, `start_sec` within ±60 ms and `end_sec` within ±100 ms of the script
+- **THEN** exactly six `NoteEvent`s with MIDI 40, 43, 45, 21, 69, 84 are produced, `start_sec` within ±60 ms for short-window notes (≥ 75 Hz) and ±100 ms for long-window notes (< 75 Hz, e.g. A0), and `end_sec` within ±100 ms of the script
 
 ### Requirement: Lifecycle Handling (reset, sample rate, stall)
 The plugin SHALL react to host `reset()` and `initialize()` (including sample-rate changes) by resetting the detector and signalling the UI through `reset_epoch`, so the UI discards stale frames and resets tracker and history; and SHALL close the active note when no estimates arrive for more than 250 ms of wall-clock time.

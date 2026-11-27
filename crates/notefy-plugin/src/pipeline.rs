@@ -1,0 +1,365 @@
+//! Lock-free audio-to-UI pipeline glue (`AudioShared`, `UiPipeline`).
+//!
+//! Contract: `openspec/CONTRACTS.md` §6 and `openspec/changes/p2-plugin-integration/design.md`.
+
+use notefy_dsp::history::NoteHistory;
+use notefy_dsp::tracker::{NoteTracker, TrackerConfig};
+use notefy_dsp::{AccidentalStyle, PitchEstimate};
+use notefy_ui::{UiActions, VisualizerSnapshot};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+pub const RING_CAPACITY: usize = 256;
+const DEFAULT_WINDOW_SEC: f32 = 10.0;
+const HISTORY_MAX_EVENTS: usize = 512;
+const HISTORY_MAX_AGE_SEC: f64 = 60.0;
+const STALL_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Atomics shared between the audio thread and editor thread (no locks).
+pub struct AudioShared {
+    pub sample_rate_bits: AtomicU32,
+    pub reset_epoch: AtomicU32,
+    pub dropped_frames: AtomicU32,
+}
+
+impl AudioShared {
+    pub fn new(initial_sample_rate: f32) -> Self {
+        Self {
+            sample_rate_bits: AtomicU32::new(initial_sample_rate.to_bits()),
+            reset_epoch: AtomicU32::new(0),
+            dropped_frames: AtomicU32::new(0),
+        }
+    }
+
+    pub fn sample_rate(&self) -> f32 {
+        f32::from_bits(self.sample_rate_bits.load(Ordering::Acquire))
+    }
+
+    pub fn set_sample_rate(&self, sample_rate: f32) {
+        self.sample_rate_bits
+            .store(sample_rate.to_bits(), Ordering::Release);
+    }
+
+    pub fn bump_epoch(&self) {
+        self.reset_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.reset_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn record_drop(&self) {
+        self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dropped_frames(&self) -> u32 {
+        self.dropped_frames.load(Ordering::Relaxed)
+    }
+}
+
+/// UI-thread pipeline: drains `rtrb::Consumer<PitchEstimate>` into `NoteTracker` + `NoteHistory`.
+///
+/// Wrapped in a `parking_lot::Mutex` inside the editor user state solely to satisfy
+/// `create_egui_editor`'s `Sync` bound; the audio thread never locks it.
+pub struct UiPipeline {
+    consumer: rtrb::Consumer<PitchEstimate>,
+    tracker: NoteTracker,
+    history: NoteHistory,
+    current_pitch: Option<PitchEstimate>,
+    sample_rate: f32,
+    epoch_seen: u32,
+    just_opened: bool,
+    last_rx: Instant,
+    config: TrackerConfig,
+}
+
+impl UiPipeline {
+    pub fn new(consumer: rtrb::Consumer<PitchEstimate>, shared: &AudioShared) -> Self {
+        let sample_rate = shared.sample_rate();
+        let config = TrackerConfig::default();
+        Self {
+            consumer,
+            tracker: NoteTracker::new(sample_rate, config),
+            history: NoteHistory::new(HISTORY_MAX_EVENTS, HISTORY_MAX_AGE_SEC),
+            current_pitch: None,
+            sample_rate,
+            epoch_seen: shared.epoch(),
+            just_opened: false,
+            last_rx: Instant::now(),
+            config,
+        }
+    }
+
+    /// Flagged in the editor `build` closure on every `Editor::spawn()` so the first
+    /// `update` frame discards any stale pre-close items in the ring.
+    pub fn mark_opened(&mut self) {
+        self.just_opened = true;
+    }
+
+    pub fn pump(&mut self, shared: &AudioShared) {
+        self.pump_at(shared, Instant::now());
+    }
+
+    pub(crate) fn pump_at(&mut self, shared: &AudioShared, now: Instant) {
+        let epoch = shared.epoch();
+        if epoch != self.epoch_seen || std::mem::take(&mut self.just_opened) {
+            while self.consumer.pop().is_ok() {}
+            self.sample_rate = shared.sample_rate();
+            self.tracker.set_sample_rate(self.sample_rate);
+            self.history.reset();
+            self.current_pitch = None;
+            self.epoch_seen = epoch;
+            self.last_rx = now;
+        }
+
+        while let Ok(est) = self.consumer.pop() {
+            self.tracker.process(&est, &mut self.history);
+            self.current_pitch = est.is_voiced.then_some(est);
+            self.last_rx = now;
+        }
+        self.history.prune(self.tracker.now_sec());
+
+        if now.saturating_duration_since(self.last_rx) > STALL_TIMEOUT
+            && (self.tracker.active_note().is_some() || self.current_pitch.is_some())
+        {
+            self.tracker.finish(&mut self.history);
+            self.current_pitch = None;
+        }
+    }
+
+    pub fn snapshot(&mut self) -> VisualizerSnapshot<'_> {
+        VisualizerSnapshot {
+            current_pitch: self.current_pitch,
+            active_note: self.tracker.active_note(),
+            events: self.history.events(),
+            now_sec: self.tracker.now_sec(),
+            sample_rate: self.sample_rate,
+            accidental_style: self.config.accidental_style,
+            window_sec: DEFAULT_WINDOW_SEC,
+        }
+    }
+
+    pub fn apply_actions(&mut self, actions: UiActions) {
+        if actions.clear_history {
+            self.history.clear();
+        }
+        if actions.toggle_accidental_style {
+            self.config.accidental_style = match self.config.accidental_style {
+                AccidentalStyle::Sharps => AccidentalStyle::Flats,
+                AccidentalStyle::Flats => AccidentalStyle::Sharps,
+            };
+            self.tracker.set_config(self.config);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notefy_dsp::midi_to_hz;
+
+    const SR: f32 = 48_000.0;
+    const HOP: u64 = 256;
+
+    fn voiced(midi: u8, frame_idx: u64) -> PitchEstimate {
+        PitchEstimate {
+            frequency_hz: midi_to_hz(midi as f32, 440.0),
+            confidence: 0.95,
+            rms_db: -18.0,
+            is_voiced: true,
+            timestamp_samples: frame_idx * HOP,
+        }
+    }
+
+    fn unvoiced(frame_idx: u64) -> PitchEstimate {
+        PitchEstimate {
+            frequency_hz: 0.0,
+            confidence: 0.0,
+            rms_db: -120.0,
+            is_voiced: false,
+            timestamp_samples: frame_idx * HOP,
+        }
+    }
+
+    fn make_pipeline() -> (rtrb::Producer<PitchEstimate>, AudioShared, UiPipeline) {
+        let (prod, cons) = rtrb::RingBuffer::new(RING_CAPACITY);
+        let shared = AudioShared::new(SR);
+        let pipe = UiPipeline::new(cons, &shared);
+        (prod, shared, pipe)
+    }
+
+    fn push_note(prod: &mut rtrb::Producer<PitchEstimate>, midi: u8, start_frame: u64, count: u64) {
+        for i in 0..count {
+            prod.push(voiced(midi, start_frame + i)).unwrap();
+        }
+    }
+
+    #[test]
+    fn epoch_change_clears_state_and_updates_sample_rate() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let t0 = Instant::now();
+
+        // Feed 20 frames (~107 ms) of A4 -> active note in history.
+        push_note(&mut prod, 69, 1, 20);
+        pipe.pump_at(&shared, t0);
+        assert!(pipe.snapshot().active_note.is_some());
+        assert_eq!(pipe.snapshot().events.len(), 1);
+
+        // Simulate host re-init at 96 kHz + epoch bump, with a leftover stale frame in the ring.
+        prod.push(voiced(69, 21)).unwrap();
+        shared.set_sample_rate(96_000.0);
+        shared.bump_epoch();
+
+        pipe.pump_at(&shared, t0 + Duration::from_millis(16));
+        let snap = pipe.snapshot();
+        assert_eq!(snap.sample_rate, 96_000.0);
+        assert!(snap.active_note.is_none());
+        assert!(snap.current_pitch.is_none());
+        assert!(snap.events.is_empty());
+
+        // New epoch frames starting from sample 0 work cleanly.
+        for i in 1..=30 {
+            prod.push(PitchEstimate {
+                frequency_hz: 440.0,
+                confidence: 0.95,
+                rms_db: -18.0,
+                is_voiced: true,
+                timestamp_samples: i * 512,
+            })
+            .unwrap();
+        }
+        pipe.pump_at(&shared, t0 + Duration::from_millis(32));
+        let snap = pipe.snapshot();
+        assert_eq!(snap.active_note.map(|n| n.midi), Some(69));
+        assert_eq!(snap.events.len(), 1);
+    }
+
+    #[test]
+    fn reopen_discards_stale_frames() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let t0 = Instant::now();
+
+        push_note(&mut prod, 60, 1, 20);
+        pipe.pump_at(&shared, t0);
+        assert_eq!(pipe.snapshot().events.len(), 1);
+
+        // Editor closes and reopens (`build` calls `mark_opened`), with stale items queued.
+        push_note(&mut prod, 64, 21, 15);
+        pipe.mark_opened();
+        pipe.pump_at(&shared, t0 + Duration::from_millis(50));
+
+        let snap = pipe.snapshot();
+        assert!(snap.events.is_empty());
+        assert!(snap.active_note.is_none());
+        assert!(snap.current_pitch.is_none());
+    }
+
+    #[test]
+    fn stall_closes_active_note_after_250ms() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let t0 = Instant::now();
+
+        push_note(&mut prod, 69, 1, 20);
+        pipe.pump_at(&shared, t0);
+        let expected_now = pipe.snapshot().now_sec;
+        assert!(pipe.snapshot().active_note.is_some());
+
+        // Before 250 ms: still active.
+        pipe.pump_at(&shared, t0 + Duration::from_millis(200));
+        assert!(pipe.snapshot().active_note.is_some());
+        assert!(pipe.snapshot().events[0].is_active);
+
+        // Past 250 ms without frames: note closes, HUD clears, playhead preserves audio time.
+        pipe.pump_at(&shared, t0 + Duration::from_millis(260));
+        let snap = pipe.snapshot();
+        assert!(snap.active_note.is_none());
+        assert!(snap.current_pitch.is_none());
+        assert_eq!(snap.events.len(), 1);
+        assert!(!snap.events[0].is_active);
+        assert_eq!(snap.now_sec, expected_now);
+    }
+
+    #[test]
+    fn full_ring_drops_and_counts() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let extra = 50usize;
+        for i in 0..(RING_CAPACITY + extra) {
+            if prod.push(voiced(69, (i + 1) as u64)).is_err() {
+                shared.record_drop();
+            }
+        }
+        assert_eq!(shared.dropped_frames(), extra as u32);
+
+        // Consumer receives the oldest RING_CAPACITY frames (1..=256).
+        let mut count = 0usize;
+        let mut last_ts = 0u64;
+        while let Ok(est) = pipe.consumer.pop() {
+            count += 1;
+            assert_eq!(est.timestamp_samples, count as u64 * HOP);
+            last_ts = est.timestamp_samples;
+        }
+        assert_eq!(count, RING_CAPACITY);
+        assert_eq!(last_ts, RING_CAPACITY as u64 * HOP);
+    }
+
+    #[test]
+    fn clear_history_keeps_active_note() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let t0 = Instant::now();
+
+        // Note 1 (C4), silence gap (> 60 ms = 15 hops), Note 2 (E4, still active).
+        push_note(&mut prod, 60, 1, 20);
+        for i in 21..=40 {
+            prod.push(unvoiced(i)).unwrap();
+        }
+        push_note(&mut prod, 64, 41, 20);
+
+        pipe.pump_at(&shared, t0);
+        assert_eq!(pipe.snapshot().events.len(), 2);
+
+        pipe.apply_actions(UiActions {
+            clear_history: true,
+            toggle_accidental_style: false,
+        });
+
+        let snap = pipe.snapshot();
+        assert_eq!(snap.events.len(), 1);
+        assert_eq!(snap.events[0].midi, 64);
+        assert!(snap.events[0].is_active);
+    }
+
+    #[test]
+    fn style_toggle_flips_names() {
+        let (mut prod, shared, mut pipe) = make_pipeline();
+        let t0 = Instant::now();
+
+        // C#4 / Db4 (MIDI 61).
+        push_note(&mut prod, 61, 1, 20);
+        pipe.pump_at(&shared, t0);
+        {
+            let snap = pipe.snapshot();
+            assert_eq!(snap.accidental_style, AccidentalStyle::Sharps);
+            assert_eq!(snap.active_note.unwrap().name, "C#");
+        }
+
+        pipe.apply_actions(UiActions {
+            clear_history: false,
+            toggle_accidental_style: true,
+        });
+        {
+            let snap = pipe.snapshot();
+            assert_eq!(snap.accidental_style, AccidentalStyle::Flats);
+            assert_eq!(snap.active_note.unwrap().name, "Db");
+        }
+
+        pipe.apply_actions(UiActions {
+            clear_history: false,
+            toggle_accidental_style: true,
+        });
+        {
+            let snap = pipe.snapshot();
+            assert_eq!(snap.accidental_style, AccidentalStyle::Sharps);
+            assert_eq!(snap.active_note.unwrap().name, "C#");
+        }
+    }
+}

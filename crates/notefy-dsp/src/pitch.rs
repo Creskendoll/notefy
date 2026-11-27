@@ -10,7 +10,9 @@ use std::sync::Arc;
 const DEFAULT_NOISE_GATE_DB: f32 = -50.0;
 const GATE_HYSTERESIS_DB: f32 = 3.0;
 const MIN_CLARITY: f32 = 0.3;
-const SHORT_ACCEPT_MIN_HZ: f32 = 110.0;
+// 75 Hz sits safely below E2 (82.4 Hz) so guitar/bass E2–A2 stay on the low-latency short window
+// and A2 (110 Hz) never oscillates across the short/long cutoff; A0–D2 use the long window.
+const SHORT_ACCEPT_MIN_HZ: f32 = 75.0;
 const SHORT_ACCEPT_MIN_CLARITY: f32 = 0.5;
 const MPM_K: f32 = 0.9;
 const OCTAVE_GUARD_RATIO: f32 = 0.85;
