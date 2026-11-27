@@ -54,20 +54,21 @@ pub struct NotefyParams {
     #[id = "min_note_ms"]
     pub min_note_ms: FloatParam,
 
-    #[id = "window_sec"]
-    pub timeline_window_sec: FloatParam,
-
     #[id = "accidental"]
     pub accidental_style: EnumParam<AccidentalStyleParam>,
 
     /// Follow the host's Play/Pause transport: pause capture and freeze the timeline while stopped.
     #[id = "sync_transport"]
     pub sync_transport: BoolParam,
+
+    /// Show the live confidence meter in the HUD.
+    #[id = "show_confidence"]
+    pub show_confidence_meter: BoolParam,
 }
 
 impl Default for NotefyParams {
     fn default() -> Self {
-        Self::new(-50.0, 0.60, 440.0, 40.0, 10.0, AccidentalStyleParam::Sharps)
+        Self::new(-50.0, 0.60, 440.0, 40.0, AccidentalStyleParam::Sharps)
     }
 }
 
@@ -77,7 +78,6 @@ impl NotefyParams {
         min_confidence: f32,
         a4_hz: f32,
         min_note_ms: f32,
-        timeline_window_sec: f32,
         accidental_style: AccidentalStyleParam,
     ) -> Self {
         Self {
@@ -123,25 +123,15 @@ impl NotefyParams {
             .with_step_size(1.0)
             .with_unit(" ms")
             .with_value_to_string(formatters::v2s_f32_rounded(0)),
-            timeline_window_sec: FloatParam::new(
-                "Timeline Window",
-                timeline_window_sec,
-                FloatRange::Linear {
-                    min: 2.0,
-                    max: 30.0,
-                },
-            )
-            .with_step_size(0.5)
-            .with_unit(" s")
-            .with_value_to_string(formatters::v2s_f32_rounded(1)),
             accidental_style: EnumParam::new("Accidentals", accidental_style),
-            sync_transport: BoolParam::new("Sync Transport", false),
+            sync_transport: BoolParam::new("Sync Transport", true),
+            show_confidence_meter: BoolParam::new("Show Confidence Meter", false),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_sync_transport(mut self) -> Self {
-        self.sync_transport = BoolParam::new("Sync Transport", true);
+    pub(crate) fn with_sync_transport(mut self, enabled: bool) -> Self {
+        self.sync_transport = BoolParam::new("Sync Transport", enabled);
         self
     }
 
@@ -151,7 +141,6 @@ impl NotefyParams {
         min_confidence: f32,
         a4_hz: f32,
         min_note_ms: f32,
-        timeline_window_sec: f32,
         accidental_style: AccidentalStyleParam,
     ) -> Self {
         Self::new(
@@ -159,7 +148,6 @@ impl NotefyParams {
             min_confidence,
             a4_hz,
             min_note_ms,
-            timeline_window_sec,
             accidental_style,
         )
     }
@@ -187,7 +175,6 @@ mod tests {
             ("min_confidence", "Min Confidence", 0.60, 0.30, 0.95, ""),
             ("a4_hz", "A4 Reference", 440.0, 415.0, 466.0, " Hz"),
             ("min_note_ms", "Min Note Duration", 40.0, 10.0, 200.0, " ms"),
-            ("window_sec", "Timeline Window", 10.0, 2.0, 30.0, " s"),
         ];
 
         for (id, name, def, min, max, unit) in float_specs {
@@ -231,9 +218,18 @@ mod tests {
             .expect("missing param id sync_transport");
         unsafe {
             assert_eq!(sync_ptr.name(), "Sync Transport");
-            assert_eq!(sync_ptr.default_plain_value(), 0.0);
+            assert_eq!(sync_ptr.default_plain_value(), 1.0);
         }
-        assert!(!params.sync_transport.value());
+        assert!(params.sync_transport.value());
+
+        let conf_ptr = map
+            .get("show_confidence")
+            .expect("missing param id show_confidence");
+        unsafe {
+            assert_eq!(conf_ptr.name(), "Show Confidence Meter");
+            assert_eq!(conf_ptr.default_plain_value(), 0.0);
+        }
+        assert!(!params.show_confidence_meter.value());
     }
 
     #[test]
@@ -270,9 +266,10 @@ mod tests {
             ("min_confidence", 0.75),
             ("a4_hz", 432.0),
             ("min_note_ms", 100.0),
-            ("window_sec", 20.0),
-            ("accidental", 1.0),     // Flats
-            ("sync_transport", 1.0), // On
+            ("accidental", 1.0),      // Flats
+            ("sync_transport", 0.0),  // Off
+            ("show_confidence", 0.0), // Off
+            ("show_confidence", 1.0), // On
         ];
         for (id, plain) in target_values {
             let ptr = map[id];

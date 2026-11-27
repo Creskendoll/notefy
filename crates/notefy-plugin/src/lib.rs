@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn process_channels_pauses_when_sync_transport_and_not_playing() {
         let mut plugin = NotefyPlugin {
-            params: Arc::new(NotefyParams::default().with_sync_transport()),
+            params: Arc::new(NotefyParams::default().with_sync_transport(true)),
             ..Default::default()
         };
         plugin.detector.prepare(48_000.0);
@@ -328,7 +328,10 @@ mod tests {
 
     #[test]
     fn process_channels_sync_disabled_captures_while_paused() {
-        let mut plugin = NotefyPlugin::default();
+        let mut plugin = NotefyPlugin {
+            params: Arc::new(NotefyParams::default().with_sync_transport(false)),
+            ..Default::default()
+        };
         plugin.detector.prepare(48_000.0);
         let mut l = vec![0.5f32; 512];
         let mut r = vec![0.5f32; 512];
@@ -343,7 +346,7 @@ mod tests {
         const BLOCK: usize = 512;
         let sample_rate = 48_000.0f32;
         let mut plugin = NotefyPlugin {
-            params: Arc::new(NotefyParams::default().with_sync_transport()),
+            params: Arc::new(NotefyParams::default().with_sync_transport(true)),
             ..Default::default()
         };
         plugin.prepare_detector(sample_rate);
@@ -399,7 +402,10 @@ mod tests {
     #[test]
     fn process_block_10s_passthrough_and_rt_safe() {
         let sample_rate = 48_000.0f32;
-        let mut plugin = NotefyPlugin::default();
+        let mut plugin = NotefyPlugin {
+            params: Arc::new(NotefyParams::default().with_sync_transport(false)),
+            ..Default::default()
+        };
         plugin.detector.prepare(sample_rate);
         plugin.shared.set_sample_rate(sample_rate);
         let mut consumer = plugin.consumer.take().unwrap();
@@ -482,7 +488,7 @@ mod tests {
     #[test]
     fn paused_sync_process_allocates_nothing() {
         let mut plugin = NotefyPlugin {
-            params: Arc::new(NotefyParams::default().with_sync_transport()),
+            params: Arc::new(NotefyParams::default().with_sync_transport(true)),
             ..Default::default()
         };
         plugin.prepare_detector(48_000.0);
@@ -721,7 +727,6 @@ mod tests {
             0.60,
             440.0,
             40.0,
-            10.0,
             AccidentalStyleParam::Sharps,
         ));
         plugin.prepare_detector(sample_rate);
@@ -754,7 +759,6 @@ mod tests {
             0.60,
             440.0,
             40.0,
-            10.0,
             AccidentalStyleParam::Sharps,
         ));
         plugin.process_block(&mut l, &mut r);
