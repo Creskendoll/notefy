@@ -214,7 +214,17 @@ pub fn create(
                     poll_clip_job(state, &mut pipeline, ctx);
 
                     // Reserve bottom strip before NotefyUi consumes remaining height.
-                    egui::TopBottomPanel::bottom("notefy_settings").show_inside(ui, |ui| {
+                    let panel = egui::TopBottomPanel::bottom("notefy_settings");
+                    let panel = if settings::is_open(ctx) {
+                        let max_h = settings::max_expanded_height(ui.available_height());
+                        panel
+                            .resizable(true)
+                            .default_height(settings::DEFAULT_EXPANDED_HEIGHT)
+                            .height_range(settings::MIN_EXPANDED_HEIGHT..=max_h)
+                    } else {
+                        panel.resizable(false)
+                    };
+                    panel.show_inside(ui, |ui| {
                         settings::show(ui, &state.params, setter);
                     });
 
