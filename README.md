@@ -158,7 +158,7 @@ Copy `target/bundled/Notefy.vst3` (the entire `.vst3` folder) to your system VST
 
 1. Open *Options → Manage plugins* (Plugin Manager).
 2. Ensure your VST3 folder is in the plugin search paths, then click **Find installed plugins** / *Start scan*.
-3. Confirm **Notefy** is listed as a **VST3** **Effect** (`Fx|Analyzer`).
+3. Confirm **Notefy** is listed as a **VST3** **Effect** (`Fx|Tools|Analyzer`).
 4. Load Notefy in a **Mixer track insert slot**. Notefy is an effect/analyzer and will not appear as a generator in the Channel rack.
 
 ## Other DAWs (VST3 & CLAP)
@@ -193,7 +193,7 @@ xtask/             # nih_plug_xtask bundler
 ## Troubleshooting
 
 - **`link.exe` not found on Windows**: run from a Visual Studio Developer Prompt, or build with `./scripts/build.ps1`.
-- **Notefy missing from FL Studio Channel rack**: Notefy is an effect (`Fx|Analyzer`); add it to a **Mixer insert slot**.
+- **Notefy missing from FL Studio Channel rack**: Notefy is an effect (`Fx|Tools|Analyzer`); add it to a **Mixer insert slot**.
 
 ## License
 
