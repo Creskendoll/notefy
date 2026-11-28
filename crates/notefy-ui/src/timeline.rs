@@ -559,7 +559,7 @@ pub(crate) fn show(
     // Visible note blocks (completed notes + the note being recorded)
     let block_rounding = CornerRadius::same(theme::BLOCK_ROUNDING);
 
-    // P6A: hover cursor + primary-click audition, using the same block geometry as painting.
+    // Hover cursor + primary-click audition, using the same block geometry as painting.
     let hovered_note = if response.hovered() {
         hover_pos.and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect))
     } else {

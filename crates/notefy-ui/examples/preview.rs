@@ -323,7 +323,7 @@ impl PreviewApp {
             is_active: true,
         });
         // Keep history bounded like NoteHistory (512 events), never evicting active.
-        // P4B: in long-note mode keep full history so the growing timeline can scroll back & zoom-to-fit.
+        // In long-note mode keep full history so the growing timeline can scroll back & zoom-to-fit.
         if !self.long_note_mode {
             while self.events.len() > MAX_HISTORY {
                 if self.events.first().is_some_and(|e| !e.is_active) {

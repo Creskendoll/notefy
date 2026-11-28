@@ -362,7 +362,7 @@ fn apply_auto_focus_expands_span_for_long_active_note() {
     assert_eq!(state.view_span_sec, span);
 }
 
-// ---- P4B.6 required navigation tests ----
+// ---- Required navigation tests ----
 
 #[test]
 fn ctrl_wheel_zoom_anchors_cursor_timestamp() {
@@ -640,7 +640,7 @@ fn home_and_end_keys_jump_start_and_live() {
     assert!(state.view_span_sec > span_after);
 }
 
-// ---- P4B growing board + scrollbar ----
+// ---- Growing board + scrollbar ----
 
 #[test]
 fn total_duration_grows_and_pans_back() {
