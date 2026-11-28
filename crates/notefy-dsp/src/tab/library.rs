@@ -1,7 +1,7 @@
 use super::{
-    InstrumentProfile, BUILTIN_BASS_4_ID, BUILTIN_BASS_5_ID, BUILTIN_GUITAR_6_ID,
-    BUILTIN_GUITAR_7_ID, BUILTIN_MANDOLIN_4_ID, BUILTIN_UKULELE_4_ID, MAX_INSTRUMENT_NAME_LEN,
-    MAX_MAX_FRET, MAX_STRINGS, MAX_STRING_MIDI, MIN_MAX_FRET, MIN_STRINGS, MIN_STRING_MIDI,
+    InstrumentProfile, BUILTIN_BASS_4_ID, BUILTIN_GUITAR_6_ID, BUILTIN_MANDOLIN_4_ID,
+    BUILTIN_UKULELE_4_ID, MAX_INSTRUMENT_NAME_LEN, MAX_MAX_FRET, MAX_STRINGS, MAX_STRING_MIDI,
+    MIN_MAX_FRET, MIN_STRINGS, MIN_STRING_MIDI,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,9 +104,7 @@ impl InstrumentLibrary {
     pub fn builtin_entries() -> Vec<InstrumentEntry> {
         [
             (BUILTIN_GUITAR_6_ID, InstrumentProfile::guitar_6_standard()),
-            (BUILTIN_GUITAR_7_ID, InstrumentProfile::guitar_7_standard()),
             (BUILTIN_BASS_4_ID, InstrumentProfile::bass_4_standard()),
-            (BUILTIN_BASS_5_ID, InstrumentProfile::bass_5_standard()),
             (
                 BUILTIN_UKULELE_4_ID,
                 InstrumentProfile::ukulele_4_standard(),
@@ -781,7 +779,7 @@ mod tests {
     #[test]
     fn library_crud_and_builtin_protection() {
         let mut library = InstrumentLibrary::new();
-        assert_eq!(library.all_entries().len(), 6);
+        assert_eq!(library.all_entries().len(), 4);
         let entry = library
             .save_new(" Drop D ", vec![64, 59, 55, 50, 45, 38], 24)
             .unwrap();
@@ -886,7 +884,7 @@ mod tests {
     fn library_json_lossy_handles_corrupt_and_partial_entries() {
         for input in ["", "{", "[]", "{\"version\":2}", "{\"version\":1"] {
             let library = InstrumentLibrary::from_json_lossy(input);
-            assert_eq!(library.all_entries().len(), 6);
+            assert_eq!(library.all_entries().len(), 4);
             assert_eq!(library.active_id(), BUILTIN_GUITAR_6_ID);
         }
         let input = r#"{

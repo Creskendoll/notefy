@@ -244,25 +244,27 @@ pub(crate) fn show(
                             if index == builtin_count && entries.len() > builtin_count {
                                 ui.separator();
                             }
-                            if ui
-                                .selectable_label(
-                                    entry.id == state.active_instrument_id,
-                                    &entry.profile.name,
-                                )
-                                .clicked()
-                            {
+                            let item = ui.selectable_label(
+                                entry.id == state.active_instrument_id,
+                                &entry.profile.name,
+                            );
+                            if item.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if item.clicked() {
                                 select_instrument(entry, state, actions);
                                 ui.close_menu();
                             }
                         }
                     });
-                if ui
-                    .add_sized(
-                        egui::vec2(38.0, ui.available_height()),
-                        egui::SelectableLabel::new(state.instrument_editor_open, "Tune"),
-                    )
-                    .clicked()
-                {
+                let tune = ui.add_sized(
+                    egui::vec2(38.0, ui.available_height()),
+                    egui::SelectableLabel::new(state.instrument_editor_open, "Tune"),
+                );
+                if tune.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if tune.clicked() {
                     state.instrument_editor_open = !state.instrument_editor_open;
                 }
             });
