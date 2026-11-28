@@ -595,25 +595,35 @@ mod tests {
         };
 
         // No clip: the synthesized reference tone reaches the output.
-        let (l, r) = render(event, None);
+        let (l_none, r_none) = render(event, None);
         assert!(
-            l.iter().any(|s| s.abs() > 0.01),
+            l_none.iter().any(|s| s.abs() > 0.01),
             "no synthesized audition audio"
         );
-        assert_eq!(l, r, "audition must be mixed into every channel");
+        assert_eq!(l_none, r_none, "audition must be mixed into every channel");
 
-        // Loaded clip: the note's slice of the clip reaches the output.
+        // Loaded clip: still the isolated synthesized tone, never the clip slice.
+        // The clip holds DC (all 1.0) samples; the tone must swing negative,
+        // stay within the tone gain, and match the no-clip render bit-for-bit.
         let clip = LoadedClip {
             name: "clip.wav".to_owned(),
             sample_rate: 48_000.0,
             samples: vec![1.0; 48_000],
         };
         let (l, r) = render(event, Some(clip));
-        assert!(
-            l.iter().any(|s| s.abs() > 0.5),
-            "no clip audition audio in output"
-        );
         assert_eq!(l, r, "audition must be mixed into every channel");
+        assert_eq!(
+            l, l_none,
+            "a loaded clip must not change the audition output"
+        );
+        assert!(
+            l.iter().all(|s| s.is_finite() && s.abs() <= 0.2 + 1e-6),
+            "audition exceeded the isolated tone gain"
+        );
+        assert!(
+            l.iter().any(|s| *s < -0.05),
+            "clip DC slice would never swing negative"
+        );
     }
 
     #[test]

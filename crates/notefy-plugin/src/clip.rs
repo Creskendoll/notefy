@@ -857,9 +857,22 @@ mod tests {
 
         let bytes = win_clipboard::get_midi().unwrap();
         assert_eq!(&bytes[..4], b"MThd");
+        // SMF Format 0: header length 6, format 0, 1 track, 480 PPQN.
+        assert_eq!(&bytes[4..8], [0, 0, 0, 6]);
+        assert_eq!(&bytes[8..10], [0, 0], "SMF format must be 0");
+        assert_eq!(&bytes[10..12], [0, 1], "SMF must have one track");
+        assert_eq!(
+            &bytes[12..14],
+            [0x01, 0xE0],
+            "SMF division must be 480 PPQN"
+        );
         assert!(
             bytes.windows(3).any(|w| w == [0x90, 69, 100]),
             "clipboard SMF must contain the A4 NoteOn"
+        );
+        assert!(
+            bytes.windows(3).any(|w| w == [0x80, 69, 0]),
+            "clipboard SMF must contain the A4 NoteOff"
         );
     }
 }
