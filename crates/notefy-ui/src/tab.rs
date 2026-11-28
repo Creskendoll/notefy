@@ -1,0 +1,406 @@
+//! Guitar tablature panel rendered below the piano-roll scrollbar.
+
+use std::time::Instant;
+
+use egui::{Align2, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind};
+use notefy_dsp::tab::{generate_tab_variants, InstrumentProfile, TabArrangement, TabNote};
+use notefy_dsp::{midi_to_label, NoteEvent};
+
+use crate::{theme, timeline, NotefyViewState, UiActions, VisualizerSnapshot};
+
+pub(crate) type SolverFn = fn(&[NoteEvent], &InstrumentProfile) -> TabArrangement;
+
+pub(crate) struct TabCache {
+    profile: InstrumentProfile,
+    solver: SolverFn,
+    fingerprint: Option<u64>,
+    arrangement: TabArrangement,
+    recomputes: usize,
+}
+
+impl TabCache {
+    pub(crate) fn new() -> Self {
+        Self::with_solver(generate_tab_variants)
+    }
+
+    pub(crate) fn with_solver(solver: SolverFn) -> Self {
+        Self {
+            profile: InstrumentProfile::guitar_6_standard(),
+            solver,
+            fingerprint: None,
+            arrangement: TabArrangement::default(),
+            recomputes: 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn profile(&self) -> &InstrumentProfile {
+        &self.profile
+    }
+
+    pub(crate) fn update(&mut self, events: &[NoteEvent]) -> &TabArrangement {
+        let fp = fingerprint(events, &self.profile);
+        if self.fingerprint != Some(fp) {
+            self.arrangement = (self.solver)(events, &self.profile);
+            self.fingerprint = Some(fp);
+            self.recomputes += 1;
+        }
+        &self.arrangement
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recompute_count(&self) -> usize {
+        self.recomputes
+    }
+}
+
+fn fnv(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(1099511628211);
+    }
+}
+
+fn fingerprint(events: &[NoteEvent], profile: &InstrumentProfile) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    fnv(&mut h, &(events.len() as u64).to_le_bytes());
+    for &s in &profile.strings {
+        fnv(&mut h, &s.to_le_bytes());
+    }
+    fnv(&mut h, &profile.max_fret.to_le_bytes());
+    for ev in events {
+        fnv(&mut h, &ev.id.to_le_bytes());
+        fnv(&mut h, &ev.midi.to_le_bytes());
+        fnv(&mut h, &ev.start_sec.to_bits().to_le_bytes());
+        fnv(&mut h, &[ev.is_active as u8]);
+        if !ev.is_active {
+            fnv(&mut h, &ev.end_sec.to_bits().to_le_bytes());
+            fnv(&mut h, &ev.confidence.to_bits().to_le_bytes());
+        }
+    }
+    h
+}
+
+pub(crate) fn panel_height(avail_h: f32) -> f32 {
+    if !avail_h.is_finite() || avail_h <= 0.0 {
+        return 0.0;
+    }
+    let h = theme::TAB_PANEL_HEIGHT.min(avail_h * theme::TAB_MAX_HEIGHT_FRAC);
+    if h < theme::TAB_MIN_PANEL_HEIGHT {
+        0.0
+    } else {
+        h
+    }
+}
+
+pub(crate) fn string_y(string_idx: usize, string_count: usize, staff_rect: Rect) -> f32 {
+    if string_count == 0 || !staff_rect.height().is_finite() {
+        return staff_rect.top();
+    }
+    staff_rect.top() + (string_idx as f32 + 0.5) * staff_rect.height() / string_count as f32
+}
+
+fn find_event(events: &[NoteEvent], id: u64) -> Option<&NoteEvent> {
+    events
+        .binary_search_by_key(&id, |e| e.id)
+        .ok()
+        .map(|i| &events[i])
+        .or_else(|| events.iter().find(|e| e.id == id))
+}
+
+pub(crate) fn show(
+    ui: &mut egui::Ui,
+    snapshot: &VisualizerSnapshot<'_>,
+    state: &mut NotefyViewState,
+    actions: &mut UiActions,
+) {
+    let panel = ui.available_rect_before_wrap();
+    #[cfg(test)]
+    {
+        state.last_tab_rect = panel;
+        state.last_tab_variant_rects = Vec::new();
+        state.last_tab_badge_rects = Vec::new();
+        state.last_tab_omitted_rect = Rect::NOTHING;
+    }
+    if panel.width() <= 0.0 || panel.height() <= 0.0 {
+        return;
+    }
+
+    state.tab_cache.update(snapshot.events);
+    let arrangement = &state.tab_cache.arrangement;
+    let profile = &state.tab_cache.profile;
+    let variants = &arrangement.variants;
+    let omitted_count = arrangement.omitted_count;
+    let string_count = profile.strings.len();
+    let tab_variant = state.tab_variant;
+    let view_start_sec = state.view_start_sec;
+    let span = state.view_span_sec;
+
+    let painter = ui.painter_at(panel);
+    painter.rect_filled(panel, CornerRadius::ZERO, theme::BG);
+    painter.line_segment(
+        [
+            Pos2::new(panel.left(), panel.top() + 0.5),
+            Pos2::new(panel.right(), panel.top() + 0.5),
+        ],
+        Stroke::new(1.0_f32, theme::GRID),
+    );
+
+    let header_rect = Rect::from_min_max(
+        Pos2::new(panel.left(), panel.top() + 1.0),
+        Pos2::new(panel.right(), panel.top() + 1.0 + theme::TAB_HEADER_HEIGHT),
+    );
+    let staff_rect = Rect::from_min_max(Pos2::new(panel.left(), header_rect.bottom()), panel.max);
+    let gutter_rect = Rect::from_min_size(
+        staff_rect.min,
+        egui::vec2(theme::GUTTER_WIDTH, staff_rect.height()),
+    );
+    let canvas_rect = Rect::from_min_max(
+        Pos2::new(gutter_rect.right(), staff_rect.top()),
+        staff_rect.max,
+    );
+
+    painter.rect_filled(header_rect, CornerRadius::ZERO, theme::PANEL_BG);
+    painter.rect_filled(gutter_rect, CornerRadius::ZERO, theme::PANEL_BG);
+
+    let effective = if tab_variant < variants.len() {
+        tab_variant
+    } else {
+        0
+    };
+
+    // Header: label + variant buttons.
+    let mut variant_rects = Vec::new();
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 3.0))),
+        |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+            ui.horizontal(|ui| {
+                ui.label("Guitar Tab");
+                for (i, variant) in variants.iter().enumerate() {
+                    let min = variant.notes.iter().map(|n| n.fret).min().unwrap_or(0);
+                    let max = variant.notes.iter().map(|n| n.fret).max().unwrap_or(0);
+                    let tooltip = format!("Frets {min}–{max} · avg {:.1}", variant.mean_fret);
+                    let btn = ui
+                        .add_sized(
+                            egui::vec2(20.0, 18.0),
+                            egui::Button::new(format!("{}", i + 1)).selected(i == effective),
+                        )
+                        .on_hover_text(tooltip);
+                    variant_rects.push(btn.rect);
+                    if btn.clicked() {
+                        actions.select_tab_variant = Some(i);
+                    }
+                }
+            });
+        },
+    );
+
+    // Omitted badge, right-aligned.
+    let mut omitted_rect = Rect::NOTHING;
+    if omitted_count > 0 {
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(header_rect),
+            |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let resp = ui
+                        .label(
+                            egui::RichText::new(format!("{omitted_count} omitted"))
+                                .color(theme::ACTIVE_NOTE)
+                                .strong(),
+                        )
+                        .on_hover_text(format!(
+                            "{omitted_count} notes not shown: pitch outside the instrument range, more than {string_count} simultaneous notes, or same-string clash"
+                        ));
+                    omitted_rect = resp.rect;
+                });
+            },
+        );
+    }
+
+    // String lines, gutter labels, playhead.
+    if string_count > 0 && staff_rect.height() > 0.0 {
+        for i in 0..string_count {
+            let y = string_y(i, string_count, staff_rect);
+            painter.line_segment(
+                [
+                    Pos2::new(canvas_rect.left(), y),
+                    Pos2::new(canvas_rect.right(), y),
+                ],
+                Stroke::new(1.0_f32, theme::GRID),
+            );
+            if let Some(label) = profile.string_labels.get(i) {
+                painter.text(
+                    Pos2::new(gutter_rect.right() - 6.0, y),
+                    Align2::RIGHT_CENTER,
+                    label.as_str(),
+                    FontId::monospace(11.0),
+                    theme::TEXT_MUTED,
+                );
+            }
+        }
+        painter.line_segment(
+            [
+                Pos2::new(gutter_rect.right() - 0.5, staff_rect.top()),
+                Pos2::new(gutter_rect.right() - 0.5, staff_rect.bottom()),
+            ],
+            Stroke::new(1.0_f32, theme::OCTAVE_LINE),
+        );
+    }
+
+    let view_end_sec = view_start_sec + span as f64;
+    if snapshot.now_sec.is_finite()
+        && snapshot.now_sec >= view_start_sec
+        && snapshot.now_sec <= view_end_sec
+    {
+        let px = timeline::time_to_x(snapshot.now_sec, view_end_sec, span, canvas_rect);
+        if (canvas_rect.left()..=canvas_rect.right()).contains(&px) {
+            painter.line_segment(
+                [
+                    Pos2::new(px, staff_rect.top()),
+                    Pos2::new(px, staff_rect.bottom()),
+                ],
+                Stroke::new(2.0_f32, theme::ACCENT),
+            );
+        }
+    }
+
+    // Fret badges.
+    let mut badge_rects: Vec<(u64, Rect)> = Vec::new();
+    if string_count > 0 {
+        let row_h = staff_rect.height() / string_count as f32;
+        let badge_h = theme::TAB_BADGE_HEIGHT.min(row_h - 1.0).max(4.0);
+        if let Some(variant) = variants.get(effective) {
+            for note in &variant.notes {
+                paint_badge(
+                    ui,
+                    &painter,
+                    snapshot,
+                    &mut state.last_clicked,
+                    actions,
+                    note,
+                    profile,
+                    canvas_rect,
+                    staff_rect,
+                    string_count,
+                    badge_h,
+                    view_start_sec,
+                    span,
+                    &mut badge_rects,
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    {
+        state.last_tab_variant_rects = variant_rects;
+        state.last_tab_badge_rects = badge_rects;
+        state.last_tab_omitted_rect = omitted_rect;
+    }
+    #[cfg(not(test))]
+    {
+        let _ = variant_rects;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_badge(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    snapshot: &VisualizerSnapshot<'_>,
+    last_clicked: &mut Option<(u64, Instant)>,
+    actions: &mut UiActions,
+    note: &TabNote,
+    profile: &InstrumentProfile,
+    canvas_rect: Rect,
+    staff_rect: Rect,
+    string_count: usize,
+    badge_h: f32,
+    view_start_sec: f64,
+    span: f32,
+    badge_rects: &mut Vec<(u64, Rect)>,
+) {
+    if !note.start_sec.is_finite() || note.string_idx >= string_count {
+        return;
+    }
+    let view_end_sec = view_start_sec + span as f64;
+    let x = timeline::time_to_x(note.start_sec, view_end_sec, span, canvas_rect);
+    if !x.is_finite() {
+        return;
+    }
+    let w = theme::TAB_BADGE_MIN_WIDTH;
+    if x + w / 2.0 < canvas_rect.left() || x - w / 2.0 > canvas_rect.right() {
+        return;
+    }
+    let y = string_y(note.string_idx, string_count, staff_rect);
+    let rect = Rect::from_min_size(
+        Pos2::new(x - w / 2.0, y - badge_h / 2.0),
+        egui::vec2(w, badge_h),
+    );
+    let clipped = rect.intersect(canvas_rect);
+    if clipped.width() <= 0.0 || clipped.height() <= 0.0 {
+        return;
+    }
+
+    let active = find_event(snapshot.events, note.event_id).is_some_and(|e| e.is_active);
+    let highlighted = last_clicked
+        .is_some_and(|(id, at)| id == note.event_id && at.elapsed() < timeline::CLICK_HIGHLIGHT);
+    let (fill, text_color) = if active {
+        (theme::ACTIVE_NOTE, theme::BLOCK_LABEL_TEXT)
+    } else {
+        (theme::PANEL_BG, theme::TEXT)
+    };
+    painter.rect_filled(clipped, CornerRadius::same(2), fill);
+    let stroke_color = if highlighted {
+        theme::ACCENT
+    } else if active {
+        theme::ACTIVE_NOTE
+    } else {
+        theme::pitch_class_color(note.midi)
+    };
+    painter.rect_stroke(
+        clipped,
+        CornerRadius::same(2),
+        Stroke::new(if highlighted { 1.5_f32 } else { 1.0_f32 }, stroke_color),
+        StrokeKind::Inside,
+    );
+    if badge_h >= 9.0 {
+        painter.text(
+            clipped.center(),
+            Align2::CENTER_CENTER,
+            note.fret.to_string(),
+            FontId::monospace((badge_h * 0.68).clamp(9.0, 13.0)),
+            text_color,
+        );
+    }
+
+    let tooltip = format!(
+        "{} · String {} ({}) · Fret {} · {:.2}s",
+        midi_to_label(note.midi, snapshot.accidental_style),
+        note.string_idx + 1,
+        profile
+            .string_labels
+            .get(note.string_idx)
+            .map_or("?", String::as_str),
+        note.fret,
+        note.start_sec
+    );
+    let resp = ui
+        .interact(
+            clipped,
+            Id::new(format!("tab_badge_{}", note.event_id)),
+            Sense::click(),
+        )
+        .on_hover_text(tooltip);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        if let Some(ev) = find_event(snapshot.events, note.event_id) {
+            *last_clicked = Some((ev.id, Instant::now()));
+            actions.audition_note = Some(*ev);
+        }
+    }
+    badge_rects.push((note.event_id, clipped));
+}

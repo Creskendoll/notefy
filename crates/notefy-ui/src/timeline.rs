@@ -15,7 +15,7 @@ pub(crate) use viewport::*;
 use crate::{theme, NotefyViewState, VisualizerSnapshot};
 
 /// How long the clicked note block keeps its highlight border.
-const CLICK_HIGHLIGHT: Duration = Duration::from_millis(200);
+pub(crate) const CLICK_HIGHLIGHT: Duration = Duration::from_millis(200);
 
 /// Fill and edge colors for an active semitone row: seek-bar accent wash.
 pub(crate) fn active_row_colors() -> (egui::Color32, egui::Color32) {
