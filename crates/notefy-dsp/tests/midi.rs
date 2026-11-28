@@ -165,3 +165,37 @@ fn non_finite_and_out_of_range_inputs_are_sanitized() {
         "end_sec < start_sec still lasts a tick"
     );
 }
+
+#[test]
+fn vlq_delta_boundaries_round_trip() {
+    // 120 BPM, 480 PPQN => 960 ticks/s. Deltas: 0, 127, 0, 128, 16383, 16384.
+    let ticks = |t: u64| t as f64 / 960.0;
+    let bytes = events_to_midi_bytes(
+        &[
+            note(60, ticks(0), ticks(127)),
+            note(62, ticks(127), ticks(255)),
+            note(64, ticks(16_638), ticks(33_022)),
+        ],
+        120.0,
+    );
+    let (msgs, _) = parse(&bytes);
+    assert_eq!(
+        msgs,
+        vec![
+            (0, 0x90, 60),
+            (127, 0x80, 60),
+            (127, 0x90, 62),
+            (255, 0x80, 62),
+            (16_638, 0x90, 64),
+            (33_022, 0x80, 64),
+        ]
+    );
+}
+
+#[test]
+fn active_event_gets_a_quarter_second_length() {
+    let mut ev = note(72, 1.0, 1.0);
+    ev.is_active = true;
+    let (msgs, _) = parse(&events_to_midi_bytes(&[ev], 120.0));
+    assert_eq!(msgs, vec![(960, 0x90, 72), (1200, 0x80, 72)]);
+}

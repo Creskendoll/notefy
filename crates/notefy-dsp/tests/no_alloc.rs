@@ -1,8 +1,11 @@
 //! Real-time allocation-freedom proof for `PitchDetector` mono and poly paths.
 
+mod common;
+
 use assert_no_alloc::assert_no_alloc;
 #[cfg(debug_assertions)]
 use assert_no_alloc::AllocDisabler;
+use common::sine;
 use notefy_dsp::pitch::PitchDetector;
 use std::f64::consts::PI;
 
@@ -10,19 +13,11 @@ use std::f64::consts::PI;
 #[global_allocator]
 static A: AllocDisabler = AllocDisabler;
 
-fn make_sine(freq: f64, dur_sec: f64, rate: f32) -> Vec<f32> {
-    let n = (dur_sec * rate as f64).round() as usize;
-    let step = 2.0 * PI * freq / rate as f64;
-    (0..n)
-        .map(|i| (0.5 * (step * i as f64).sin()) as f32)
-        .collect()
-}
-
 #[test]
 fn push_samples_and_stereo_allocate_nothing() {
     let sr = 48_000.0;
-    let a0 = make_sine(27.5, 5.0, sr);
-    let a4 = make_sine(440.0, 5.0, sr);
+    let a0 = sine(27.5, 5.0, sr, 0.5);
+    let a4 = sine(440.0, 5.0, sr, 0.5);
 
     let mut detector = PitchDetector::new();
     detector.prepare(sr);

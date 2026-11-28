@@ -1,42 +1,16 @@
 //! Polyphonic multi-F0 detection tests.
 
+mod common;
+
+use common::{cents_error, chord, harmonic_note};
 use notefy_dsp::pitch::PitchDetector;
 use notefy_dsp::PitchFrame;
-use std::f64::consts::PI;
 
 const RATES: [f32; 2] = [44_100.0, 48_000.0];
 const C4: f64 = 261.63;
 const E4: f64 = 329.63;
 const G4: f64 = 392.00;
 const C5: f64 = 523.25;
-
-fn harmonic_note(freq: f64, dur: f64, rate: f32, amp: f64) -> Vec<f32> {
-    let weights = [1.0, 0.6, 0.4, 0.25, 0.15, 0.1, 0.08, 0.06];
-    let sum: f64 = weights.iter().sum();
-    let n = (dur * rate as f64).round() as usize;
-    (0..n)
-        .map(|i| {
-            let phase = 2.0 * PI * freq / rate as f64 * i as f64;
-            let s: f64 = weights
-                .iter()
-                .enumerate()
-                .map(|(k, &w)| w * (phase * (k + 1) as f64).sin())
-                .sum();
-            (amp * s / sum) as f32
-        })
-        .collect()
-}
-
-fn chord(freqs: &[f64], dur: f64, rate: f32) -> Vec<f32> {
-    let amp = 0.7 / freqs.len() as f64;
-    let mut out = vec![0.0f32; (dur * rate as f64).round() as usize];
-    for &f in freqs {
-        for (dst, s) in out.iter_mut().zip(harmonic_note(f, dur, rate, amp)) {
-            *dst = (*dst + s).clamp(-1.0, 1.0);
-        }
-    }
-    out
-}
 
 fn run_poly(rate: f32, max_voices: u8, samples: &[f32]) -> Vec<PitchFrame> {
     let mut det = PitchDetector::new();
@@ -45,10 +19,6 @@ fn run_poly(rate: f32, max_voices: u8, samples: &[f32]) -> Vec<PitchFrame> {
     let mut frames = Vec::new();
     det.push_samples_poly(samples, |f| frames.push(f));
     frames
-}
-
-fn cents_error(measured: f32, expected: f64) -> f64 {
-    (1200.0 * (measured as f64 / expected).log2()).abs()
 }
 
 fn has_note(frame: &PitchFrame, expected: f64) -> bool {
