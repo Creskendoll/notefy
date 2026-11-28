@@ -57,3 +57,10 @@ The bottom Settings panel (`egui::TopBottomPanel::bottom("notefy_settings")`) SH
 #### Scenario: Narrow or minimum window height edge case
 - **WHEN** the editor window is at its minimum height (`300.0` px) and Settings is expanded
 - **THEN** `.max_height` (`180.0` px) SHALL remain `>= .min_height` (`80.0` px) and the vertical `ScrollArea` SHALL allow scrolling to all Settings rows
+
+### Requirement: FL Studio Misc categorisation
+The plugin SHALL declare `Vst3SubCategory::Fx`, `Vst3SubCategory::Tools` (before `Analyzer`) and `ClapFeature::Utility` so FL Studio lists it under `Misc` (its utility/tuner bucket).
+
+#### Scenario: Categories map to Misc
+- **WHEN** FL Studio scans the VST3 (`Fx|Tools|Analyzer`) or CLAP (`audio-effect`, `analyzer`, `utility`) build
+- **THEN** the plugin SHALL appear under `Misc` and remain selectable as an insert effect (not `Analyzer`-only)
