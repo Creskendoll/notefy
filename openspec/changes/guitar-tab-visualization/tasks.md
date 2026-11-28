@@ -87,7 +87,7 @@ Multiple coding agents can implement this change concurrently by following the w
 
 > **Blocked by:** Sections 3, 4. **Parallel with:** Section 6.
 
-- [ ] 5.1 Wire `params.show_tab` and `params.tab_variant` via `tab_variant_param_to_idx` / `tab_variant_idx_to_param` into `state.ui.set_show_tab(...)` / `state.ui.set_tab_variant(...)` before `state.ui.show(...)` and handle `actions.toggle_tab` and `actions.select_tab_variant` via `ParamSetter` in `crates/notefy-plugin/src/editor.rs`. Add unit tests verifying `tab_variant_param_to_idx` and `tab_variant_idx_to_param` mapping (`1..=3` <-> `0..3`) and out-of-range clamping. Verify with `cargo test -p notefy-plugin`.
+- [x] 5.1 Wire `params.show_tab` and `params.tab_variant` via `tab_variant_param_to_idx` / `tab_variant_idx_to_param` into `state.ui.set_show_tab(...)` / `state.ui.set_tab_variant(...)` before `state.ui.show(...)` and handle `actions.toggle_tab` and `actions.select_tab_variant` via `ParamSetter` in `crates/notefy-plugin/src/editor.rs`. Add unit tests verifying `tab_variant_param_to_idx` and `tab_variant_idx_to_param` mapping (`1..=3` <-> `0..3`) and out-of-range clamping. Verify with `cargo test -p notefy-plugin`.
 
 ---
 

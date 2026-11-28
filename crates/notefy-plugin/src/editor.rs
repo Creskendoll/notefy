@@ -72,6 +72,19 @@ fn pick(kind: DialogKind) -> Option<PathBuf> {
     }
 }
 
+/// Host `tab_variant` param (`1..=3`) to zero-based UI variant index (`0..3`).
+pub(crate) fn tab_variant_param_to_idx(v: i32) -> usize {
+    (v - 1).clamp(0, (notefy_dsp::tab::MAX_TAB_VARIANTS - 1) as i32) as usize
+}
+
+/// Zero-based UI variant index to host `tab_variant` param (`1..=3`), clamped.
+pub(crate) fn tab_variant_idx_to_param(idx: usize) -> i32 {
+    i32::try_from(idx)
+        .unwrap_or(i32::MAX)
+        .saturating_add(1)
+        .clamp(1, notefy_dsp::tab::MAX_TAB_VARIANTS as i32)
+}
+
 fn clip_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || "audio".to_owned(),
@@ -210,6 +223,10 @@ pub fn create(
                         state
                             .ui
                             .set_show_confidence_meter(state.params.show_confidence_meter.value());
+                        state.ui.set_show_tab(state.params.show_tab.value());
+                        state.ui.set_tab_variant(tab_variant_param_to_idx(
+                            state.params.tab_variant.value(),
+                        ));
                         state.ui.show(ui, &snapshot)
                     };
 
@@ -230,6 +247,22 @@ pub fn create(
                         setter.set_parameter(&state.params.sync_transport, next);
                         setter.end_set_parameter(&state.params.sync_transport);
                         settings::sync_pipeline(&state.params, &mut pipeline);
+                    }
+
+                    if actions.toggle_tab {
+                        let next = !state.params.show_tab.value();
+                        setter.begin_set_parameter(&state.params.show_tab);
+                        setter.set_parameter(&state.params.show_tab, next);
+                        setter.end_set_parameter(&state.params.show_tab);
+                    }
+
+                    if let Some(idx) = actions.select_tab_variant {
+                        setter.begin_set_parameter(&state.params.tab_variant);
+                        setter.set_parameter(
+                            &state.params.tab_variant,
+                            tab_variant_idx_to_param(idx),
+                        );
+                        setter.end_set_parameter(&state.params.tab_variant);
                     }
 
                     if actions.clear_history || actions.delete_note_id.is_some() {
@@ -629,5 +662,22 @@ mod tests {
 
         assert!(pipeline.snapshot().loading.is_none());
         assert!(pipeline.loaded_clip().is_none());
+    }
+
+    #[test]
+    fn tab_variant_mapping_round_trips_and_clamps() {
+        for (param, idx) in [(1, 0), (2, 1), (3, 2)] {
+            assert_eq!(tab_variant_param_to_idx(param), idx);
+            assert_eq!(tab_variant_idx_to_param(idx), param);
+        }
+
+        // Out-of-range values clamp into 1..=3 / 0..=2 without panicking.
+        assert_eq!(tab_variant_param_to_idx(0), 0);
+        assert_eq!(tab_variant_param_to_idx(-7), 0);
+        assert_eq!(tab_variant_param_to_idx(99), 2);
+        assert_eq!(tab_variant_param_to_idx(i32::MAX), 2);
+        assert_eq!(tab_variant_idx_to_param(3), 3);
+        assert_eq!(tab_variant_idx_to_param(99), 3);
+        assert_eq!(tab_variant_idx_to_param(usize::MAX), 3);
     }
 }
