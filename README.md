@@ -1,15 +1,20 @@
 # Notefy
 
-A real-time monophonic and polyphonic note detection and visualization audio plugin (VST3 / CLAP + standalone) built in Rust. Detect 1–8 simultaneous voices, from single-line melodies to chords; input audio passes through with zero latency, and clicked notes can be auditioned through the built-in synth.
+Turn live audio into notes you can see, hear, and play. Notefy is a real-time VST3 / CLAP plugin and standalone visualizer for melodies and chords, with support for 1–8 voices and zero-latency audio passthrough.
 
-![Notefy UI preview](docs/preview.png)
+Follow every note with a live pitch-and-cents HUD, explore timing in an interactive piano roll, or switch to the time-aligned Guitar Tab panel. Tab offers up to three ergonomic headstock-to-body fingering variations, with click-to-audition notes. Import audio clips for analysis and export performances as MIDI.
+
+![Notefy guitar tab preview](docs/preview.png)
+
+![Notefy polyphonic guitar tab preview](docs/preview-poly.png)
 
 ## Features & Controls
 
-- **Live pitch & tuning HUD**: displays the active note, frequency, cents meter, and an opt-in confidence meter (**Show Confidence Meter** in Settings).
-- **Monophonic & polyphonic detection**: **Max Voices** in Settings (`1` = monophonic MPM for lowest latency; `2–8` = polyphonic multi-F0 for chords and intervals). With more than one note sounding, the HUD shows a badge for each detected note.
-- **File menu & drag-and-drop**: `File → Open Audio...` (or drag-and-drop `.wav`, `.mp3`, `.flac`, `.ogg`) to analyze clips offline; `File → Export MIDI...` to export SMF Format 0.
-- **Seek bar & punch-in recording**: left-anchored timeline from `0:00`, interactive top seek bar to punch-in re-record from any timestamp, mute/bypass-safe note persistence, and **Sync Transport** enabled by default in Settings.
+- **See what you hear**: live note, frequency, cents, and optional confidence HUD; detect one note or up to eight voices.
+- **Play along visually**: interactive piano roll, time-aligned guitar tab, and up to three ergonomic fingering variations.
+- **Hear notes instantly**: click notes to audition them through the built-in synth.
+- **Work with recordings**: open or drag in `.wav`, `.mp3`, `.flac`, and `.ogg` clips; export notes as SMF Format 0 MIDI.
+- **Zero-latency passthrough**: analyze audio without delaying it; use the seek bar to navigate and punch in from any point.
 - **Piano-roll navigation & editing**:
   - **Left-click** a note block to audition it; **right-click** or **right-drag** over notes to delete them.
   - **Ctrl + Right-Click**: zoom to fit; **Double-click**: restore auto-framing.
@@ -24,14 +29,24 @@ A real-time monophonic and polyphonic note detection and visualization audio plu
 - **Linux (native / CI)**: install system packages once with `sudo bash scripts/linux-deps.sh`.
 - **macOS**: not supported yet (planned for later).
 
-### Test & Build
+### Build & Test
 
 ```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo xtask bundle notefy-plugin --release
 ```
 
 Bundles are written to `target/bundled/Notefy.vst3` and `target/bundled/Notefy.clap`.
+
+On Windows, `scripts/build.ps1` also locates Visual Studio Build Tools and copies bundles into `builds/`:
+
+```powershell
+./scripts/build.ps1
+```
+
+Check crate boundaries with `powershell -File scripts/check-isolation.ps1` on Windows or `bash scripts/check-isolation.sh` on Linux.
 
 ## Test Material & CLI
 
@@ -56,16 +71,22 @@ cargo run -p notefy-dsp --example analyze_wav -- target/test_melody.wav --notes
 
 ## UI Preview
 
-Run the standalone `eframe 0.31` UI preview with a scripted 16-second looping melody (no DAW or audio device needed):
+Run the standalone `eframe 0.31` UI preview with a scripted 16-second looping melody (no DAW or audio device needed). Add `--poly` for a chord demo, `--tab` to show Guitar Tab, or both:
 
 ```sh
 cargo run -p notefy-ui --example preview
+
+# Show the Guitar Tab panel and save a screenshot
+cargo run -p notefy-ui --example preview -- --tab --screenshot docs/preview.png
+
+# Show Guitar Tab with the polyphonic chord demo
+cargo run -p notefy-ui --example preview -- --tab --poly
 
 # Start in the polyphonic chord demo (C4–E4–G4 triad over a C3 bass)
 cargo run -p notefy-ui --example preview -- --poly
 ```
 
-Preview keyboard shortcuts: `Space` toggles silence, `L` toggles a sustained long note, `E` toggles a hostile edge-case snapshot, `C` toggles the confidence meter, `P` toggles the polyphonic chord demo. Pass `--screenshot <path>` to render a PNG of the preview window and exit.
+Preview shortcuts: `Space` silence, `L` sustained note, `E` edge-case snapshot, `C` confidence meter, `P` polyphonic demo, and `T` Guitar Tab. Pass `--screenshot <path>` to save a PNG and exit.
 
 ## Standalone
 
@@ -118,6 +139,12 @@ powershell -ExecutionPolicy Bypass -File scripts/check-isolation.ps1
 bash scripts/check-isolation.sh
 ```
 
+### Crate Boundaries
+
+- `notefy-dsp`: pure Rust (`std` + `realfft`); no UI or plugin dependencies.
+- `notefy-ui`: `egui` + `notefy-dsp`; no `nih_plug`.
+- `notefy-plugin`: `nih_plug`, `nih_plug_egui` (pinned git revision), `notefy-dsp`, and `notefy-ui`.
+
 ## Installing in FL Studio
 
 Copy `target/bundled/Notefy.vst3` (the entire `.vst3` folder) to your system VST3 directory:
@@ -162,10 +189,6 @@ xtask/             # nih_plug_xtask bundler
 - **Latency**: 0 samples audio passthrough latency; visual detection lag up to ~85 ms for low notes (A0–C2, long window) and ~25 ms above 75 Hz (short window).
 - **Repeated notes**: fast re-attacks of the same pitch without a silent gap merge into one note event.
 - **Audio-time scrolling**: the timeline advances with audio samples and pauses when host transport is paused (with **Sync Transport** enabled by default) or when the host stops calling `process()`.
-
-## Roadmap
-
-- Guitar tab / fretboard mapping (planned in `openspec/changes/guitar-tab-visualization/`).
 
 ## Troubleshooting
 
