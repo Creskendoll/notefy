@@ -1738,7 +1738,22 @@ fn tab_panel_header_toggles_expanded_state() {
     let toggle = ui.state.last_tab_toggle_rect;
     assert!(
         toggle.width() > 0.0 && toggle.height() > 0.0,
-        "collapse arrow must exist: {toggle:?}"
+        "collapsing header must exist: {toggle:?}"
+    );
+    // Same `CollapsingHeader` row as Settings: content-sized, standard row height.
+    assert!(
+        toggle.width() < ui.state.last_tab_rect.width() * 0.5,
+        "header must keep the content-sized CollapsingHeader row: {toggle:?}"
+    );
+    assert!(
+        toggle.height() >= 18.0 && toggle.height() <= collapsed.height(),
+        "header row height {} must match the CollapsingHeader style",
+        toggle.height()
+    );
+    assert_eq!(
+        hover_cursor(&ctx, &mut ui, &snap, rect, toggle.center()),
+        egui::CursorIcon::PointingHand,
+        "collapsing header hover must show a pointing hand"
     );
 
     // Splitter is inert while collapsed.

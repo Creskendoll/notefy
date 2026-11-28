@@ -143,34 +143,53 @@ pub(crate) fn show(
     } else {
         0
     };
+    let profile = &state.tab_cache.profile;
+    let omitted_count = arrangement.omitted_count;
+    let string_count = profile.strings.len();
+    let view_start_sec = state.view_start_sec;
+    let span = state.view_span_sec;
 
     let mut variant_rects = Vec::new();
+    let mut omitted_rect = Rect::NOTHING;
     let mut toggle_rect = Rect::NOTHING;
+
+    // Header: the same `CollapsingHeader` widget/style as the Settings panel.
     ui.scope_builder(
-        egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 3.0))),
+        egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 1.0))),
         |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
-            ui.horizontal(|ui| {
-                let toggle = ui
-                    .allocate_response(egui::vec2(14.0, 18.0), egui::Sense::click())
-                    .on_hover_text("Show or hide the guitar tablature");
-                egui::collapsing_header::paint_default_icon(
-                    ui,
-                    if expanded { 1.0 } else { 0.0 },
-                    &toggle,
-                );
-                toggle_rect = toggle.rect;
-                if toggle.clicked() {
-                    actions.toggle_tab = true;
-                }
-                let title = ui
-                    .selectable_label(false, "Guitar Tab")
-                    .on_hover_text("Show or hide the guitar tablature");
-                if title.clicked() {
-                    actions.toggle_tab = true;
-                }
-                if expanded {
-                    for (i, variant) in variants.iter().enumerate() {
+            let header = egui::CollapsingHeader::new("Guitar Tab")
+                .id_salt("notefy_guitar_tab")
+                .open(Some(expanded))
+                .show(ui, |_| {});
+            toggle_rect = header.header_response.rect;
+            if header.header_response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if header.header_response.clicked() {
+                actions.toggle_tab = true;
+            }
+        },
+    );
+
+    // Variant buttons + omitted badge, right-aligned beside the collapsing header.
+    if expanded {
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 3.0))),
+            |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if omitted_count > 0 {
+                        let resp = ui
+                            .label(
+                                egui::RichText::new(format!("{omitted_count} omitted"))
+                                    .color(theme::ACTIVE_NOTE)
+                                    .strong(),
+                            )
+                            .on_hover_text(format!(
+                                "{omitted_count} notes not shown: pitch outside the instrument range, more than {string_count} simultaneous notes, or same-string clash"
+                            ));
+                        omitted_rect = resp.rect;
+                    }
+                    for (i, variant) in variants.iter().enumerate().rev() {
                         let min = variant.notes.iter().map(|n| n.fret).min().unwrap_or(0);
                         let max = variant.notes.iter().map(|n| n.fret).max().unwrap_or(0);
                         let tooltip = format!("Frets {min}–{max} · avg {:.1}", variant.mean_fret);
@@ -185,10 +204,12 @@ pub(crate) fn show(
                             actions.select_tab_variant = Some(i);
                         }
                     }
-                }
-            });
-        },
-    );
+                });
+            },
+        );
+        // Right-to-left layout pushed variant rects in reverse order.
+        variant_rects.reverse();
+    }
     #[cfg(test)]
     {
         state.last_tab_toggle_rect = toggle_rect;
@@ -196,12 +217,6 @@ pub(crate) fn show(
     if !expanded {
         return;
     }
-
-    let profile = &state.tab_cache.profile;
-    let omitted_count = arrangement.omitted_count;
-    let string_count = profile.strings.len();
-    let view_start_sec = state.view_start_sec;
-    let span = state.view_span_sec;
 
     let staff_rect = Rect::from_min_max(Pos2::new(panel.left(), header_rect.bottom()), panel.max);
     let gutter_rect = Rect::from_min_size(
@@ -213,28 +228,6 @@ pub(crate) fn show(
         staff_rect.max,
     );
     painter.rect_filled(gutter_rect, CornerRadius::ZERO, theme::PANEL_BG);
-
-    // Omitted badge, right-aligned.
-    let mut omitted_rect = Rect::NOTHING;
-    if omitted_count > 0 {
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(header_rect),
-            |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let resp = ui
-                        .label(
-                            egui::RichText::new(format!("{omitted_count} omitted"))
-                                .color(theme::ACTIVE_NOTE)
-                                .strong(),
-                        )
-                        .on_hover_text(format!(
-                            "{omitted_count} notes not shown: pitch outside the instrument range, more than {string_count} simultaneous notes, or same-string clash"
-                        ));
-                    omitted_rect = resp.rect;
-                });
-            },
-        );
-    }
 
     // String lines, gutter labels, playhead.
     if string_count > 0 && staff_rect.height() > 0.0 {

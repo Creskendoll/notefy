@@ -25,14 +25,18 @@ Hovering any top-bar button (`File`, `Follow Host`, `Auto-Focus`, `Clear`, `#`/`
 - **THEN** the cursor icon SHALL NOT be set to `egui::CursorIcon::PointingHand`
 
 ### Requirement: Collapsible Guitar Tab panel
-`NotefyUi::show` SHALL always reserve a Guitar Tab header bar of `theme::TAB_HEADER_HEIGHT` (`24.0` px) plus the `1.0` px top border below the timeline, so the panel can be expanded even though the top bar has no `Tab` button. The bar SHALL render a collapse arrow and a `Guitar Tab` label; clicking either SHALL emit the one-frame `UiActions::toggle_tab` pulse, and the host flips `show_tab`. When `show_tab` is `false` the panel SHALL be collapsed to the header bar only: no staff, no tab variant buttons, no splitter. When `show_tab` is `true` the panel SHALL show the header and the tablature staff.
+`NotefyUi::show` SHALL always reserve a Guitar Tab header bar of `theme::TAB_HEADER_HEIGHT` (`24.0` px) plus the `1.0` px top border below the timeline, so the panel can be expanded even though the top bar has no `Tab` button. The bar SHALL render an `egui::CollapsingHeader` labelled `Guitar Tab` — the same widget, icon and label style as the Settings panel — and SHALL set `CursorIcon::PointingHand` while its header row is hovered. Clicking the header SHALL emit the one-frame `UiActions::toggle_tab` pulse, and the host flips `show_tab`. When `show_tab` is `false` the panel SHALL be collapsed to the header bar only: no staff, no tab variant buttons, no splitter. When `show_tab` is `true` the panel SHALL show the header and the tablature staff, with the `1`/`2`/`3` variant buttons and the omitted-note badge right-aligned in the header bar beside the collapsing header.
 
 #### Scenario: Collapsed by default shows only the header bar
 - **WHEN** `show_tab` is `false`
 - **THEN** the Guitar Tab area SHALL be `theme::TAB_HEADER_HEIGHT + 1.0` px tall, flush with the bottom of `NotefyUi`, and SHALL contain no tab badges, variant buttons, or splitter
 
+#### Scenario: Header matches the Settings collapsing header style
+- **WHEN** the Guitar Tab header bar is rendered
+- **THEN** it SHALL use `egui::CollapsingHeader::new("Guitar Tab")` (content-sized row, default collapsing icon) and the cursor SHALL be `egui::CursorIcon::PointingHand` while the header row is hovered
+
 #### Scenario: Header click toggles the panel
-- **WHEN** the user clicks the collapse arrow while the panel is collapsed
+- **WHEN** the user clicks the collapsing header while the panel is collapsed
 - **THEN** `UiActions::toggle_tab` SHALL be `true` for exactly that frame and `NotefyUi` SHALL NOT change `show_tab` itself (the host owns it)
 
 #### Scenario: No Tab button in the top bar

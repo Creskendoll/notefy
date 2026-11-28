@@ -29,8 +29,11 @@ Changes are scoped to `crates/notefy-ui/src/lib.rs`, `crates/notefy-ui/src/tab.r
   - The tab area is clamped to `avail.y` so a tiny window never overflows.
 - `tab::show` paints the panel border and header bar first, then treats
   `panel.height() > TAB_HEADER_HEIGHT + 2.0` as "expanded":
-  - header row = collapse arrow (`egui::collapsing_header::paint_default_icon`) + `Guitar Tab`
-    label + variant buttons (expanded only). Arrow/label clicks set `actions.toggle_tab`.
+  - header row = `egui::CollapsingHeader::new("Guitar Tab").open(Some(expanded))` with a stable
+    `id_salt`, i.e. the exact widget/icon/label style of the Settings panel, plus
+    `CursorIcon::PointingHand` on header hover. Header clicks set `actions.toggle_tab`.
+  - the `1`/`2`/`3` variant buttons and the omitted-note badge are right-aligned in the same
+    header bar (a `right_to_left` row drawn after the header), shown only while expanded.
   - collapsed: returns right after the header, before `tab_cache.update`, so no solver work,
     no staff, no badges and no variant buttons.
 - `clamped_tab_height(requested, avail_y)`:
@@ -50,8 +53,9 @@ Changes are scoped to `crates/notefy-ui/src/lib.rs`, `crates/notefy-ui/src/tab.r
   - Verify `MenuRects` has non-overlapping rects with `> 0.0` gaps between all five top-bar buttons.
   - Verify hovering top-bar buttons (and enabled menu items) sets `CursorIcon::PointingHand`, and
     disabled menu items do not.
-  - Verify the collapsed panel is just the header bar, its arrow click emits a one-frame
-    `toggle_tab`, the splitter is inert while collapsed, and `set_show_tab(true)` grows the panel.
+  - Verify the collapsed panel is just the header bar, its `CollapsingHeader` row is content-sized
+    with the same row height as Settings, its click emits a one-frame `toggle_tab`, the splitter is
+    inert while collapsed, and `set_show_tab(true)` grows the panel.
   - Verify dragging `tab_rect.top()` changes `tab_height` and clamps to
     `[48.0, avail_y * 0.60]`.
   - Verify `tab_rect.bottom()` is flush with the bottom edge when collapsed and expanded.
