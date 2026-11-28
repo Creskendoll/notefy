@@ -68,6 +68,12 @@ pub struct NotefyParams {
     #[id = "show_confidence"]
     pub show_confidence_meter: BoolParam,
 
+    #[id = "show_tab"]
+    pub show_tab: BoolParam,
+
+    #[id = "tab_variant"]
+    pub tab_variant: IntParam,
+
     /// Simultaneous notes detected and tracked; `1` keeps monophonic MPM.
     #[id = "max_voices"]
     pub max_voices: IntParam,
@@ -144,6 +150,8 @@ impl NotefyParams {
             accidental_style: EnumParam::new("Accidentals", accidental_style),
             sync_transport: BoolParam::new("Follow Host", true),
             show_confidence_meter: BoolParam::new("Show Confidence Meter", false),
+            show_tab: BoolParam::new("Show Guitar Tab", false),
+            tab_variant: IntParam::new("Tab Variation", 1, IntRange::Linear { min: 1, max: 3 }),
             max_voices: IntParam::new(
                 "Max Voices",
                 1,
@@ -219,7 +227,7 @@ mod tests {
             .map(|(id, ptr, _group)| (id, ptr))
             .collect();
 
-        assert_eq!(map.len(), 9, "expected exactly 9 host parameters");
+        assert_eq!(map.len(), 11, "expected exactly 11 host parameters");
 
         // (id, display_name, default, min, max, unit)
         let float_specs = [
@@ -291,6 +299,24 @@ mod tests {
         }
         assert!(!params.show_confidence_meter.value());
 
+        let show_tab_ptr = map.get("show_tab").expect("missing param id show_tab");
+        unsafe {
+            assert_eq!(show_tab_ptr.name(), "Show Guitar Tab");
+            assert_eq!(show_tab_ptr.default_plain_value(), 0.0);
+        }
+        assert!(!params.show_tab.value());
+
+        let tab_variant_ptr = map
+            .get("tab_variant")
+            .expect("missing param id tab_variant");
+        unsafe {
+            assert_eq!(tab_variant_ptr.name(), "Tab Variation");
+            assert_eq!(tab_variant_ptr.default_plain_value(), 1.0);
+            assert_eq!(tab_variant_ptr.preview_plain(0.0), 1.0);
+            assert_eq!(tab_variant_ptr.preview_plain(1.0), 3.0);
+        }
+        assert_eq!(params.tab_variant.value(), 1);
+
         let voices_ptr = map.get("max_voices").expect("missing param id max_voices");
         unsafe {
             assert_eq!(voices_ptr.name(), "Max Voices");
@@ -340,6 +366,11 @@ mod tests {
             ("sync_transport", 0.0),  // Off
             ("show_confidence", 0.0), // Off
             ("show_confidence", 1.0), // On
+            ("show_tab", 0.0),        // Off
+            ("show_tab", 1.0),        // On
+            ("tab_variant", 1.0),
+            ("tab_variant", 2.0),
+            ("tab_variant", 3.0),
             ("max_voices", 4.0),
         ];
         for (id, plain) in target_values {

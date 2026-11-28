@@ -82,6 +82,15 @@ pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter) {
                     }
                     ui.end_row();
 
+                    ui.label("Show Guitar Tab");
+                    let mut show_tab = params.show_tab.value();
+                    if ui.checkbox(&mut show_tab, "").changed() {
+                        setter.begin_set_parameter(&params.show_tab);
+                        setter.set_parameter(&params.show_tab, show_tab);
+                        setter.end_set_parameter(&params.show_tab);
+                    }
+                    ui.end_row();
+
                     ui.label("A4 Reference");
                     ui.add(ParamSlider::for_param(&params.a4_hz, setter));
                     ui.end_row();

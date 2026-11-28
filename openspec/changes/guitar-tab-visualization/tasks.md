@@ -78,8 +78,8 @@ Multiple coding agents can implement this change concurrently by following the w
 
 > **Blocked by:** Section 1. **Parallel with:** Sections 2 and 3.
 
-- [ ] 4.1 Add `#[id = "show_tab"] pub show_tab: BoolParam` (name `"Show Guitar Tab"`, default `false`) and `#[id = "tab_variant"] pub tab_variant: IntParam` (name `"Tab Variation"`, `IntRange::Linear { min: 1, max: 3 }`, default `1`) to `NotefyParams` in `crates/notefy-plugin/src/params.rs`. Update `param_ids_defaults_ranges_are_stable` (asserting 11 params and verifying `"show_tab"` and `"tab_variant"`) and `params_state_roundtrip` in `crates/notefy-plugin/src/params.rs`. Verify with `cargo test -p notefy-plugin params::tests`.
-- [ ] 4.2 Add a `"Show Guitar Tab"` checkbox bound to `params.show_tab` via `ParamSetter` in `crates/notefy-plugin/src/settings.rs` right below `"Show Confidence Meter"`. Verify compilation and unit tests via `cargo test -p notefy-plugin settings::tests`.
+- [x] 4.1 Add `#[id = "show_tab"] pub show_tab: BoolParam` (name `"Show Guitar Tab"`, default `false`) and `#[id = "tab_variant"] pub tab_variant: IntParam` (name `"Tab Variation"`, `IntRange::Linear { min: 1, max: 3 }`, default `1`) to `NotefyParams` in `crates/notefy-plugin/src/params.rs`. Update `param_ids_defaults_ranges_are_stable` (asserting 11 params and verifying `"show_tab"` and `"tab_variant"`) and `params_state_roundtrip` in `crates/notefy-plugin/src/params.rs`. Verify with `cargo test -p notefy-plugin params::tests`.
+- [x] 4.2 Add a `"Show Guitar Tab"` checkbox bound to `params.show_tab` via `ParamSetter` in `crates/notefy-plugin/src/settings.rs` right below `"Show Confidence Meter"`. Verify compilation and unit tests via `cargo test -p notefy-plugin settings::tests`.
 
 ---
 
