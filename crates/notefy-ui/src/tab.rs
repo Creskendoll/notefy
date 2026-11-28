@@ -81,18 +81,6 @@ fn fingerprint(events: &[NoteEvent], profile: &InstrumentProfile) -> u64 {
     h
 }
 
-pub(crate) fn panel_height(avail_h: f32) -> f32 {
-    if !avail_h.is_finite() || avail_h <= 0.0 {
-        return 0.0;
-    }
-    let h = theme::TAB_PANEL_HEIGHT.min(avail_h * theme::TAB_MAX_HEIGHT_FRAC);
-    if h < theme::TAB_MIN_PANEL_HEIGHT {
-        0.0
-    } else {
-        h
-    }
-}
-
 pub(crate) fn string_y(string_idx: usize, string_count: usize, staff_rect: Rect) -> f32 {
     if string_count == 0 || !staff_rect.height().is_finite() {
         return staff_rect.top();
@@ -147,8 +135,6 @@ pub(crate) fn show(
         return;
     }
 
-    state.tab_cache.update(snapshot.events);
-
     let painter = ui.painter_at(panel);
     painter.rect_filled(panel, CornerRadius::ZERO, theme::BG);
     painter.line_segment(
@@ -163,6 +149,105 @@ pub(crate) fn show(
         Pos2::new(panel.left(), panel.top() + 1.0),
         Pos2::new(panel.right(), panel.top() + 1.0 + theme::TAB_HEADER_HEIGHT),
     );
+    painter.rect_filled(header_rect, CornerRadius::ZERO, theme::PANEL_BG);
+
+    // Collapsed = header bar only; the arrow emits `toggle_tab` (host flips `show_tab`).
+    let expanded = panel.height() > theme::TAB_HEADER_HEIGHT + 2.0;
+    if expanded {
+        state.tab_cache.update(snapshot.events);
+    }
+    let arrangement = &state.tab_cache.arrangement;
+    let variants = &arrangement.variants;
+    let tab_variant = state.tab_variant;
+    let effective = if tab_variant < variants.len() {
+        tab_variant
+    } else {
+        0
+    };
+    let profile = &state.tab_cache.profile;
+    let omitted_count = arrangement.omitted_count;
+    let string_count = profile.strings.len();
+
+    let mut variant_rects = Vec::new();
+    let mut omitted_rect = Rect::NOTHING;
+    let mut toggle_rect = Rect::NOTHING;
+
+    // Header: the same `CollapsingHeader` widget/style as the Settings panel.
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 1.0))),
+        |ui| {
+            let header = egui::CollapsingHeader::new("Guitar Tab")
+                .id_salt("notefy_guitar_tab")
+                .open(Some(expanded))
+                .show(ui, |_| {});
+            toggle_rect = header.header_response.rect;
+            if header.header_response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if header.header_response.clicked() {
+                actions.toggle_tab = true;
+            }
+        },
+    );
+
+    // Variant buttons + omitted badge, right-aligned in the header row (same rect as the
+    // collapsing header). Explicit rects keep every item on one exact centre line.
+    if expanded {
+        let row = header_rect.shrink2(egui::vec2(8.0, 1.0));
+        let mut right = row.right();
+        if omitted_count > 0 {
+            let text = format!("{omitted_count} omitted");
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let galley = ui.fonts(|f| f.layout_no_wrap(text, font, theme::ACTIVE_NOTE));
+            let size = galley.size();
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(right - size.x, row.center().y - size.y / 2.0),
+                size,
+            );
+            ui.painter().galley(rect.min, galley, theme::ACTIVE_NOTE);
+            omitted_rect = rect;
+            ui.interact(
+                rect,
+                egui::Id::new("tab_omitted_badge"),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(format!(
+                "{omitted_count} notes not shown: pitch outside the instrument range, more than {string_count} simultaneous notes, or same-string clash"
+            ));
+            right = rect.left() - 10.0;
+        }
+        for (i, variant) in variants.iter().enumerate().rev() {
+            let min = variant.notes.iter().map(|n| n.fret).min().unwrap_or(0);
+            let max = variant.notes.iter().map(|n| n.fret).max().unwrap_or(0);
+            let tooltip = variant_tooltip(min, max);
+            let btn = ui
+                .put(
+                    egui::Rect::from_center_size(
+                        egui::pos2(right - 10.0, row.center().y),
+                        egui::vec2(20.0, row.height()),
+                    ),
+                    egui::Button::new(format!("{}", i + 1)).selected(i == effective),
+                )
+                .on_hover_text(tooltip);
+            variant_rects.push(btn.rect);
+            right = btn.rect.left() - 4.0;
+            if btn.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if btn.clicked() {
+                actions.select_tab_variant = Some(i);
+            }
+        }
+        variant_rects.reverse();
+    }
+    #[cfg(test)]
+    {
+        state.last_tab_toggle_rect = toggle_rect;
+    }
+    if !expanded {
+        return;
+    }
+
     let staff_rect = Rect::from_min_max(Pos2::new(panel.left(), header_rect.bottom()), panel.max);
     let gutter_rect = Rect::from_min_size(
         staff_rect.min,
@@ -188,76 +273,12 @@ pub(crate) fn show(
         timeline::max_event_end(snapshot.events, render_now_safe),
         false,
     );
-
     let arrangement = &state.tab_cache.arrangement;
-    let profile = &state.tab_cache.profile;
     let variants = &arrangement.variants;
-    let omitted_count = arrangement.omitted_count;
-    let string_count = profile.strings.len();
-    let tab_variant = state.tab_variant;
+    let profile = &state.tab_cache.profile;
     let view_start_sec = state.view_start_sec;
     let span = state.view_span_sec;
-
-    painter.rect_filled(header_rect, CornerRadius::ZERO, theme::PANEL_BG);
     painter.rect_filled(gutter_rect, CornerRadius::ZERO, theme::PANEL_BG);
-
-    let effective = if tab_variant < variants.len() {
-        tab_variant
-    } else {
-        0
-    };
-
-    // Header: label + variant buttons.
-    let mut variant_rects = Vec::new();
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 3.0))),
-        |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
-            ui.horizontal(|ui| {
-                ui.label("Guitar Tab");
-                for (i, variant) in variants.iter().enumerate() {
-                    let min = variant.notes.iter().map(|n| n.fret).min().unwrap_or(0);
-                    let max = variant.notes.iter().map(|n| n.fret).max().unwrap_or(0);
-                    let tooltip = variant_tooltip(min, max);
-                    let btn = ui
-                        .add_sized(
-                            egui::vec2(20.0, 18.0),
-                            egui::Button::new(format!("{}", i + 1)).selected(i == effective),
-                        )
-                        .on_hover_text(tooltip);
-                    variant_rects.push(btn.rect);
-                    if btn.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if btn.clicked() {
-                        actions.select_tab_variant = Some(i);
-                    }
-                }
-            });
-        },
-    );
-
-    // Omitted badge, right-aligned.
-    let mut omitted_rect = Rect::NOTHING;
-    if omitted_count > 0 {
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(header_rect),
-            |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let resp = ui
-                        .label(
-                            egui::RichText::new(format!("{omitted_count} omitted"))
-                                .color(theme::ACTIVE_NOTE)
-                                .strong(),
-                        )
-                        .on_hover_text(format!(
-                            "{omitted_count} notes not shown: pitch outside the instrument range, more than {string_count} simultaneous notes, or same-string clash"
-                        ));
-                    omitted_rect = resp.rect;
-                });
-            },
-        );
-    }
 
     // String lines, gutter labels, playhead.
     if string_count > 0 && staff_rect.height() > 0.0 {
@@ -341,7 +362,7 @@ pub(crate) fn show(
     }
     #[cfg(not(test))]
     {
-        let _ = variant_rects;
+        let _ = (variant_rects, omitted_rect);
     }
 }
 

@@ -469,35 +469,6 @@ pub(crate) fn show(
                 }
             }
         }
-
-        // Ruler gutter corner: reset-to-start button.
-        let reset_rect =
-            Rect::from_min_size(ruler_rect.min, egui::vec2(theme::GUTTER_WIDTH, ruler_h));
-        ruler_painter.rect_filled(reset_rect, CornerRadius::ZERO, theme::PANEL_BG);
-        let reset_resp = ui
-            .scope_builder(
-                egui::UiBuilder::new().max_rect(reset_rect.shrink(3.0)),
-                |ui| {
-                    // Tighter padding keeps the hover highlight inside the gutter corner.
-                    ui.spacing_mut().button_padding = egui::vec2(4.0, 0.0);
-                    ui.add_sized(
-                        [theme::GUTTER_WIDTH - 6.0, (ruler_h - 6.0).max(12.0)],
-                        egui::Button::new(egui::RichText::new("|<").monospace().size(11.0)),
-                    )
-                    .on_hover_text("Reset seek bar to start (0:00)")
-                },
-            )
-            .inner;
-        #[cfg(test)]
-        {
-            state.last_reset_seek_rect = reset_resp.rect;
-        }
-        if reset_resp.clicked() {
-            actions.seek_to_sec = Some(0.0);
-            state.view_start_sec = 0.0;
-            state.follow_live = true;
-            state.dragging_ruler = false;
-        }
     }
 
     gutter_painter.rect_filled(gutter_rect, CornerRadius::ZERO, theme::PANEL_BG);
@@ -841,6 +812,40 @@ pub(crate) fn show(
                 state.follow_live = false;
                 state.auto_focus = false;
             }
+        }
+    }
+
+    // Ruler gutter corner: reset-to-start button. Last, because its out-of-flow scope rewinds
+    // the layout cursor to the scope rect (egui 0.31), which would leave a gap above the tab
+    // panel and misplace the scrollbar.
+    if ruler_h > 0.0 {
+        let reset_rect =
+            Rect::from_min_size(ruler_rect.min, egui::vec2(theme::GUTTER_WIDTH, ruler_h));
+        ui.painter_at(reset_rect)
+            .rect_filled(reset_rect, CornerRadius::ZERO, theme::PANEL_BG);
+        let reset_resp = ui
+            .scope_builder(
+                egui::UiBuilder::new().max_rect(reset_rect.shrink(3.0)),
+                |ui| {
+                    // Tighter padding keeps the hover highlight inside the gutter corner.
+                    ui.spacing_mut().button_padding = egui::vec2(4.0, 0.0);
+                    ui.add_sized(
+                        [theme::GUTTER_WIDTH - 6.0, (ruler_h - 6.0).max(12.0)],
+                        egui::Button::new(egui::RichText::new("|<").monospace().size(11.0)),
+                    )
+                    .on_hover_text("Reset seek bar to start (0:00)")
+                },
+            )
+            .inner;
+        #[cfg(test)]
+        {
+            state.last_reset_seek_rect = reset_resp.rect;
+        }
+        if reset_resp.clicked() {
+            actions.seek_to_sec = Some(0.0);
+            state.view_start_sec = 0.0;
+            state.follow_live = true;
+            state.dragging_ruler = false;
         }
     }
 }
