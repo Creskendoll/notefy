@@ -13,6 +13,13 @@ pub(crate) struct StringEditorState {
     pub(crate) error: Option<String>,
 }
 
+fn with_hand_cursor(ui: &egui::Ui, resp: egui::Response) -> egui::Response {
+    if resp.enabled() && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) enum NamePrompt {
     #[default]
@@ -29,7 +36,7 @@ pub(crate) fn show(
     actions: &mut UiActions,
 ) {
     let mut open = state.instrument_editor_open;
-    egui::Window::new("Instrument & Strings")
+    egui::Window::new(RichText::new("Strings").size(12.0))
         .id(egui::Id::new("tab_instrument_editor"))
         .collapsible(false)
         .resizable(false)
@@ -44,13 +51,12 @@ pub(crate) fn show(
             }
 
             let profile = state.tab_cache.profile().clone();
-            if ui
-                .add_enabled(
-                    profile.strings.len() < MAX_STRINGS,
-                    egui::Button::new("+ Add String"),
-                )
-                .clicked()
-            {
+            let add = ui.add_enabled(
+                profile.strings.len() < MAX_STRINGS,
+                egui::Button::new("+ Add String"),
+            );
+            let add = with_hand_cursor(ui, add);
+            if add.clicked() {
                 if let Some(updated) = add_string(&profile) {
                     apply_profile(state, actions, updated);
                 }
@@ -75,7 +81,6 @@ fn draw_strings(
             let mut remove = None;
             for (index, midi) in profile.strings.iter().copied().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.label(format!("String {}", index + 1));
                     ui.label(
                         RichText::new(InstrumentProfile::default_string_label(
                             midi,
@@ -84,24 +89,22 @@ fn draw_strings(
                         .monospace()
                         .strong(),
                     );
-                    if ui
-                        .add_enabled(midi > MIN_STRING_MIDI, egui::Button::new("-"))
-                        .clicked()
-                    {
+                    let dec = ui.add_enabled(midi > MIN_STRING_MIDI, egui::Button::new("-"));
+                    let dec = with_hand_cursor(ui, dec);
+                    if dec.clicked() {
                         strings[index] = midi - 1;
                         changed = true;
                     }
-                    if ui
-                        .add_enabled(midi < MAX_STRING_MIDI, egui::Button::new("+"))
-                        .clicked()
-                    {
+                    let inc = ui.add_enabled(midi < MAX_STRING_MIDI, egui::Button::new("+"));
+                    let inc = with_hand_cursor(ui, inc);
+                    if inc.clicked() {
                         strings[index] = midi + 1;
                         changed = true;
                     }
-                    if ui
-                        .add_enabled(profile.strings.len() > MIN_STRINGS, egui::Button::new("×"))
-                        .clicked()
-                    {
+                    let del =
+                        ui.add_enabled(profile.strings.len() > MIN_STRINGS, egui::Button::new("×"));
+                    let del = with_hand_cursor(ui, del);
+                    if del.clicked() {
                         remove = Some(index);
                     }
                 });
@@ -127,31 +130,41 @@ fn draw_actions(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mut Ui
 
     ui.horizontal_wrapped(|ui| match active_entry {
         Some(entry) if entry.is_builtin => {
-            if ui.button("Save As...").clicked() {
+            let save_as = ui.button("Save As...");
+            let save_as = with_hand_cursor(ui, save_as);
+            if save_as.clicked() {
                 state.instrument_editor.prompt =
                     NamePrompt::SaveAs(format!("{} Custom", entry.profile.name));
                 state.instrument_editor.error = None;
             }
             let reset = ui.add_enabled(dirty, egui::Button::new("Reset"));
+            let reset = with_hand_cursor(ui, reset);
             if reset.clicked() {
                 select_entry(&entry, state, actions);
             }
         }
         Some(entry) => {
             let save = ui.add_enabled(dirty, egui::Button::new("Save"));
+            let save = with_hand_cursor(ui, save);
             if save.clicked() {
                 actions.instrument_action = Some(update_custom_action(&entry, &profile));
             }
-            if ui.button("Save As...").clicked() {
+            let save_as = ui.button("Save As...");
+            let save_as = with_hand_cursor(ui, save_as);
+            if save_as.clicked() {
                 state.instrument_editor.prompt =
                     NamePrompt::SaveAs(format!("{} Copy", entry.profile.name));
                 state.instrument_editor.error = None;
             }
-            if ui.button("Rename").clicked() {
+            let rename = ui.button("Rename");
+            let rename = with_hand_cursor(ui, rename);
+            if rename.clicked() {
                 state.instrument_editor.prompt = NamePrompt::Rename(entry.profile.name.clone());
                 state.instrument_editor.error = None;
             }
-            if ui.button("Delete").clicked() {
+            let delete = ui.button("Delete");
+            let delete = with_hand_cursor(ui, delete);
+            if delete.clicked() {
                 actions.instrument_action = Some(delete_custom_action(&entry));
             }
         }
@@ -172,8 +185,10 @@ fn draw_name_prompt(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mu
             .desired_width(150.0)
             .char_limit(MAX_INSTRUMENT_NAME_LEN),
     );
-    let confirm_clicked = ui.button("Confirm").clicked();
-    let cancel_clicked = ui.button("Cancel").clicked();
+    let confirm = ui.button("Confirm");
+    let confirm_clicked = with_hand_cursor(ui, confirm).clicked();
+    let cancel = ui.button("Cancel");
+    let cancel_clicked = with_hand_cursor(ui, cancel).clicked();
     let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     let escape = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
     if cancel_clicked || escape {

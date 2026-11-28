@@ -26,9 +26,7 @@ pub const MAX_INSTRUMENT_NAME_LEN: usize = 64;
 pub const MAX_ENUMERATED_VOICINGS: usize = 2048;
 
 pub const BUILTIN_GUITAR_6_ID: &str = "builtin:guitar-6";
-pub const BUILTIN_GUITAR_7_ID: &str = "builtin:guitar-7";
 pub const BUILTIN_BASS_4_ID: &str = "builtin:bass-4";
-pub const BUILTIN_BASS_5_ID: &str = "builtin:bass-5";
 pub const BUILTIN_UKULELE_4_ID: &str = "builtin:ukulele-4";
 pub const BUILTIN_MANDOLIN_4_ID: &str = "builtin:mandolin-4";
 
@@ -63,35 +61,11 @@ impl InstrumentProfile {
         }
     }
 
-    pub fn guitar_7_standard() -> Self {
-        Self {
-            name: "Guitar (7-String Standard)".to_owned(),
-            strings: vec![64, 59, 55, 50, 45, 40, 35],
-            string_labels: ["e", "B", "G", "D", "A", "E", "B"]
-                .iter()
-                .map(|label| (*label).to_owned())
-                .collect(),
-            max_fret: 24,
-        }
-    }
-
     pub fn bass_4_standard() -> Self {
         Self {
             name: "Bass (4-String Standard)".to_owned(),
             strings: vec![43, 38, 33, 28],
             string_labels: ["G", "D", "A", "E"]
-                .iter()
-                .map(|label| (*label).to_owned())
-                .collect(),
-            max_fret: 24,
-        }
-    }
-
-    pub fn bass_5_standard() -> Self {
-        Self {
-            name: "Bass (5-String Standard)".to_owned(),
-            strings: vec![43, 38, 33, 28, 23],
-            string_labels: ["G", "D", "A", "E", "B"]
                 .iter()
                 .map(|label| (*label).to_owned())
                 .collect(),
@@ -260,21 +234,9 @@ mod tests {
                 24,
             ),
             (
-                InstrumentProfile::guitar_7_standard(),
-                vec![64, 59, 55, 50, 45, 40, 35],
-                vec!["e", "B", "G", "D", "A", "E", "B"],
-                24,
-            ),
-            (
                 InstrumentProfile::bass_4_standard(),
                 vec![43, 38, 33, 28],
                 vec!["G", "D", "A", "E"],
-                24,
-            ),
-            (
-                InstrumentProfile::bass_5_standard(),
-                vec![43, 38, 33, 28, 23],
-                vec!["G", "D", "A", "E", "B"],
                 24,
             ),
             (
