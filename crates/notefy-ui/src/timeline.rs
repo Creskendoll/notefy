@@ -133,14 +133,14 @@ fn playhead_is_moving(state: &mut NotefyViewState, now_sec: f64, frame_time: f64
     })
 }
 
-fn note_hover_metrics(cents: f32, confidence: f32) -> String {
+fn note_hover_text(label: &str, cents: f32, confidence: f32) -> String {
     let cents = if cents.is_finite() { cents } else { 0.0 };
     let conf_pct = if confidence.is_finite() {
         confidence.clamp(0.0, 1.0) * 100.0
     } else {
         0.0
     };
-    format!("Cents: {cents:+.1} | Conf: {conf_pct:.0}%")
+    format!("{label} · Cents: {cents:+.1} · Conf: {conf_pct:.0}%")
 }
 
 /// Subtle background wash plus edge lines over one semitone row.
@@ -776,15 +776,18 @@ pub(crate) fn show(
 
     // Hover tooltip inspection
     if let Some(ev) = &hovered_note {
-        let label = midi_to_label(ev.midi, snapshot.accidental_style);
+        let text = note_hover_text(
+            &midi_to_label(ev.midi, snapshot.accidental_style),
+            ev.avg_cents,
+            ev.confidence,
+        );
 
         egui::show_tooltip_at_pointer(
             ui.ctx(),
             ui.layer_id(),
             Id::new("notefy_note_tooltip"),
             |ui| {
-                ui.strong(label);
-                ui.label(note_hover_metrics(ev.avg_cents, ev.confidence));
+                ui.label(text);
             },
         );
     }

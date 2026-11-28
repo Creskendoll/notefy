@@ -71,11 +71,11 @@ The timeline SHALL show the `"◀ Live"` or `"Live ▶"` offscreen indicator onl
 - **THEN** the corresponding left or right Live indicator SHALL be rendered
 
 ### Requirement: Concise note hover metrics
-Hovering a timeline note SHALL retain cents and confidence metrics without the standalone `"c"` suffix.
+Hovering a timeline note SHALL show note label, cents, and confidence on one line, separated by `" · "`, without the standalone `"c"` suffix.
 
-#### Scenario: Note hover shows cents and confidence without unit suffix
+#### Scenario: Note hover uses middot-separated metrics
 - **WHEN** the pointer hovers over a timeline note
-- **THEN** the tooltip SHALL show cents and confidence values without `"c |"`
+- **THEN** the tooltip SHALL show `"{label} · Cents: {cents:+.1} · Conf: {conf_pct:.0}%"` on one line
 
 ### Requirement: Concise tab badge hover tooltip
 Hovering a tab badge SHALL retain note name, string position, and fret without showing the note's timestamp.

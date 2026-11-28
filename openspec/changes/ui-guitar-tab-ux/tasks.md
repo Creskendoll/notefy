@@ -16,11 +16,11 @@
 ## 4. Verification & Manual Validation Checkpoint
 
 - [x] 4.1 `[AGENT]` Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `scripts/check-isolation.ps1`.
-- [ ] 4.2 `[USER]` Run `cargo run -p notefy-ui --example preview` (or standalone/FL Studio) with Tab enabled: verify variant tooltips show only `"Frets X–Y"`, hovering variant buttons shows a finger cursor, tab notes stretch across note duration, wheel/Ctrl+wheel/middle-drag/Ctrl+right-click navigate the timeline identically to the MIDI roll, Live indicators hide while the playhead is stationary, and hover tooltips show concise metrics.
+- [ ] 4.2 `[USER]` Run `cargo run -p notefy-ui --example preview` (or standalone/FL Studio) with Tab enabled: verify variant tooltips show only `"Frets X–Y"`, hovering variant buttons shows a finger cursor, tab notes stretch across note duration, wheel/Ctrl+wheel/middle-drag/Ctrl+right-click navigate the timeline identically to the MIDI roll, Live indicators hide while the playhead is stationary, and hover tooltips show concise middot-separated metrics.
 
 ## 5. Follow-up Tooltip & Live Indicator UX
 
-- [x] 5.1 Show offscreen Live indicators only while `snapshot.now_sec` advances; remove the `"c"` suffix from note hover metrics and omit the trailing timestamp from tab badge tooltips while retaining string position; add unit tests.
+- [x] 5.1 Show offscreen Live indicators only while `snapshot.now_sec` advances; remove the `"c"` suffix from note hover metrics, format them with ` · ` separators, and omit the trailing timestamp from tab badge tooltips while retaining string position; add unit tests.
 - [x] 5.2 `[AGENT]` Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `powershell -File scripts/check-isolation.ps1`.
 
 ## Definition of Done

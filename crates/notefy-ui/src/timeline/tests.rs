@@ -845,11 +845,14 @@ fn playback_starts_from_left_edge_and_auto_scrolls_past_right_edge() {
 }
 
 #[test]
-fn note_hover_tooltip_keeps_cents_and_confidence_without_c_suffix() {
-    assert_eq!(note_hover_metrics(3.5, 0.9), "Cents: +3.5 | Conf: 90%");
+fn note_hover_tooltip_uses_middot_separators() {
     assert_eq!(
-        note_hover_metrics(f32::NAN, f32::INFINITY),
-        "Cents: +0.0 | Conf: 0%"
+        note_hover_text("A4", 3.5, 0.9),
+        "A4 · Cents: +3.5 · Conf: 90%"
+    );
+    assert_eq!(
+        note_hover_text("A4", f32::NAN, f32::INFINITY),
+        "A4 · Cents: +0.0 · Conf: 0%"
     );
 }
 
