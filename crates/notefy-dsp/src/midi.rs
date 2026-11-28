@@ -97,8 +97,9 @@ const DEFAULT_MPQN: u32 = 500_000;
 /// Decode a Standard MIDI File (Format 0 or 1) into `NoteEvent`s sorted by start time.
 ///
 /// Honours PPQN division and `0xFF 0x51` tempo events (default 120 BPM), running status,
-/// and pairs `NoteOn`/`NoteOff` per `(channel, pitch)`. Unclosed notes end at the track's
-/// last tick. SMPTE-timed files and malformed data return `Err`.
+/// and pairs `NoteOn`/`NoteOff` per `(channel, pitch)` across all tracks (Format 1 tracks
+/// share one timeline). Unclosed notes end at the file's last tick. SMPTE-timed files and
+/// malformed data return `Err`.
 pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
     if bytes.len() < 14 || &bytes[0..4] != b"MThd" {
         return Err("not a Standard MIDI File (missing MThd header)".into());
@@ -123,6 +124,9 @@ pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
 
     let mut tempos = vec![(0u64, DEFAULT_MPQN)];
     let mut raw: Vec<(u64, u64, u8)> = Vec::new();
+    // (channel, key, start_tick), shared across tracks so Format 1 pairs span tracks.
+    let mut pending: Vec<(u8, u8, u64)> = Vec::new();
+    let mut last_tick = 0u64;
     let mut pos = header_end;
     for _ in 0..track_count {
         let chunk = bytes
@@ -135,8 +139,17 @@ pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
             .checked_add(len)
             .filter(|e| *e <= bytes.len())
             .ok_or("truncated MIDI track data")?;
-        parse_track(&bytes[pos..end], &mut tempos, &mut raw)?;
+        last_tick = last_tick.max(parse_track(
+            &bytes[pos..end],
+            &mut tempos,
+            &mut raw,
+            &mut pending,
+        )?);
         pos = end;
+    }
+    // Unclosed notes end at the file's last tick (at least one tick long).
+    for (_, key, start) in pending {
+        raw.push((start, last_tick, key));
     }
 
     tempos.sort_unstable_by_key(|t| t.0);
@@ -164,15 +177,16 @@ pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
 }
 
 /// Read one track's events, pushing `(start_tick, end_tick, midi)` notes and tempo changes.
+/// Returns the track's final tick.
 fn parse_track(
     track: &[u8],
     tempos: &mut Vec<(u64, u32)>,
     notes: &mut Vec<(u64, u64, u8)>,
-) -> Result<(), String> {
+    pending: &mut Vec<(u8, u8, u64)>,
+) -> Result<u64, String> {
     let mut i = 0;
     let mut tick = 0u64;
     let mut running: Option<u8> = None;
-    let mut active = [None::<u64>; 16 * 128];
     while i < track.len() {
         tick += u64::from(read_vlq(track, &mut i)?);
         let first = *track.get(i).ok_or("truncated MIDI event")?;
@@ -207,29 +221,28 @@ fn parse_track(
             }
             _ => {
                 running = Some(status);
-                let key = read_byte(track, &mut i)?;
+                let channel = status & 0x0F;
+                let key = read_byte(track, &mut i)? & 0x7F;
                 let velocity = match status & 0xF0 {
                     0xC0 | 0xD0 => None,
                     _ => Some(read_byte(track, &mut i)?),
                 };
-                let slot = (status & 0x0F) as usize * 128 + (key & 0x7F) as usize;
                 if status & 0xF0 == 0x90 && velocity.unwrap_or(0) > 0 {
-                    active[slot].get_or_insert(tick);
-                } else if status & 0xF0 == 0x80 || (status & 0xF0 == 0x90 && velocity == Some(0)) {
-                    if let Some(start) = active[slot].take() {
-                        notes.push((start, tick, key & 0x7F));
+                    pending.push((channel, key, tick));
+                } else if status & 0xF0 == 0x80 || status & 0xF0 == 0x90 {
+                    // FIFO: a NoteOff closes the oldest pending same-key note.
+                    if let Some(pos) = pending
+                        .iter()
+                        .position(|&(c, k, _)| c == channel && k == key)
+                    {
+                        let (_, _, start) = pending.remove(pos);
+                        notes.push((start, tick, key));
                     }
                 }
             }
         }
     }
-    // Unclosed notes end at the track's final tick (at least one tick long).
-    for (slot, start) in active.iter().enumerate() {
-        if let Some(start) = *start {
-            notes.push((start, tick, (slot % 128) as u8));
-        }
-    }
-    Ok(())
+    Ok(tick)
 }
 
 /// Convert an absolute tick to seconds through the sorted tempo map.
@@ -369,6 +382,46 @@ mod tests {
         }
         assert_eq!(parsed[0].id, 1);
         assert_eq!(parsed[1].id, 2);
+    }
+
+    #[test]
+    fn pairs_note_off_from_another_format1_track() {
+        // Track 0 holds the NoteOn and ends at tick 0; track 1 holds the matching NoteOff.
+        let on = [0x00, 0x90, 60, 100, 0x00, 0xFF, 0x2F, 0x00];
+        let off = [0x83, 0x60, 0x80, 60, 0, 0x00, 0xFF, 0x2F, 0x00];
+        let parsed = midi_bytes_to_events(&smf(1, 480, &[&on, &off])).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].midi, 60);
+        assert_eq!(parsed[0].start_sec, 0.0);
+        assert!(
+            (parsed[0].end_sec - 0.5).abs() < 1e-9,
+            "expected the tick-480 NoteOff, got end {}",
+            parsed[0].end_sec
+        );
+    }
+
+    #[test]
+    fn pairs_overlapping_same_pitch_notes() {
+        // Same key retriggered before its first NoteOff: 0-200 and 100-300 ticks.
+        let track = [
+            0x00, 0x90, 60, 100, // on @ 0
+            0x64, 0x90, 60, 100, // on @ 100
+            0x64, 0x80, 60, 0, // off @ 200
+            0x64, 0x80, 60, 0, // off @ 300
+            0x00, 0xFF, 0x2F, 0x00,
+        ];
+        let parsed = midi_bytes_to_events(&smf(0, 480, &[&track])).unwrap();
+        assert_eq!(parsed.len(), 2, "both NoteOns must survive");
+        // 120 BPM, 480 PPQN => 960 ticks per second.
+        let ticks = |sec: f64| sec * 960.0;
+        let got: Vec<(f64, f64)> = parsed
+            .iter()
+            .map(|e| (ticks(e.start_sec), ticks(e.end_sec)))
+            .collect();
+        assert!((got[0].0 - 0.0).abs() < 1e-6, "first start {}", got[0].0);
+        assert!((got[0].1 - 200.0).abs() < 1e-6, "first end {}", got[0].1);
+        assert!((got[1].0 - 100.0).abs() < 1e-6, "second start {}", got[1].0);
+        assert!((got[1].1 - 300.0).abs() < 1e-6, "second end {}", got[1].1);
     }
 
     #[test]
