@@ -23,7 +23,7 @@ pub const DROP_OVERLAY: Color32 = Color32::from_rgba_premultiplied(0x0C, 0x1E, 0
 // Layout & geometry constants
 pub const MENU_BAR_HEIGHT: f32 = 24.0;
 pub const RULER_HEIGHT: f32 = 22.0;
-pub const HUD_HEIGHT: f32 = 120.0;
+pub const HUD_HEIGHT: f32 = 60.0;
 pub const GUTTER_WIDTH: f32 = 48.0;
 pub const BLOCK_ROUNDING: u8 = 3;
 pub const BLOCK_HEIGHT_FRAC: f32 = 0.8;
