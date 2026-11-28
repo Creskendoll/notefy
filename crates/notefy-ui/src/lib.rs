@@ -6,6 +6,7 @@ use notefy_dsp::{AccidentalStyle, NoteEvent, NoteInfo, PitchEstimate};
 use std::time::Instant;
 
 pub mod hud;
+pub(crate) mod tab;
 pub mod theme;
 pub mod timeline;
 
@@ -81,6 +82,10 @@ pub struct UiActions {
     pub delete_note_id: Option<u64>,
     /// User clicked the top-bar `Follow Host` toggle; the host flips `sync_transport`.
     pub toggle_follow_host: bool,
+    /// User clicked the top-bar `Tab` toggle; the host flips `show_tab`.
+    pub toggle_tab: bool,
+    /// User clicked tab variation button `i` (0-based).
+    pub select_tab_variant: Option<usize>,
 }
 
 pub(crate) struct NotefyViewState {
@@ -97,6 +102,9 @@ pub(crate) struct NotefyViewState {
     pub(crate) dragging_ruler: bool,
     /// Top-bar Auto-Focus camera toggle (default `true`).
     pub(crate) auto_focus: bool,
+    pub(crate) show_tab: bool,
+    pub(crate) tab_variant: usize,
+    pub(crate) tab_cache: tab::TabCache,
     // Last clicked event id + wall-clock time (200 ms highlight)
     pub(crate) last_clicked: Option<(u64, Instant)>,
     /// Canvas geometry painted last frame (tests can address note blocks precisely).
@@ -110,6 +118,14 @@ pub(crate) struct NotefyViewState {
     pub(crate) last_offscreen_rects: timeline::OffscreenIndicatorRects,
     #[cfg(test)]
     pub(crate) last_scrollbar_rect: egui::Rect,
+    #[cfg(test)]
+    pub(crate) last_tab_rect: egui::Rect,
+    #[cfg(test)]
+    pub(crate) last_tab_variant_rects: Vec<egui::Rect>,
+    #[cfg(test)]
+    pub(crate) last_tab_badge_rects: Vec<(u64, egui::Rect)>,
+    #[cfg(test)]
+    pub(crate) last_tab_omitted_rect: egui::Rect,
 }
 
 impl NotefyViewState {
@@ -123,6 +139,9 @@ impl NotefyViewState {
             follow_live: true,
             dragging_ruler: false,
             auto_focus: true,
+            show_tab: false,
+            tab_variant: 0,
+            tab_cache: tab::TabCache::new(),
             last_clicked: None,
             #[cfg(test)]
             last_canvas_rect: egui::Rect::NOTHING,
@@ -134,6 +153,14 @@ impl NotefyViewState {
             last_offscreen_rects: timeline::OffscreenIndicatorRects::default(),
             #[cfg(test)]
             last_scrollbar_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_tab_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_tab_variant_rects: Vec::new(),
+            #[cfg(test)]
+            last_tab_badge_rects: Vec::new(),
+            #[cfg(test)]
+            last_tab_omitted_rect: egui::Rect::NOTHING,
         }
     }
 }
@@ -146,6 +173,7 @@ struct MenuRects {
     export: egui::Rect,
     copy_midi: egui::Rect,
     auto_focus: egui::Rect,
+    tab: egui::Rect,
     follow_host: egui::Rect,
     clear: egui::Rect,
     accidental: egui::Rect,
@@ -160,6 +188,7 @@ impl MenuRects {
         export: egui::Rect::NOTHING,
         copy_midi: egui::Rect::NOTHING,
         auto_focus: egui::Rect::NOTHING,
+        tab: egui::Rect::NOTHING,
         follow_host: egui::Rect::NOTHING,
         clear: egui::Rect::NOTHING,
         accidental: egui::Rect::NOTHING,
@@ -221,7 +250,37 @@ impl NotefyUi {
             }
 
             let render_now = snapshot.now_sec;
-            timeline::show(ui, snapshot, &mut self.state, render_now, dt, &mut actions);
+            let avail = ui.available_size();
+            let tab_h = if self.state.show_tab {
+                tab::panel_height(avail.y)
+            } else {
+                0.0
+            };
+            let top_left = ui.cursor().min;
+            let timeline_rect = egui::Rect::from_min_size(
+                top_left,
+                egui::vec2(avail.x, (avail.y - tab_h).max(0.0)),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(timeline_rect), |ui| {
+                timeline::show(ui, snapshot, &mut self.state, render_now, dt, &mut actions);
+            });
+            if tab_h > 0.0 {
+                let tab_rect = egui::Rect::from_min_size(
+                    timeline_rect.left_bottom(),
+                    egui::vec2(avail.x, tab_h),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(tab_rect), |ui| {
+                    tab::show(ui, snapshot, &mut self.state, &mut actions);
+                });
+            } else {
+                #[cfg(test)]
+                {
+                    self.state.last_tab_rect = egui::Rect::NOTHING;
+                    self.state.last_tab_variant_rects = Vec::new();
+                    self.state.last_tab_badge_rects = Vec::new();
+                    self.state.last_tab_omitted_rect = egui::Rect::NOTHING;
+                }
+            }
         });
 
         if let Some(file) = ui.ctx().input(|i| i.raw.dropped_files.first().cloned()) {
@@ -242,6 +301,22 @@ impl NotefyUi {
     /// Whether the Auto-Focus camera follows the playhead and new notes.
     pub fn auto_focus(&self) -> bool {
         self.state.auto_focus
+    }
+
+    pub fn set_show_tab(&mut self, show: bool) {
+        self.state.show_tab = show;
+    }
+
+    pub fn show_tab(&self) -> bool {
+        self.state.show_tab
+    }
+
+    pub fn set_tab_variant(&mut self, variant: usize) {
+        self.state.tab_variant = variant.min(notefy_dsp::tab::MAX_TAB_VARIANTS.saturating_sub(1));
+    }
+
+    pub fn tab_variant(&self) -> usize {
+        self.state.tab_variant
     }
 }
 
@@ -325,6 +400,14 @@ fn draw_menu_bar(
                         state.manual_view = false;
                         state.follow_live = true;
                     }
+                }
+
+                let tab_btn = ui
+                    .selectable_label(state.show_tab, "Tab")
+                    .on_hover_text("Show guitar tablature");
+                rects.tab = tab_btn.rect;
+                if tab_btn.clicked() {
+                    actions.toggle_tab = true;
                 }
 
                 let clear = ui
