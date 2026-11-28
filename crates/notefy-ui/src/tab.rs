@@ -171,43 +171,51 @@ pub(crate) fn show(
         },
     );
 
-    // Variant buttons + omitted badge, right-aligned beside the collapsing header.
+    // Variant buttons + omitted badge, right-aligned in the header row (same rect as the
+    // collapsing header). Explicit rects keep every item on one exact centre line.
     if expanded {
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 3.0))),
-            |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if omitted_count > 0 {
-                        let resp = ui
-                            .label(
-                                egui::RichText::new(format!("{omitted_count} omitted"))
-                                    .color(theme::ACTIVE_NOTE)
-                                    .strong(),
-                            )
-                            .on_hover_text(format!(
-                                "{omitted_count} notes not shown: pitch outside the instrument range, more than {string_count} simultaneous notes, or same-string clash"
-                            ));
-                        omitted_rect = resp.rect;
-                    }
-                    for (i, variant) in variants.iter().enumerate().rev() {
-                        let min = variant.notes.iter().map(|n| n.fret).min().unwrap_or(0);
-                        let max = variant.notes.iter().map(|n| n.fret).max().unwrap_or(0);
-                        let tooltip = format!("Frets {min}–{max} · avg {:.1}", variant.mean_fret);
-                        let btn = ui
-                            .add_sized(
-                                egui::vec2(20.0, 18.0),
-                                egui::Button::new(format!("{}", i + 1)).selected(i == effective),
-                            )
-                            .on_hover_text(tooltip);
-                        variant_rects.push(btn.rect);
-                        if btn.clicked() {
-                            actions.select_tab_variant = Some(i);
-                        }
-                    }
-                });
-            },
-        );
-        // Right-to-left layout pushed variant rects in reverse order.
+        let row = header_rect.shrink2(egui::vec2(8.0, 1.0));
+        let mut right = row.right();
+        if omitted_count > 0 {
+            let text = format!("{omitted_count} omitted");
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let galley = ui.fonts(|f| f.layout_no_wrap(text, font, theme::ACTIVE_NOTE));
+            let size = galley.size();
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(right - size.x, row.center().y - size.y / 2.0),
+                size,
+            );
+            ui.painter().galley(rect.min, galley, theme::ACTIVE_NOTE);
+            omitted_rect = rect;
+            ui.interact(
+                rect,
+                egui::Id::new("tab_omitted_badge"),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(format!(
+                "{omitted_count} notes not shown: pitch outside the instrument range, more than {string_count} simultaneous notes, or same-string clash"
+            ));
+            right = rect.left() - 10.0;
+        }
+        for (i, variant) in variants.iter().enumerate().rev() {
+            let min = variant.notes.iter().map(|n| n.fret).min().unwrap_or(0);
+            let max = variant.notes.iter().map(|n| n.fret).max().unwrap_or(0);
+            let tooltip = format!("Frets {min}–{max} · avg {:.1}", variant.mean_fret);
+            let btn = ui
+                .put(
+                    egui::Rect::from_center_size(
+                        egui::pos2(right - 10.0, row.center().y),
+                        egui::vec2(20.0, row.height()),
+                    ),
+                    egui::Button::new(format!("{}", i + 1)).selected(i == effective),
+                )
+                .on_hover_text(tooltip);
+            variant_rects.push(btn.rect);
+            right = btn.rect.left() - 4.0;
+            if btn.clicked() {
+                actions.select_tab_variant = Some(i);
+            }
+        }
         variant_rects.reverse();
     }
     #[cfg(test)]
@@ -311,7 +319,7 @@ pub(crate) fn show(
     }
     #[cfg(not(test))]
     {
-        let _ = variant_rects;
+        let _ = (variant_rects, omitted_rect);
     }
 }
 

@@ -33,7 +33,8 @@ Changes are scoped to `crates/notefy-ui/src/lib.rs`, `crates/notefy-ui/src/tab.r
     `id_salt`, i.e. the exact widget/icon/label style of the Settings panel, plus
     `CursorIcon::PointingHand` on header hover. Header clicks set `actions.toggle_tab`.
   - the `1`/`2`/`3` variant buttons and the omitted-note badge are right-aligned in the same
-    header bar (a `right_to_left` row drawn after the header), shown only while expanded.
+    header bar with explicit rects (no flow layout), so every button shares one exact centre
+    line; the badge is painted after a `10.0` px gap from the right-most button.
   - collapsed: returns right after the header, before `tab_cache.update`, so no solver work,
     no staff, no badges and no variant buttons.
 - `clamped_tab_height(requested, avail_y)`:
@@ -47,6 +48,10 @@ Changes are scoped to `crates/notefy-ui/src/lib.rs`, `crates/notefy-ui/src/tab.r
 ### 5. Panels sit flush
 - `TAB_BOTTOM_MARGIN` is removed: the tab area ends at the bottom of `NotefyUi`'s allocated area,
   directly above the plugin's Settings panel, and `timeline_rect.bottom()` equals `tab_rect.top()`.
+- The reset-to-start button (`|<`) is rendered at the very end of `timeline::show`: its
+  `scope_builder` sits at an out-of-flow rect and egui 0.31 rewinds the layout cursor to that
+  rect, which used to leave a blank strip above the tab panel and place the scrollbar over the
+  canvas. Rendering it last keeps the scrollbar strip flush against the tab panel.
 
 ## Testing Strategy
 - In `crates/notefy-ui/src/tests.rs`:

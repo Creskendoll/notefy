@@ -39,6 +39,10 @@ Hovering any top-bar button (`File`, `Follow Host`, `Auto-Focus`, `Clear`, `#`/`
 - **WHEN** the user clicks the collapsing header while the panel is collapsed
 - **THEN** `UiActions::toggle_tab` SHALL be `true` for exactly that frame and `NotefyUi` SHALL NOT change `show_tab` itself (the host owns it)
 
+#### Scenario: Variant buttons share one line with a gap before the omitted label
+- **WHEN** the panel is expanded and the arrangement has variants (and omitted notes)
+- **THEN** every variant button rect SHALL share the same `top()` and `center().y` on the same centre line as the collapsing header, and the `N omitted` label SHALL keep at least `8.0` px of horizontal space from the right-most variant button
+
 #### Scenario: No Tab button in the top bar
 - **WHEN** the top menu bar is rendered
 - **THEN** it SHALL contain `File`, `Follow Host`, `Auto-Focus`, `Clear`, and `#`/`b` only, with no `Tab` toggle
@@ -59,8 +63,12 @@ When `state.show_tab` is `true` and the panel is taller than its header bar, the
 - **THEN** only the header bar SHALL be shown and the timeline SHALL receive the remaining height
 
 ### Requirement: Panels sit flush with no vertical margin
-The Guitar Tab panel SHALL sit flush against the bottom of `NotefyUi`'s allocated area, directly above the Settings panel, with no vertical margin, in both the collapsed and expanded states.
+The Guitar Tab panel SHALL sit flush against the bottom of `NotefyUi`'s allocated area, directly above the Settings panel, with no vertical margin, in both the collapsed and expanded states. The MIDI timeline's bottom scrollbar strip SHALL end exactly where the Guitar Tab panel starts, leaving no empty strip between the two panels.
 
 #### Scenario: Zero gap below the Guitar Tab panel
 - **WHEN** the panel is collapsed or expanded
 - **THEN** `tab_rect.bottom()` SHALL equal the bottom edge of `NotefyUi`'s allocated area (`0.0` px margin) and `timeline_rect.bottom()` SHALL equal `tab_rect.top()`
+
+#### Scenario: MIDI scrollbar touches the Guitar Tab panel
+- **WHEN** the timeline is rendered above the Guitar Tab panel
+- **THEN** the bottom scrollbar rect SHALL end at `tab_rect.top()` (no blank strip between the MIDI panel and the tab panel)

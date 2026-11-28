@@ -1943,6 +1943,12 @@ fn tab_panel_sits_flush_against_bottom_edge() {
             < 0.5,
         "timeline must end where the tab panel starts"
     );
+    assert!(
+        (ui.state.last_scrollbar_rect.bottom() - collapsed.top()).abs() < 0.5,
+        "MIDI scrollbar must touch the tab panel: scrollbar {:?} vs tab {:?}",
+        ui.state.last_scrollbar_rect,
+        collapsed
+    );
 
     // Expanded: same flush bottom edge, zero-gap above Settings.
     ui.set_show_tab(true);
@@ -1956,6 +1962,12 @@ fn tab_panel_sits_flush_against_bottom_edge() {
     assert!(
         (ui.state.last_canvas_rect.bottom() + theme::SCROLLBAR_HEIGHT - tab_rect.top()).abs() < 0.5,
         "timeline must end where the tab panel starts"
+    );
+    assert!(
+        (ui.state.last_scrollbar_rect.bottom() - tab_rect.top()).abs() < 0.5,
+        "MIDI scrollbar must touch the tab panel: scrollbar {:?} vs tab {:?}",
+        ui.state.last_scrollbar_rect,
+        tab_rect
     );
 }
 
@@ -2191,10 +2203,40 @@ fn tab_omitted_badge_shown_only_when_omitted_nonzero() {
         1,
         "midi 36 is unplayable"
     );
+    let omitted = ui.state.last_tab_omitted_rect;
     assert!(
-        ui.state.last_tab_omitted_rect.width() > 0.0,
-        "omitted badge must render: {:?}",
-        ui.state.last_tab_omitted_rect
+        omitted.width() > 0.0,
+        "omitted badge must render: {omitted:?}"
+    );
+
+    // Variant buttons share one baseline (and the collapsing header's centre line), with a
+    // clear gap before the omitted label.
+    let variants = ui.state.last_tab_variant_rects.clone();
+    assert_eq!(variants.len(), 2, "fixture gives 2 variants");
+    for pair in variants.windows(2) {
+        assert!(
+            (pair[0].center().y - pair[1].center().y).abs() < 1e-3,
+            "variant buttons must share a vertical centre: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+        assert!(
+            (pair[0].top() - pair[1].top()).abs() < 1e-3,
+            "variant buttons must share a top edge: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert!(
+        (variants[0].center().y - ui.state.last_tab_toggle_rect.center().y).abs() < 1e-3,
+        "variant buttons must align with the collapsing header: {:?} vs {:?}",
+        variants[0],
+        ui.state.last_tab_toggle_rect
+    );
+    assert!(
+        omitted.left() - variants.last().expect("variants").right() >= 8.0,
+        "omitted label must keep >= 8 px from the variants: {omitted:?} vs {:?}",
+        variants.last()
     );
 
     let mut ui = tab_ui();
