@@ -613,6 +613,46 @@ fn load_analyzed_clip_clears_previous_notes() {
 }
 
 #[test]
+fn load_midi_events_replaces_board_and_clears_clip() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.load_analyzed_clip(analyzed_a4_clip());
+    assert!(pipe.loaded_clip().is_some());
+    // Stale live frames in the ring are drained by the MIDI load.
+    push_note(&mut prod, 57, 21, 20);
+
+    let ev = |id, midi, start_sec, end_sec| NoteEvent {
+        id,
+        midi,
+        start_sec,
+        end_sec,
+        avg_cents: 0.0,
+        confidence: 1.0,
+        is_active: false,
+    };
+    pipe.load_midi_events(vec![ev(1, 60, 0.0, 0.5), ev(2, 64, 1.0, 2.5)]);
+
+    assert!(pipe.loaded_clip().is_none());
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 2, "{:?}", snap.events);
+    assert_eq!(snap.events[0].midi, 60);
+    assert_eq!(snap.events[1].midi, 64);
+    assert!(snap.events.iter().all(|e| !e.is_active));
+    assert_eq!(snap.now_sec, 2.5);
+
+    // Drained stale frames must not resurrect on the next pump.
+    pipe.pump_at(&shared, Instant::now());
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 2);
+    assert_eq!(snap.now_sec, 2.5);
+
+    pipe.load_midi_events(Vec::new());
+    let snap = pipe.snapshot();
+    assert!(snap.events.is_empty());
+    assert_eq!(snap.now_sec, 0.0);
+    assert!(pipe.loaded_clip().is_none());
+}
+
+#[test]
 fn progressive_clip_load_updates_events_and_ignores_live_frames() {
     let (mut prod, shared, mut pipe) = make_pipeline();
     let t0 = Instant::now();

@@ -30,6 +30,7 @@ type DropQueue = Arc<Mutex<Vec<PathBuf>>>;
 #[derive(Clone, Copy)]
 enum DialogKind {
     OpenAudio,
+    OpenMidi,
     ExportMidi,
 }
 
@@ -65,6 +66,9 @@ fn pick(kind: DialogKind) -> Option<PathBuf> {
         DialogKind::OpenAudio => rfd::FileDialog::new()
             .add_filter("Audio", AUDIO_EXTENSIONS)
             .pick_file(),
+        DialogKind::OpenMidi => rfd::FileDialog::new()
+            .add_filter("MIDI", &["mid", "midi"])
+            .pick_file(),
         DialogKind::ExportMidi => rfd::FileDialog::new()
             .add_filter("MIDI", &["mid"])
             .set_file_name("notefy.mid")
@@ -90,6 +94,31 @@ fn clip_name(path: &Path) -> String {
         || "audio".to_owned(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+fn is_midi_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mid") || ext.eq_ignore_ascii_case("midi"))
+}
+
+/// Parse `bytes` as MIDI and replace the board, cancelling any audio clip job.
+fn load_midi_bytes(state: &EditorUserState, pipeline: &mut UiPipeline, bytes: &[u8]) {
+    match notefy_dsp::midi::midi_bytes_to_events(bytes) {
+        Ok(events) => {
+            *state.clip_job.lock() = None;
+            pipeline.load_midi_events(events);
+        }
+        Err(err) => nih_plug::nih_log!("Notefy: could not load MIDI: {err}"),
+    }
+}
+
+/// Read `path` and load it as MIDI.
+fn load_midi_path(state: &EditorUserState, pipeline: &mut UiPipeline, path: &Path) {
+    match std::fs::read(path) {
+        Ok(bytes) => load_midi_bytes(state, pipeline, &bytes),
+        Err(err) => nih_plug::nih_log!("Notefy: could not read MIDI file: {err}"),
+    }
 }
 
 /// Decode + analyze `source` in the background, replacing (and cancelling) any previous job.
@@ -319,6 +348,7 @@ pub fn create(
                                 noise_gate_db,
                                 ctx,
                             ),
+                            DialogKind::OpenMidi => load_midi_path(state, &mut pipeline, &path),
                             DialogKind::ExportMidi => {
                                 let events = pipeline.snapshot().events.to_vec();
                                 if let Err(err) =
@@ -332,45 +362,70 @@ pub fn create(
 
                     // Multiple dropped files: the last one wins.
                     if let Some(path) = state.drops.lock().drain(..).next_back() {
-                        start_clip_job(
-                            state,
-                            &mut pipeline,
-                            clip_name(&path),
-                            ClipSource::Path(path),
-                            config,
-                            noise_gate_db,
-                            ctx,
-                        );
-                    }
-
-                    if let Some(dropped) = actions.dropped_audio {
-                        match (dropped.path, dropped.bytes) {
-                            (Some(path), _) => start_clip_job(
+                        if is_midi_path(&path) {
+                            load_midi_path(state, &mut pipeline, &path);
+                        } else {
+                            start_clip_job(
                                 state,
                                 &mut pipeline,
-                                dropped.name,
+                                clip_name(&path),
                                 ClipSource::Path(path),
                                 config,
                                 noise_gate_db,
                                 ctx,
-                            ),
-                            (None, Some(bytes)) => start_clip_job(
-                                state,
-                                &mut pipeline,
-                                dropped.name,
-                                ClipSource::Bytes(bytes),
-                                config,
-                                noise_gate_db,
-                                ctx,
-                            ),
-                            (None, None) => {
-                                nih_plug::nih_log!("Notefy: dropped audio has no data")
+                            );
+                        }
+                    }
+
+                    if let Some(dropped) = actions.dropped_audio {
+                        let name_path = PathBuf::from(&dropped.name);
+                        let is_midi = dropped
+                            .path
+                            .as_deref()
+                            .map_or_else(|| is_midi_path(&name_path), is_midi_path);
+                        if is_midi {
+                            match (dropped.path, dropped.bytes) {
+                                (Some(path), _) => load_midi_path(state, &mut pipeline, &path),
+                                (None, Some(bytes)) => {
+                                    load_midi_bytes(state, &mut pipeline, &bytes)
+                                }
+                                (None, None) => {
+                                    nih_plug::nih_log!("Notefy: dropped MIDI has no data")
+                                }
+                            }
+                        } else {
+                            match (dropped.path, dropped.bytes) {
+                                (Some(path), _) => start_clip_job(
+                                    state,
+                                    &mut pipeline,
+                                    dropped.name,
+                                    ClipSource::Path(path),
+                                    config,
+                                    noise_gate_db,
+                                    ctx,
+                                ),
+                                (None, Some(bytes)) => start_clip_job(
+                                    state,
+                                    &mut pipeline,
+                                    dropped.name,
+                                    ClipSource::Bytes(bytes),
+                                    config,
+                                    noise_gate_db,
+                                    ctx,
+                                ),
+                                (None, None) => {
+                                    nih_plug::nih_log!("Notefy: dropped audio has no data")
+                                }
                             }
                         }
                     }
 
                     if actions.open_audio {
                         start_dialog(&state.dialogs, DialogKind::OpenAudio, ctx);
+                    }
+
+                    if actions.open_midi {
+                        start_dialog(&state.dialogs, DialogKind::OpenMidi, ctx);
                     }
 
                     if actions.export_midi {
@@ -391,6 +446,9 @@ pub fn create(
                         );
                     }
                 });
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
         },
     )?;
 
