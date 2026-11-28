@@ -13,7 +13,6 @@ use crate::clip::{AnalyzedClip, LoadedClip};
 pub const RING_CAPACITY: usize = 256;
 /// Default seconds of continuous silence before free-play auto-stops.
 pub const DEFAULT_SILENCE_STOP_SEC: f64 = 3.0;
-const DEFAULT_WINDOW_SEC: f32 = 10.0;
 const STALL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Atomics shared between the audio thread and editor thread (no locks).
@@ -85,7 +84,6 @@ pub struct UiPipeline {
     just_opened: bool,
     last_rx: Instant,
     config: TrackerConfig,
-    window_sec: f32,
     /// Current timeline position; recorded frames are anchored to it.
     playhead_sec: f64,
     /// Playhead when the current recording segment received its first frame.
@@ -128,7 +126,6 @@ impl UiPipeline {
             just_opened: false,
             last_rx: Instant::now(),
             config,
-            window_sec: DEFAULT_WINDOW_SEC,
             playhead_sec: 0.0,
             record_anchor_playhead_sec: 0.0,
             record_anchor_raw_samples: None,
@@ -270,9 +267,7 @@ impl UiPipeline {
             active_notes: &self.active_notes,
             events: self.history.events(),
             now_sec: self.playhead_sec,
-            sample_rate: self.sample_rate,
             accidental_style: self.config.accidental_style,
-            window_sec: self.window_sec,
             follow_host: self.follow_host,
             loading: self.loading.clone(),
         }
@@ -455,18 +450,6 @@ impl UiPipeline {
         self.config = config;
         self.tracker.set_config(config);
         self.active_notes = self.tracker.active_notes();
-    }
-
-    pub fn window_sec(&self) -> f32 {
-        self.window_sec
-    }
-
-    pub fn set_window_sec(&mut self, sec: f32) {
-        self.window_sec = if sec.is_finite() {
-            sec.clamp(2.0, 30.0)
-        } else {
-            DEFAULT_WINDOW_SEC
-        };
     }
 
     pub fn apply_actions(&mut self, actions: UiActions) {
@@ -734,8 +717,8 @@ mod tests {
         shared.bump_epoch();
 
         pipe.pump_at(&shared, t0 + Duration::from_millis(16));
+        assert_eq!(pipe.sample_rate, 96_000.0);
         let snap = pipe.snapshot();
-        assert_eq!(snap.sample_rate, 96_000.0);
         assert!(snap.active_note.is_none());
         assert!(snap.current_pitch.is_none());
         // The active note is closed, the recorded notes and playhead survive.
@@ -1243,26 +1226,6 @@ mod tests {
         assert_eq!(snap.events.len(), 1);
         assert!(snap.events[0].is_active);
         assert_eq!(pipe.config().accidental_style, AccidentalStyle::Flats);
-    }
-
-    #[test]
-    fn window_sec_is_clamped() {
-        let (_prod, _shared, mut pipe) = make_pipeline();
-        assert_eq!(pipe.window_sec(), DEFAULT_WINDOW_SEC);
-
-        pipe.set_window_sec(1.0);
-        assert_eq!(pipe.window_sec(), 2.0);
-        assert_eq!(pipe.snapshot().window_sec, 2.0);
-
-        pipe.set_window_sec(99.0);
-        assert_eq!(pipe.window_sec(), 30.0);
-        assert_eq!(pipe.snapshot().window_sec, 30.0);
-
-        pipe.set_window_sec(12.5);
-        assert_eq!(pipe.snapshot().window_sec, 12.5);
-
-        pipe.set_window_sec(f32::NAN);
-        assert_eq!(pipe.window_sec(), DEFAULT_WINDOW_SEC);
     }
 
     #[test]

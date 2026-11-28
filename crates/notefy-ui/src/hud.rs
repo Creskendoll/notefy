@@ -450,34 +450,24 @@ mod tests {
             active_notes,
             events: &[],
             now_sec: 1.0,
-            sample_rate: 48_000.0,
             accidental_style: AccidentalStyle::Sharps,
-            window_sec: 10.0,
             follow_host: false,
             loading: None,
         }
     }
 
-    /// Render one HUD frame in a headless context and return its rects.
+    /// Render one full UI frame in a headless context and return the HUD rects.
     fn render_frame(
         snapshot: &VisualizerSnapshot<'_>,
         size: egui::Vec2,
         show_confidence_meter: bool,
     ) -> HudButtonRects {
         let ctx = egui::Context::default();
-        let mut rects = None;
-        let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-            ..Default::default()
-        };
-        let _ = ctx.run(raw, |ctx| {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ctx, |ui| {
-                    rects = Some(show_with_rects(ui, snapshot, show_confidence_meter));
-                });
-        });
-        rects.expect("frame ran")
+        let mut ui_state = crate::NotefyUi::new();
+        ui_state.set_show_confidence_meter(show_confidence_meter);
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        let _ = crate::tests::run_frame(&ctx, &mut ui_state, snapshot, screen, vec![]);
+        ui_state.last_hud_rects
     }
 
     fn note(midi: u8, name: &'static str, octave: i8, cents: f32) -> NoteInfo {
