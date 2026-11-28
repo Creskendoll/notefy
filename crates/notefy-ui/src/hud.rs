@@ -7,7 +7,7 @@ use crate::{theme, VisualizerSnapshot};
 
 /// Fixed strip reserved at the top of the HUD center column for chord pills, so the tuning bar
 /// never jumps vertically as the active voice count changes.
-const PILLS_STRIP_HEIGHT: f32 = 22.0;
+const PILLS_STRIP_HEIGHT: f32 = 16.0;
 
 /// Map signed cents in `[-50, +50]` to `[0.0, 1.0]` (clamped; NaN maps to center `0.5`).
 pub(crate) fn cents_to_frac(cents: f32) -> f32 {
@@ -93,7 +93,7 @@ fn show_inner(
     painter.rect_filled(hud_rect, CornerRadius::ZERO, theme::PANEL_BG);
 
     let pad = 12.0;
-    let inner = hud_rect.shrink2(egui::vec2(pad, 8.0));
+    let inner = hud_rect.shrink2(egui::vec2(pad, 4.0));
     if inner.width() <= 0.0 || inner.height() <= 0.0 {
         return zero_rects;
     }
@@ -218,7 +218,7 @@ fn paint_note_readout(painter: &egui::Painter, rect: Rect, snapshot: &Visualizer
         _ => "-- Hz".to_owned(),
     };
 
-    let note_font_size = (rect.height() * 0.56).clamp(28.0, 62.0);
+    let note_font_size = (rect.height() * 0.54).clamp(18.0, 30.0);
     let note_pos = Pos2::new(rect.left(), rect.top() + 2.0);
     painter.text(
         note_pos,
@@ -229,7 +229,7 @@ fn paint_note_readout(painter: &egui::Painter, rect: Rect, snapshot: &Visualizer
     );
 
     let sub_y = (rect.bottom() - 2.0).max(rect.top() + note_font_size);
-    let hz_galley = painter.layout_no_wrap(hz_text, FontId::monospace(13.0), theme::TEXT_MUTED);
+    let hz_galley = painter.layout_no_wrap(hz_text, FontId::monospace(11.0), theme::TEXT_MUTED);
     let hz_w = hz_galley.size().x;
     painter.galley(
         Pos2::new(rect.left(), sub_y - hz_galley.size().y),
@@ -242,7 +242,7 @@ fn paint_note_readout(painter: &egui::Painter, rect: Rect, snapshot: &Visualizer
             Pos2::new(rect.left() + hz_w + 10.0, sub_y),
             Align2::LEFT_BOTTOM,
             cents_text,
-            FontId::monospace(13.0),
+            FontId::monospace(11.0),
             cents_color,
         );
     }
@@ -265,13 +265,13 @@ fn paint_tuning_bar(
 
     // Track, scale labels, then the optional confidence meter are one centered stack, so the
     // meter stays inside the HUD band instead of being pushed past the bottom edge.
-    let bar_h = 18.0_f32.min(rect.height() * 0.32);
-    const LABEL_GAP: f32 = 6.0;
-    const LABEL_H: f32 = 14.0;
-    const CONF_TEXT_H: f32 = 13.0;
-    const CONF_BAR_H: f32 = 6.0;
+    let bar_h = 10.0_f32.min(rect.height() * 0.34);
+    const LABEL_GAP: f32 = 2.0;
+    const LABEL_H: f32 = 10.0;
+    const CONF_GAP: f32 = 2.0;
+    const CONF_BAR_H: f32 = 5.0;
     let stack_h = if show_confidence_meter {
-        bar_h + LABEL_GAP + LABEL_H + CONF_TEXT_H + CONF_BAR_H
+        bar_h + LABEL_GAP + LABEL_H + CONF_GAP + CONF_BAR_H
     } else {
         bar_h
     };
@@ -345,7 +345,7 @@ fn paint_tuning_bar(
     // Scale labels below the track
     let label_y = bar_rect.bottom() + LABEL_GAP;
     if label_y + LABEL_H <= rect.bottom() {
-        let font = FontId::monospace(10.5);
+        let font = FontId::monospace(9.5);
         painter.text(
             Pos2::new(bar_rect.left(), label_y),
             Align2::LEFT_TOP,
@@ -378,29 +378,26 @@ fn paint_tuning_bar(
         Some(p) if p.confidence.is_finite() => p.confidence.clamp(0.0, 1.0),
         _ => 0.0,
     };
-    let meter_top = label_y + LABEL_H;
-    if meter_top + CONF_TEXT_H + CONF_BAR_H > rect.bottom() {
+    let meter_top = label_y + LABEL_H + CONF_GAP;
+    if meter_top + CONF_BAR_H > rect.bottom() {
         // Shrunken HUD: no room for the meter; hide it rather than clip it.
         return Some((bar_rect, None));
     }
-    let font = FontId::monospace(10.0);
-    painter.text(
-        Pos2::new(rect.left(), meter_top),
-        Align2::LEFT_TOP,
-        "CONF",
-        font.clone(),
-        theme::TEXT_MUTED,
-    );
-    painter.text(
-        Pos2::new(rect.right(), meter_top),
-        Align2::RIGHT_TOP,
-        format!("{:.0}%", conf * 100.0),
-        font,
-        theme::TEXT_MUTED,
-    );
+    let confidence_text = format!("CONF {:.0}%", conf * 100.0);
+    let confidence_galley =
+        painter.layout_no_wrap(confidence_text, FontId::monospace(9.5), theme::TEXT_MUTED);
+    let conf_bar_width = (rect.width() - confidence_galley.size().x - 6.0).max(0.0);
+    if conf_bar_width <= 0.0 {
+        return Some((bar_rect, None));
+    }
     let conf_bar = Rect::from_min_size(
-        Pos2::new(rect.left(), meter_top + CONF_TEXT_H),
-        egui::vec2(rect.width(), CONF_BAR_H),
+        Pos2::new(rect.left(), meter_top),
+        egui::vec2(conf_bar_width, CONF_BAR_H),
+    );
+    painter.galley(
+        Pos2::new(rect.right() - confidence_galley.size().x, meter_top - 1.0),
+        confidence_galley,
+        theme::TEXT_MUTED,
     );
     painter.rect_filled(conf_bar, CornerRadius::same(2), theme::BG);
     let conf_fill = Rect::from_min_size(

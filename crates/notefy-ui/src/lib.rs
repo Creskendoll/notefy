@@ -10,6 +10,8 @@ pub(crate) mod tab;
 pub mod theme;
 pub mod timeline;
 
+const COPY_MIDI_TOOLTIP: &str = "Copy notes as Standard MIDI File (in FL Studio: Piano Roll menu -> File -> Paste from MIDI clipboard / Shift+Ctrl+V)";
+
 /// Progress of an audio file being decoded/analyzed in the background.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadingProgress {
@@ -73,6 +75,7 @@ pub struct UiActions {
     /// Copy the board's notes to the clipboard as MIDI (host writes a temp `.mid`).
     pub copy_midi: bool,
     pub open_audio: bool,
+    pub open_midi: bool,
     pub dropped_audio: Option<DroppedAudio>,
     /// Note block clicked on the timeline; the host auditions it.
     pub audition_note: Option<NoteEvent>,
@@ -182,6 +185,7 @@ impl NotefyViewState {
 struct MenuRects {
     file: egui::Rect,
     open: egui::Rect,
+    open_midi: egui::Rect,
     export: egui::Rect,
     copy_midi: egui::Rect,
     auto_focus: egui::Rect,
@@ -196,6 +200,7 @@ impl MenuRects {
     const EMPTY: Self = Self {
         file: egui::Rect::NOTHING,
         open: egui::Rect::NOTHING,
+        open_midi: egui::Rect::NOTHING,
         export: egui::Rect::NOTHING,
         copy_midi: egui::Rect::NOTHING,
         auto_focus: egui::Rect::NOTHING,
@@ -321,6 +326,10 @@ impl NotefyUi {
             actions.dropped_audio = Some(DroppedAudio::from_file(file));
         }
 
+        if let Some(id) = ui.ctx().memory(|m| m.focused()) {
+            ui.ctx().memory_mut(|m| m.surrender_focus(id));
+        }
+
         actions
     }
 
@@ -418,6 +427,13 @@ fn draw_menu_bar(
                         actions.open_audio = true;
                         ui.close_menu();
                     }
+                    let open_midi = ui.button("Open MIDI...");
+                    let open_midi = with_hand_cursor(ui, open_midi);
+                    rects.open_midi = open_midi.rect;
+                    if open_midi.clicked() {
+                        actions.open_midi = true;
+                        ui.close_menu();
+                    }
                     let export = ui.add_enabled(
                         !snapshot.events.is_empty(),
                         egui::Button::new("Export MIDI..."),
@@ -428,10 +444,13 @@ fn draw_menu_bar(
                         actions.export_midi = true;
                         ui.close_menu();
                     }
-                    let copy = ui.add_enabled(
-                        !snapshot.events.is_empty(),
-                        egui::Button::new("Copy MIDI"),
-                    );
+                    let copy = ui
+                        .add_enabled(
+                            !snapshot.events.is_empty(),
+                            egui::Button::new("Copy MIDI"),
+                        )
+                        .on_hover_text(COPY_MIDI_TOOLTIP)
+                        .on_disabled_hover_text(COPY_MIDI_TOOLTIP);
                     let copy = with_hand_cursor(ui, copy);
                     rects.copy_midi = copy.rect;
                     if copy.clicked() {
