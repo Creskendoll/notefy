@@ -1,6 +1,11 @@
 //! Guitar tablature data types and generation entry point.
 
+pub mod library;
 mod solver;
+
+pub use library::{
+    ActiveInstrumentSnapshot, InstrumentAction, InstrumentEntry, InstrumentError, InstrumentLibrary,
+};
 
 pub const MAX_TAB_VARIANTS: usize = 3;
 pub const MAX_CLUSTER_FRETS: u8 = 5;
@@ -10,6 +15,22 @@ pub const OVERLAP_TOLERANCE_SEC: f64 = 0.015;
 pub const MAX_ZONE_CANDIDATES: usize = 12;
 /// Minimum `mean_fret` distance between two returned variants.
 pub const MIN_VARIANT_MEAN_GAP: f32 = 2.0;
+
+pub const MIN_STRINGS: usize = 1;
+pub const MAX_STRINGS: usize = 12;
+pub const MIN_STRING_MIDI: u8 = 21;
+pub const MAX_STRING_MIDI: u8 = 108;
+pub const MIN_MAX_FRET: u8 = 1;
+pub const MAX_MAX_FRET: u8 = 36;
+pub const MAX_INSTRUMENT_NAME_LEN: usize = 64;
+pub const MAX_ENUMERATED_VOICINGS: usize = 2048;
+
+pub const BUILTIN_GUITAR_6_ID: &str = "builtin:guitar-6";
+pub const BUILTIN_GUITAR_7_ID: &str = "builtin:guitar-7";
+pub const BUILTIN_BASS_4_ID: &str = "builtin:bass-4";
+pub const BUILTIN_BASS_5_ID: &str = "builtin:bass-5";
+pub const BUILTIN_UKULELE_4_ID: &str = "builtin:ukulele-4";
+pub const BUILTIN_MANDOLIN_4_ID: &str = "builtin:mandolin-4";
 
 /// Extensible fretted instrument description.
 /// Strings are ordered top-to-bottom in tab display order (index 0 = top staff line).
@@ -40,6 +61,94 @@ impl InstrumentProfile {
             ],
             max_fret: 24,
         }
+    }
+
+    pub fn guitar_7_standard() -> Self {
+        Self {
+            name: "Guitar (7-String Standard)".to_owned(),
+            strings: vec![64, 59, 55, 50, 45, 40, 35],
+            string_labels: ["e", "B", "G", "D", "A", "E", "B"]
+                .iter()
+                .map(|label| (*label).to_owned())
+                .collect(),
+            max_fret: 24,
+        }
+    }
+
+    pub fn bass_4_standard() -> Self {
+        Self {
+            name: "Bass (4-String Standard)".to_owned(),
+            strings: vec![43, 38, 33, 28],
+            string_labels: ["G", "D", "A", "E"]
+                .iter()
+                .map(|label| (*label).to_owned())
+                .collect(),
+            max_fret: 24,
+        }
+    }
+
+    pub fn bass_5_standard() -> Self {
+        Self {
+            name: "Bass (5-String Standard)".to_owned(),
+            strings: vec![43, 38, 33, 28, 23],
+            string_labels: ["G", "D", "A", "E", "B"]
+                .iter()
+                .map(|label| (*label).to_owned())
+                .collect(),
+            max_fret: 24,
+        }
+    }
+
+    pub fn ukulele_4_standard() -> Self {
+        Self {
+            name: "Ukulele (4-String Standard)".to_owned(),
+            strings: vec![69, 64, 60, 67],
+            string_labels: ["A", "E", "C", "G"]
+                .iter()
+                .map(|label| (*label).to_owned())
+                .collect(),
+            max_fret: 18,
+        }
+    }
+
+    pub fn mandolin_4_standard() -> Self {
+        Self {
+            name: "Mandolin (4-Course Standard)".to_owned(),
+            strings: vec![76, 69, 62, 55],
+            string_labels: ["E", "A", "D", "G"]
+                .iter()
+                .map(|label| (*label).to_owned())
+                .collect(),
+            max_fret: 20,
+        }
+    }
+
+    pub fn default_string_label(midi: u8, style: crate::AccidentalStyle) -> String {
+        if midi <= 127 {
+            crate::midi_to_label(midi, style)
+        } else {
+            "?".to_owned()
+        }
+    }
+
+    pub fn from_strings(name: String, strings: Vec<u8>, max_fret: u8) -> Self {
+        let string_labels = strings
+            .iter()
+            .map(|&midi| Self::default_string_label(midi, crate::AccidentalStyle::Sharps))
+            .collect();
+        Self {
+            name,
+            strings,
+            string_labels,
+            max_fret,
+        }
+    }
+
+    pub fn suggested_next_string_midi(strings: &[u8]) -> u8 {
+        strings.last().map_or(40, |&last| {
+            last.saturating_sub(5)
+                .clamp(MIN_STRING_MIDI, MAX_STRING_MIDI)
+        })
     }
 
     /// Inclusive `(min_midi, max_midi)` envelope, or `None` when `strings` is empty.
@@ -139,5 +248,70 @@ mod tests {
         );
         assert!(guitar.positions_for_midi(39).is_empty());
         assert!(guitar.positions_for_midi(89).is_empty());
+    }
+
+    #[test]
+    fn all_builtin_profiles_match_standard_tunings() {
+        let profiles = [
+            (
+                InstrumentProfile::guitar_6_standard(),
+                vec![64, 59, 55, 50, 45, 40],
+                vec!["e", "B", "G", "D", "A", "E"],
+                24,
+            ),
+            (
+                InstrumentProfile::guitar_7_standard(),
+                vec![64, 59, 55, 50, 45, 40, 35],
+                vec!["e", "B", "G", "D", "A", "E", "B"],
+                24,
+            ),
+            (
+                InstrumentProfile::bass_4_standard(),
+                vec![43, 38, 33, 28],
+                vec!["G", "D", "A", "E"],
+                24,
+            ),
+            (
+                InstrumentProfile::bass_5_standard(),
+                vec![43, 38, 33, 28, 23],
+                vec!["G", "D", "A", "E", "B"],
+                24,
+            ),
+            (
+                InstrumentProfile::ukulele_4_standard(),
+                vec![69, 64, 60, 67],
+                vec!["A", "E", "C", "G"],
+                18,
+            ),
+            (
+                InstrumentProfile::mandolin_4_standard(),
+                vec![76, 69, 62, 55],
+                vec!["E", "A", "D", "G"],
+                20,
+            ),
+        ];
+        for (profile, strings, labels, max_fret) in profiles {
+            assert_eq!(profile.strings, strings);
+            assert_eq!(profile.string_labels, labels);
+            assert_eq!(profile.max_fret, max_fret);
+        }
+    }
+
+    #[test]
+    fn custom_string_labels_and_suggestions() {
+        let profile =
+            InstrumentProfile::from_strings("Drop D".to_owned(), vec![64, 59, 55, 50, 45, 38], 24);
+        assert_eq!(profile.string_labels, ["E4", "B3", "G3", "D3", "A2", "D2"]);
+        assert_eq!(
+            InstrumentProfile::default_string_label(30, crate::AccidentalStyle::Flats),
+            "Gb1"
+        );
+        assert_eq!(
+            InstrumentProfile::default_string_label(200, crate::AccidentalStyle::Sharps),
+            "?"
+        );
+        assert_eq!(InstrumentProfile::suggested_next_string_midi(&[]), 40);
+        assert_eq!(InstrumentProfile::suggested_next_string_midi(&[40]), 35);
+        assert_eq!(InstrumentProfile::suggested_next_string_midi(&[21]), 21);
     }
 }

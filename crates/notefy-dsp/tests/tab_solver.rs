@@ -415,3 +415,86 @@ fn ten_thousand_poly_events_solve_under_budget() {
         "10k poly solve took {elapsed:?}, budget {budget_ms} ms"
     );
 }
+
+#[test]
+fn ukulele_reentrant_tuning_places_open_g4_and_omits_bass() {
+    let profile = InstrumentProfile::ukulele_4_standard();
+    let events: Vec<NoteEvent> = [60u8, 64, 67, 69, 40]
+        .iter()
+        .enumerate()
+        .map(|(i, &midi)| event(i as u64 + 1, midi, 0.0, 0.9))
+        .collect();
+    let arrangement = generate_tab_variants(&events, &profile);
+    assert_eq!(arrangement.omitted_count, 1);
+    assert_valid_placement(&arrangement, &profile);
+    let variant = arrangement
+        .variants
+        .first()
+        .expect("ukulele notes should place");
+    assert_eq!(variant.notes.len(), 4);
+    let g4 = variant.notes.iter().find(|note| note.midi == 67).unwrap();
+    assert_eq!((g4.string_idx, g4.fret), (3, 0));
+    assert!(variant.mean_fret <= 3.0);
+}
+
+#[test]
+fn bass_4_string_caps_chord_and_places_low_e1() {
+    let profile = InstrumentProfile::bass_4_standard();
+    let events: Vec<NoteEvent> = [28u8, 33, 38, 43, 47]
+        .iter()
+        .enumerate()
+        .map(|(i, &midi)| event(i as u64 + 1, midi, 0.0, 0.9))
+        .collect();
+    let arrangement = generate_tab_variants(&events, &profile);
+    assert!(arrangement.omitted_count >= 1);
+    assert_valid_placement(&arrangement, &profile);
+    for variant in &arrangement.variants {
+        assert!(variant.notes.len() <= 4);
+        let low_e = variant
+            .notes
+            .iter()
+            .find(|note| note.midi == 28)
+            .expect("low E1 should be retained");
+        assert_eq!((low_e.string_idx, low_e.fret), (3, 0));
+    }
+}
+
+#[test]
+fn guitar_8_string_dense_chord_places_low_fsharp1_within_cap() {
+    let profile = InstrumentProfile::from_strings(
+        "8-String Custom".to_owned(),
+        vec![64, 59, 55, 50, 45, 40, 35, 30],
+        24,
+    );
+    let events: Vec<NoteEvent> = [30u8, 35, 40, 45, 50, 55, 59, 64]
+        .iter()
+        .enumerate()
+        .map(|(i, &midi)| event(i as u64 + 1, midi, 0.0, 0.9))
+        .collect();
+    let started = Instant::now();
+    let arrangement = generate_tab_variants(&events, &profile);
+    assert!(
+        started.elapsed().as_millis() < 50,
+        "dense 8-string chord exceeded 50 ms"
+    );
+    assert_eq!(arrangement.omitted_count, 0);
+    assert_valid_placement(&arrangement, &profile);
+    for variant in &arrangement.variants {
+        assert_eq!(variant.notes.len(), 8);
+        let mut string_indices: Vec<_> = variant.notes.iter().map(|note| note.string_idx).collect();
+        string_indices.sort_unstable();
+        string_indices.dedup();
+        assert_eq!(string_indices.len(), 8);
+        let low_f_sharp = variant
+            .notes
+            .iter()
+            .find(|note| note.midi == 30)
+            .expect("low F#1 should be retained");
+        assert_eq!((low_f_sharp.string_idx, low_f_sharp.fret), (7, 0));
+    }
+    assert_eq!(
+        generate_tab_variants(&events, &profile),
+        arrangement,
+        "bounded enumeration must remain deterministic"
+    );
+}
