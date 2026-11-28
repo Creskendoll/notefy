@@ -1494,3 +1494,577 @@ fn auto_focus_top_bar_button_toggles_and_manual_scroll_disables_it() {
     assert!(!ui.state.manual_view);
     assert!(ui.state.follow_live);
 }
+
+// ---- guitar tab panel (fixture solver; zero dependency on the real solver) ----
+
+fn fixture_solver(
+    events: &[NoteEvent],
+    profile: &notefy_dsp::tab::InstrumentProfile,
+) -> notefy_dsp::tab::TabArrangement {
+    use notefy_dsp::tab::{TabArrangement, TabNote, TabVariant};
+    fn variant(notes: Vec<TabNote>) -> TabVariant {
+        let mut frets: Vec<f32> = notes.iter().map(|n| n.fret as f32).collect();
+        let mean = if frets.is_empty() {
+            0.0
+        } else {
+            frets.iter().sum::<f32>() / frets.len() as f32
+        };
+        frets.sort_by(|a, b| a.total_cmp(b));
+        let median = match frets.len() {
+            0 => 0.0,
+            n if n % 2 == 1 => frets[n / 2],
+            n => (frets[n / 2 - 1] + frets[n / 2]) / 2.0,
+        };
+        TabVariant {
+            notes,
+            mean_fret: mean,
+            median_fret: median,
+        }
+    }
+    let mut omitted = 0;
+    let mut low = Vec::new();
+    let mut high = Vec::new();
+    for ev in events {
+        if !ev.start_sec.is_finite() {
+            continue;
+        }
+        let positions = profile.positions_for_midi(ev.midi);
+        let Some(&(s0, f0)) = positions.first() else {
+            omitted += 1;
+            continue;
+        };
+        low.push(TabNote {
+            event_id: ev.id,
+            midi: ev.midi,
+            string_idx: s0,
+            fret: f0,
+            start_sec: ev.start_sec,
+        });
+        if let Some(&(s1, f1)) = positions.last() {
+            if (s1, f1) != (s0, f0) {
+                high.push(TabNote {
+                    event_id: ev.id,
+                    midi: ev.midi,
+                    string_idx: s1,
+                    fret: f1,
+                    start_sec: ev.start_sec,
+                });
+            }
+        }
+    }
+    let mut variants = Vec::new();
+    if !low.is_empty() {
+        variants.push(variant(low));
+    }
+    if !high.is_empty() {
+        variants.push(variant(high));
+    }
+    variants.sort_by(|a, b| a.mean_fret.total_cmp(&b.mean_fret));
+    TabArrangement {
+        variants,
+        omitted_count: omitted,
+    }
+}
+
+fn tab_ui() -> NotefyUi {
+    let mut ui = NotefyUi::new();
+    ui.state.tab_cache = tab::TabCache::with_solver(fixture_solver);
+    ui.set_show_tab(true);
+    ui
+}
+
+fn pin_view(ui: &mut NotefyUi) {
+    ui.state.auto_focus = false;
+    ui.state.follow_live = false;
+    ui.state.manual_view = true;
+    ui.state.view = (48.0, 72.0);
+    ui.state.view_span_sec = 10.0;
+    ui.state.view_start_sec = 0.0;
+}
+
+fn tab_snapshot(events: &[NoteEvent]) -> VisualizerSnapshot<'_> {
+    VisualizerSnapshot {
+        current_pitch: None,
+        active_note: None,
+        active_notes: &[],
+        events,
+        now_sec: 10.0,
+        accidental_style: AccidentalStyle::Sharps,
+        follow_host: true,
+        loading: None,
+    }
+}
+
+#[test]
+fn tab_panel_hidden_by_default_and_top_bar_button_emits_toggle() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = NotefyUi::new();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let snap = tab_snapshot(&[]);
+    assert!(!ui.show_tab());
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert_eq!(ui.state.last_tab_rect, egui::Rect::NOTHING);
+    let tab_pos = ui.last_menu_rects.tab.center();
+    assert!(
+        ui.last_menu_rects.tab.width() > 0.0,
+        "Tab button must exist"
+    );
+    let act = click_at(&ctx, &mut ui, &snap, rect, tab_pos);
+    assert!(act.toggle_tab);
+    assert!(!ui.show_tab(), "host owns show_tab; click must not flip it");
+    let next = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert!(!next.toggle_tab, "toggle is a one-frame pulse");
+}
+
+#[test]
+fn tab_panel_clamps_height_at_minimum_window_size_480x300() {
+    assert_eq!(tab::panel_height(10.0), 0.0);
+    assert_eq!(tab::panel_height(0.0), 0.0);
+    assert_eq!(tab::panel_height(f32::NAN), 0.0);
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = tab_ui();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 300.0));
+    let snap = tab_snapshot(&[]);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    // Post-HUD height: timeline starts at the ruler top and fills to the screen bottom.
+    let post_hud = rect.height() - ui.state.last_ruler_rect.top();
+    assert!(post_hud > 0.0, "post-HUD {post_hud}");
+    let tab_rect = ui.state.last_tab_rect;
+    assert!(
+        tab_rect.height() > 0.0,
+        "tab panel must render: {tab_rect:?}"
+    );
+    assert!(
+        tab_rect.height() <= post_hud * theme::TAB_MAX_HEIGHT_FRAC + 1.0,
+        "tab {} exceeds 45% of post-HUD {post_hud}",
+        tab_rect.height()
+    );
+    assert!(tab_rect.height() >= theme::TAB_MIN_PANEL_HEIGHT - 1.0);
+    assert!(
+        ui.state.last_canvas_rect.height() > 0.0,
+        "piano roll must keep positive height"
+    );
+}
+
+#[test]
+fn tab_wheel_and_drag_over_panel_do_not_scroll_or_zoom() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = tab_ui();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let events = [NoteEvent {
+        id: 42,
+        midi: 64,
+        start_sec: 2.5,
+        end_sec: 5.0,
+        avg_cents: 0.0,
+        confidence: 0.9,
+        is_active: false,
+    }];
+    let snap = tab_snapshot(&events);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    pin_view(&mut ui);
+    let _ = run_frame_at(&ctx, &mut ui, &snap, rect, vec![], Some(0.1));
+    let tab_center = ui.state.last_tab_rect.center();
+    assert!(ui.state.last_tab_rect.height() > 0.0);
+    let (start, span, follow) = (
+        ui.state.view_start_sec,
+        ui.state.view_span_sec,
+        ui.state.follow_live,
+    );
+
+    // Plain, Ctrl and Shift wheel over the tab panel.
+    for (mods, delta) in [
+        (egui::Modifiers::NONE, egui::vec2(0.0, -3.0)),
+        (egui::Modifiers::CTRL, egui::vec2(0.0, -1.0)),
+        (egui::Modifiers::SHIFT, egui::vec2(-3.0, 0.0)),
+    ] {
+        let act = run_frame_at_mods(
+            &ctx,
+            &mut ui,
+            &snap,
+            rect,
+            vec![
+                egui::Event::PointerMoved(tab_center),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta,
+                    modifiers: mods,
+                },
+            ],
+            Some(0.2),
+            mods,
+        );
+        assert!(act.seek_to_sec.is_none());
+        assert_eq!(
+            ui.state.view_start_sec, start,
+            "wheel over tab must not pan"
+        );
+        assert_eq!(ui.state.view_span_sec, span, "wheel over tab must not zoom");
+        assert_eq!(ui.state.follow_live, follow);
+    }
+
+    // Middle drag over the tab panel.
+    let middle = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Middle,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let end = tab_center + egui::vec2(60.0, 0.0);
+    let _ = run_frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        rect,
+        vec![
+            egui::Event::PointerMoved(tab_center),
+            middle(tab_center, true),
+        ],
+    );
+    let act = run_frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        rect,
+        vec![egui::Event::PointerMoved(end), middle(end, false)],
+    );
+    assert!(act.seek_to_sec.is_none());
+    assert_eq!(ui.state.view_start_sec, start);
+    assert_eq!(ui.state.view_span_sec, span);
+    assert_eq!(ui.state.follow_live, follow);
+}
+
+#[test]
+fn tab_panel_aligns_horizontally_with_timeline_canvas_and_note_x() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = tab_ui();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let events = [NoteEvent {
+        id: 42,
+        midi: 64,
+        start_sec: 2.5,
+        end_sec: 5.0,
+        avg_cents: 0.0,
+        confidence: 0.9,
+        is_active: false,
+    }];
+    let snap = tab_snapshot(&events);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    pin_view(&mut ui);
+    let _ = run_frame_at(&ctx, &mut ui, &snap, rect, vec![], Some(0.1));
+
+    let canvas = ui.state.last_canvas_rect;
+    let tab_rect = ui.state.last_tab_rect;
+    assert!(tab_rect.height() > 0.0);
+    let tab_canvas_left = tab_rect.left() + theme::GUTTER_WIDTH;
+    assert!(
+        (tab_canvas_left - canvas.left()).abs() <= 1.0,
+        "tab canvas left {tab_canvas_left} vs timeline {canvas:?}"
+    );
+    assert!(
+        (tab_rect.right() - canvas.right()).abs() <= 1.0,
+        "tab canvas right {} vs timeline {}",
+        tab_rect.right(),
+        canvas.right()
+    );
+    let badge = ui
+        .state
+        .last_tab_badge_rects
+        .iter()
+        .find(|(id, _)| *id == 42)
+        .map(|(_, r)| *r)
+        .expect("badge for event 42");
+    let expected = timeline::time_to_x(2.5, 10.0, 10.0, canvas);
+    assert!(
+        (badge.center().x - expected).abs() <= 1.0,
+        "badge center {} vs time_to_x {expected}",
+        badge.center().x
+    );
+}
+
+#[test]
+fn tab_variant_selector_emits_select_action_and_clamps_out_of_bounds() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = tab_ui();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let events = [NoteEvent {
+        id: 42,
+        midi: 64,
+        start_sec: 2.5,
+        end_sec: 5.0,
+        avg_cents: 0.0,
+        confidence: 0.9,
+        is_active: false,
+    }];
+    let snap = tab_snapshot(&events);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    pin_view(&mut ui);
+    let _ = run_frame_at(&ctx, &mut ui, &snap, rect, vec![], Some(0.1));
+    assert_eq!(
+        ui.state.last_tab_variant_rects.len(),
+        2,
+        "fixture gives 2 variants"
+    );
+
+    let variant_btn = ui.state.last_tab_variant_rects[1].center();
+    let act = click_at(&ctx, &mut ui, &snap, rect, variant_btn);
+    assert_eq!(act.select_tab_variant, Some(1));
+
+    // set_tab_variant clamps to 0..MAX_TAB_VARIANTS
+    ui.set_tab_variant(99);
+    assert_eq!(ui.tab_variant(), notefy_dsp::tab::MAX_TAB_VARIANTS - 1);
+
+    // Out-of-bounds stored index falls back to variant 0 without mutating state.
+    ui.state.tab_variant = 2;
+    let _ = run_frame_at(&ctx, &mut ui, &snap, rect, vec![], Some(0.2));
+    assert_eq!(ui.tab_variant(), 2, "fallback must not overwrite choice");
+    let badge = ui
+        .state
+        .last_tab_badge_rects
+        .iter()
+        .find(|(id, _)| *id == 42)
+        .map(|(_, r)| *r)
+        .expect("badge for event 42");
+    let tab_rect = ui.state.last_tab_rect;
+    let staff = egui::Rect::from_min_max(
+        egui::Pos2::new(
+            tab_rect.left(),
+            tab_rect.top() + 1.0 + theme::TAB_HEADER_HEIGHT,
+        ),
+        tab_rect.max,
+    );
+    let expected_y = tab::string_y(0, 6, staff);
+    assert!(
+        (badge.center().y - expected_y).abs() <= 1.0,
+        "OOB must render variant 0 (string 0): badge y {} vs {expected_y}",
+        badge.center().y
+    );
+}
+
+#[test]
+fn tab_omitted_badge_shown_only_when_omitted_nonzero() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+    let mut ui = tab_ui();
+    let events = [
+        NoteEvent {
+            id: 1,
+            midi: 36,
+            start_sec: 1.0,
+            end_sec: 2.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: false,
+        },
+        NoteEvent {
+            id: 2,
+            midi: 64,
+            start_sec: 2.5,
+            end_sec: 5.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: false,
+        },
+    ];
+    let snap = tab_snapshot(&events);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert_eq!(
+        ui.state.tab_cache.update(&events).omitted_count,
+        1,
+        "midi 36 is unplayable"
+    );
+    assert!(
+        ui.state.last_tab_omitted_rect.width() > 0.0,
+        "omitted badge must render: {:?}",
+        ui.state.last_tab_omitted_rect
+    );
+
+    let mut ui = tab_ui();
+    let playable = [events[1]];
+    let snap = tab_snapshot(&playable);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert_eq!(ui.state.tab_cache.update(&playable).omitted_count, 0);
+    assert_eq!(ui.state.last_tab_omitted_rect, egui::Rect::NOTHING);
+}
+
+#[test]
+fn tab_empty_and_hostile_10k_events_render_without_panic() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+    let mut ui = tab_ui();
+    let snap = tab_snapshot(&[]);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert!(ui.state.last_tab_rect.height() > 0.0);
+    assert!(ui.state.last_tab_badge_rects.is_empty());
+    assert!(ui.state.last_tab_variant_rects.is_empty());
+
+    let mut huge: Vec<NoteEvent> = Vec::with_capacity(10_000);
+    for i in 0..10_000u64 {
+        let start = if i % 97 == 0 {
+            f64::NAN
+        } else {
+            i as f64 * 0.25
+        };
+        huge.push(NoteEvent {
+            id: i + 1,
+            midi: (40 + (i % 49)) as u8,
+            start_sec: start,
+            end_sec: start + 0.2,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: i == 9_999,
+        });
+    }
+    let snap = tab_snapshot(&huge);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert!(ui.state.last_tab_rect.height() > 0.0);
+    // Off-screen badges are culled; only the visible window is drawn.
+    assert!(ui.state.last_tab_badge_rects.len() <= 100);
+}
+
+#[test]
+fn tab_fret_badge_click_emits_audition_note() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = tab_ui();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let events = [NoteEvent {
+        id: 42,
+        midi: 64,
+        start_sec: 2.5,
+        end_sec: 5.0,
+        avg_cents: 0.0,
+        confidence: 0.9,
+        is_active: false,
+    }];
+    let snap = tab_snapshot(&events);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    pin_view(&mut ui);
+    let _ = run_frame_at(&ctx, &mut ui, &snap, rect, vec![], Some(0.1));
+    let badge = ui
+        .state
+        .last_tab_badge_rects
+        .iter()
+        .find(|(id, _)| *id == 42)
+        .map(|(_, r)| *r)
+        .expect("badge for event 42");
+    let act = click_at(&ctx, &mut ui, &snap, rect, badge.center());
+    assert_eq!(act.audition_note.map(|e| e.id), Some(42));
+    assert!(ui.state.last_clicked.is_some_and(|(id, _)| id == 42));
+    let next = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert!(next.audition_note.is_none(), "one-frame pulse");
+}
+
+#[test]
+fn tab_badge_click_auditions_with_unsorted_event_ids() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = tab_ui();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    // Ids descending: binary search alone would miss event 42.
+    let events = [
+        NoteEvent {
+            id: 42,
+            midi: 64,
+            start_sec: 2.5,
+            end_sec: 5.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: false,
+        },
+        NoteEvent {
+            id: 7,
+            midi: 60,
+            start_sec: 1.0,
+            end_sec: 2.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: false,
+        },
+    ];
+    let snap = tab_snapshot(&events);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    pin_view(&mut ui);
+    let _ = run_frame_at(&ctx, &mut ui, &snap, rect, vec![], Some(0.1));
+    let badge = ui
+        .state
+        .last_tab_badge_rects
+        .iter()
+        .find(|(id, _)| *id == 42)
+        .map(|(_, r)| *r)
+        .expect("badge for event 42");
+    let act = click_at(&ctx, &mut ui, &snap, rect, badge.center());
+    assert_eq!(act.audition_note.map(|e| e.id), Some(42));
+}
+
+#[test]
+fn tab_cache_skips_recompute_when_unchanged_or_live_note_sustains() {
+    let events = [NoteEvent {
+        id: 1,
+        midi: 64,
+        start_sec: 1.0,
+        end_sec: 2.0,
+        avg_cents: 0.0,
+        confidence: 0.9,
+        is_active: false,
+    }];
+    let mut cache = tab::TabCache::with_solver(fixture_solver);
+    let _ = cache.update(&events);
+    assert_eq!(cache.recompute_count(), 1);
+    let _ = cache.update(&events);
+    assert_eq!(cache.recompute_count(), 1, "unchanged events reuse cache");
+
+    // Sustaining live note: end_sec/confidence drift must not recompute.
+    let live = [NoteEvent {
+        is_active: true,
+        end_sec: 10.0,
+        confidence: 0.5,
+        ..events[0]
+    }];
+    let _ = cache.update(&live);
+    assert_eq!(
+        cache.recompute_count(),
+        2,
+        "going live changes fingerprint once"
+    );
+    let live2 = [NoteEvent {
+        end_sec: 11.0,
+        confidence: 0.99,
+        ..live[0]
+    }];
+    let _ = cache.update(&live2);
+    assert_eq!(
+        cache.recompute_count(),
+        2,
+        "sustaining live note must not recompute"
+    );
+
+    // Finished note: end_sec/confidence are fingerprinted again.
+    let done = [NoteEvent {
+        is_active: false,
+        end_sec: 12.0,
+        confidence: 0.8,
+        ..live2[0]
+    }];
+    let _ = cache.update(&done);
+    assert_eq!(cache.recompute_count(), 3);
+
+    // UI level: two frames with identical events reuse the cached arrangement.
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = tab_ui();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let snap = tab_snapshot(&events);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert_eq!(ui.state.tab_cache.recompute_count(), 1);
+}
