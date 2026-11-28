@@ -2,17 +2,17 @@
 
 ## 1. Top Menu Bar Dividers & Hover Cursors (`crates/notefy-ui/src/lib.rs`, `crates/notefy-ui/src/tests.rs`)
 
-- [ ] 1.1 In `draw_menu_bar` (`crates/notefy-ui/src/lib.rs`), add `ui.separator();` between every adjacent top-bar button (`File | Follow Host | Auto-Focus | Tab | Clear | #/b`) and adjust `item_spacing` to `egui::vec2(4.0, 0.0)` so all items fit cleanly at `480.0` px width; add test `tests::menu_bar_has_dividers_between_all_buttons` and verify `cargo test -p notefy-ui menu_bar` passes.
-- [ ] 1.2 Add `with_hand_cursor(ui, resp)` in `crates/notefy-ui/src/lib.rs` and apply it to all top-bar buttons (`File`, `Follow Host`, `Auto-Focus`, `Tab`, `Clear`, `#`/`b`) and `File` submenu items (`Open Audio...`, `Export MIDI...`, `Copy MIDI` only when enabled); add test `tests::hovering_top_bar_buttons_sets_pointing_hand` and verify `cargo test -p notefy-ui hovering_top_bar` passes.
+- [x] 1.1 In `draw_menu_bar` (`crates/notefy-ui/src/lib.rs`), add `ui.separator();` between every adjacent top-bar button (`File | Follow Host | Auto-Focus | Tab | Clear | #/b`) and adjust `item_spacing` to `egui::vec2(4.0, 0.0)` so all items fit cleanly at `480.0` px width; add test `tests::menu_bar_has_dividers_between_all_buttons` and verify `cargo test -p notefy-ui menu_bar` passes.
+- [x] 1.2 Add `with_hand_cursor(ui, resp)` in `crates/notefy-ui/src/lib.rs` and apply it to all top-bar buttons (`File`, `Follow Host`, `Auto-Focus`, `Tab`, `Clear`, `#`/`b`) and `File` submenu items (`Open Audio...`, `Export MIDI...`, `Copy MIDI` only when enabled); add test `tests::hovering_top_bar_buttons_sets_pointing_hand` and verify `cargo test -p notefy-ui hovering_top_bar` passes.
 
 ## 2. Resizable Guitar Tab Panel & Bottom Margin (`crates/notefy-ui/src/theme.rs`, `crates/notefy-ui/src/lib.rs`, `crates/notefy-ui/src/tests.rs`)
 
-- [ ] 2.1 In `crates/notefy-ui/src/theme.rs`, set `TAB_MAX_HEIGHT_FRAC = 0.60` and add `TAB_BOTTOM_MARGIN: f32 = 6.0` and `TAB_SPLITTER_HIT_HEIGHT: f32 = 6.0`; add `tab_height: f32` (default `theme::TAB_PANEL_HEIGHT`) to `NotefyViewState` in `crates/notefy-ui/src/lib.rs`.
-- [ ] 2.2 In `NotefyUi::show` (`crates/notefy-ui/src/lib.rs`), implement `clamped_tab_height(self.state.tab_height, avail.y)`, reserve `theme::TAB_BOTTOM_MARGIN` (`6.0` px) below `tab_rect` when `tab_h > 0.0`, and add the top-border `Sense::drag()` splitter (`Id::new("tab_panel_splitter")`) with `CursorIcon::ResizeVertical` on hover/drag; add tests `tests::tab_panel_splitter_resizes_and_clamps` and `tests::tab_panel_has_bottom_margin_when_shown` and verify `cargo test -p notefy-ui` passes.
+- [x] 2.1 In `crates/notefy-ui/src/theme.rs`, set `TAB_MAX_HEIGHT_FRAC = 0.60` and add `TAB_BOTTOM_MARGIN: f32 = 6.0` and `TAB_SPLITTER_HIT_HEIGHT: f32 = 6.0`; add `tab_height: f32` (default `theme::TAB_PANEL_HEIGHT`) to `NotefyViewState` in `crates/notefy-ui/src/lib.rs`.
+- [x] 2.2 In `NotefyUi::show` (`crates/notefy-ui/src/lib.rs`), implement `clamped_tab_height(self.state.tab_height, avail.y)`, reserve `theme::TAB_BOTTOM_MARGIN` (`6.0` px) below `tab_rect` when `tab_h > 0.0`, and add the top-border `Sense::drag()` splitter (`Id::new("tab_panel_splitter")`) with `CursorIcon::ResizeVertical` on hover/drag; add tests `tests::tab_panel_splitter_resizes_and_clamps` and `tests::tab_panel_has_bottom_margin_when_shown` and verify `cargo test -p notefy-ui` passes.
 
 ## 3. Verification & Manual Validation Checkpoint
 
-- [ ] 3.1 `[AGENT]` Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `scripts/check-isolation.ps1`.
+- [x] 3.1 `[AGENT]` Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `scripts/check-isolation.ps1`.
 - [ ] 3.2 `[USER]` Run `cargo run -p notefy-ui --example preview` (or standalone/FL Studio): verify dividers appear between all top-bar buttons, hovering top-bar buttons/menu items shows a finger cursor, dragging the Guitar Tab top border resizes it, and a 6 px gap separates the Guitar Tab panel from Settings.
 
 ## Definition of Done

@@ -103,6 +103,8 @@ pub(crate) struct NotefyViewState {
     /// Top-bar Auto-Focus camera toggle (default `true`).
     pub(crate) auto_focus: bool,
     pub(crate) show_tab: bool,
+    /// User-dragged Guitar Tab height; clamped on render.
+    pub(crate) tab_height: f32,
     pub(crate) tab_variant: usize,
     pub(crate) tab_cache: tab::TabCache,
     // Last clicked event id + wall-clock time (200 ms highlight)
@@ -140,6 +142,7 @@ impl NotefyViewState {
             dragging_ruler: false,
             auto_focus: true,
             show_tab: false,
+            tab_height: theme::TAB_PANEL_HEIGHT,
             tab_variant: 0,
             tab_cache: tab::TabCache::new(),
             last_clicked: None,
@@ -252,14 +255,19 @@ impl NotefyUi {
             let render_now = snapshot.now_sec;
             let avail = ui.available_size();
             let tab_h = if self.state.show_tab {
-                tab::panel_height(avail.y)
+                clamped_tab_height(self.state.tab_height, avail.y)
+            } else {
+                0.0
+            };
+            let bottom_margin = if tab_h > 0.0 {
+                theme::TAB_BOTTOM_MARGIN
             } else {
                 0.0
             };
             let top_left = ui.cursor().min;
             let timeline_rect = egui::Rect::from_min_size(
                 top_left,
-                egui::vec2(avail.x, (avail.y - tab_h).max(0.0)),
+                egui::vec2(avail.x, (avail.y - tab_h - bottom_margin).max(0.0)),
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(timeline_rect), |ui| {
                 timeline::show(ui, snapshot, &mut self.state, render_now, dt, &mut actions);
@@ -272,6 +280,31 @@ impl NotefyUi {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(tab_rect), |ui| {
                     tab::show(ui, snapshot, &mut self.state, &mut actions);
                 });
+                let margin_rect = egui::Rect::from_min_size(
+                    tab_rect.left_bottom(),
+                    egui::vec2(avail.x, bottom_margin),
+                );
+                ui.painter()
+                    .rect_filled(margin_rect, egui::CornerRadius::ZERO, theme::BG);
+
+                // Splitter on the tab panel's top border; registered last so it owns the
+                // hover and drag under the pointer.
+                let splitter_rect = egui::Rect::from_center_size(
+                    egui::pos2(tab_rect.center().x, tab_rect.top()),
+                    egui::vec2(avail.x, theme::TAB_SPLITTER_HIT_HEIGHT),
+                );
+                let splitter = ui.interact(
+                    splitter_rect,
+                    egui::Id::new("tab_panel_splitter"),
+                    egui::Sense::drag(),
+                );
+                if splitter.hovered() || splitter.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+                if splitter.dragged() {
+                    let requested = tab_h - splitter.drag_delta().y;
+                    self.state.tab_height = clamped_tab_height(requested, avail.y);
+                }
             } else {
                 #[cfg(test)]
                 {
@@ -320,6 +353,33 @@ impl NotefyUi {
     }
 }
 
+/// Pointing-hand cursor on hovered, enabled controls (`File` / top-bar buttons).
+fn with_hand_cursor(ui: &egui::Ui, resp: egui::Response) -> egui::Response {
+    if resp.enabled() && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Effective Guitar Tab height: `requested` clamped to
+/// `[TAB_MIN_PANEL_HEIGHT, (avail_y - TAB_BOTTOM_MARGIN) * TAB_MAX_HEIGHT_FRAC]`, or `0.0` when
+/// there is not enough room to show the panel.
+fn clamped_tab_height(requested: f32, avail_y: f32) -> f32 {
+    if !avail_y.is_finite() {
+        return 0.0;
+    }
+    let max_h = (avail_y - theme::TAB_BOTTOM_MARGIN).max(0.0) * theme::TAB_MAX_HEIGHT_FRAC;
+    if max_h < theme::TAB_MIN_PANEL_HEIGHT {
+        return 0.0;
+    }
+    let requested = if requested.is_finite() {
+        requested
+    } else {
+        theme::TAB_PANEL_HEIGHT
+    };
+    requested.clamp(theme::TAB_MIN_PANEL_HEIGHT, max_h)
+}
+
 /// Slim top menu bar with the `File` submenu (`Open Audio...`, `Export MIDI...`), the
 /// `Follow Host` transport toggle and the `Auto-Focus` camera toggle.
 fn draw_menu_bar(
@@ -346,11 +406,12 @@ fn draw_menu_bar(
         |ui| {
             egui::menu::bar(ui, |ui| {
                 // `menu::bar` zeroes button padding; restore a roomier top-bar look.
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
 
                 let file = ui.menu_button("File", |ui| {
                     let open = ui.button("Open Audio...");
+                    let open = with_hand_cursor(ui, open);
                     rects.open = open.rect;
                     if open.clicked() {
                         actions.open_audio = true;
@@ -360,6 +421,7 @@ fn draw_menu_bar(
                         !snapshot.events.is_empty(),
                         egui::Button::new("Export MIDI..."),
                     );
+                    let export = with_hand_cursor(ui, export);
                     rects.export = export.rect;
                     if export.clicked() {
                         actions.export_midi = true;
@@ -369,19 +431,22 @@ fn draw_menu_bar(
                         !snapshot.events.is_empty(),
                         egui::Button::new("Copy MIDI"),
                     );
+                    let copy = with_hand_cursor(ui, copy);
                     rects.copy_midi = copy.rect;
                     if copy.clicked() {
                         actions.copy_midi = true;
                         ui.close_menu();
                     }
                 });
-                rects.file = file.response.rect;
+                rects.file = with_hand_cursor(ui, file.response).rect;
 
+                ui.separator();
                 let fh = ui
                     .selectable_label(snapshot.follow_host, "Follow Host")
                     .on_hover_text(
                         "Sync recording with DAW transport; when off, auto-records on note input and stops after the configured silence timeout",
                     );
+                let fh = with_hand_cursor(ui, fh);
                 rects.follow_host = fh.rect;
                 if fh.clicked() {
                     actions.toggle_follow_host = true;
@@ -393,6 +458,7 @@ fn draw_menu_bar(
                     .on_hover_text(
                         "Automatically pan and zoom camera to follow the seek bar and new notes",
                     );
+                let auto_focus = with_hand_cursor(ui, auto_focus);
                 rects.auto_focus = auto_focus.rect;
                 if auto_focus.clicked() {
                     state.auto_focus = !state.auto_focus;
@@ -402,22 +468,27 @@ fn draw_menu_bar(
                     }
                 }
 
+                ui.separator();
                 let tab_btn = ui
                     .selectable_label(state.show_tab, "Tab")
                     .on_hover_text("Show guitar tablature");
+                let tab_btn = with_hand_cursor(ui, tab_btn);
                 rects.tab = tab_btn.rect;
                 if tab_btn.clicked() {
                     actions.toggle_tab = true;
                 }
 
+                ui.separator();
                 let clear = ui
                     .button("Clear")
                     .on_hover_text("Erase all detected notes and unload the current clip");
+                let clear = with_hand_cursor(ui, clear);
                 rects.clear = clear.rect;
                 if clear.clicked() {
                     actions.clear_history = true;
                 }
 
+                ui.separator();
                 let acc_label = match snapshot.accidental_style {
                     AccidentalStyle::Sharps => "#",
                     AccidentalStyle::Flats => "b",
@@ -425,6 +496,7 @@ fn draw_menu_bar(
                 let acc = ui
                     .button(egui::RichText::new(acc_label).strong())
                     .on_hover_text("Toggle sharps / flats");
+                let acc = with_hand_cursor(ui, acc);
                 rects.accidental = acc.rect;
                 if acc.clicked() {
                     actions.toggle_accidental_style = true;

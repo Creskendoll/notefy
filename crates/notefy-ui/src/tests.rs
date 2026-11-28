@@ -131,6 +131,33 @@ pub(crate) fn run_frame_with_files(
     actions
 }
 
+/// `pub fn output<R>` is not readable after `run`; take the cursor the backend would see.
+fn hover_cursor(
+    ctx: &egui::Context,
+    ui_state: &mut NotefyUi,
+    snapshot: &VisualizerSnapshot<'_>,
+    screen_rect: egui::Rect,
+    pos: egui::Pos2,
+) -> egui::CursorIcon {
+    let mut cursor = egui::CursorIcon::Default;
+    for events in [vec![egui::Event::PointerMoved(pos)], Vec::new()] {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let _ = ui_state.show(ui, snapshot);
+                });
+        });
+        cursor = out.platform_output.cursor_icon;
+    }
+    cursor
+}
+
 fn base_snapshot(now_sec: f64) -> VisualizerSnapshot<'static> {
     VisualizerSnapshot {
         current_pitch: Some(PitchEstimate {
@@ -636,6 +663,95 @@ fn clear_and_accidental_buttons_live_in_top_bar() {
     assert!(
         rects.accidental.left() >= rects.clear.right(),
         "top buttons must not overlap"
+    );
+}
+
+#[test]
+fn menu_bar_has_dividers_between_all_buttons() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui_state = NotefyUi::new();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 300.0));
+    let snap = base_snapshot(5.0);
+    let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+    let r = ui_state.last_menu_rects;
+    let buttons = [
+        ("File", r.file),
+        ("Follow Host", r.follow_host),
+        ("Auto-Focus", r.auto_focus),
+        ("Tab", r.tab),
+        ("Clear", r.clear),
+        ("#/b", r.accidental),
+    ];
+    let menu_bar = egui::Rect::from_min_size(rect.min, egui::vec2(480.0, theme::MENU_BAR_HEIGHT));
+    for &(name, b) in &buttons {
+        assert!(b.width() > 0.0, "{name} button must be allocated");
+        assert!(
+            menu_bar.contains_rect(b),
+            "{name} {b:?} must sit inside {menu_bar:?}"
+        );
+    }
+    for pair in buttons.windows(2) {
+        let (left, right) = (pair[0], pair[1]);
+        let gap = right.1.left() - left.1.right();
+        assert!(
+            gap > 1.0,
+            "{} and {} need a separator gap: {:?} then {:?}",
+            left.0,
+            right.0,
+            left.1,
+            right.1
+        );
+    }
+}
+
+#[test]
+fn hovering_top_bar_buttons_sets_pointing_hand() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui_state = NotefyUi::new();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let snap = base_snapshot(5.0);
+    let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+    let r = ui_state.last_menu_rects;
+    let buttons = [
+        ("File", r.file),
+        ("Follow Host", r.follow_host),
+        ("Auto-Focus", r.auto_focus),
+        ("Tab", r.tab),
+        ("Clear", r.clear),
+        ("#/b", r.accidental),
+    ];
+    for &(name, b) in &buttons {
+        assert_eq!(
+            hover_cursor(&ctx, &mut ui_state, &snap, rect, b.center()),
+            egui::CursorIcon::PointingHand,
+            "{name} must show a pointing hand on hover"
+        );
+    }
+
+    // Disabled File submenu items must not show the hand cursor.
+    let menu = open_file_menu(&ctx, &mut ui_state, &snap, rect);
+    assert_ne!(
+        hover_cursor(&ctx, &mut ui_state, &snap, rect, menu.export.center()),
+        egui::CursorIcon::PointingHand,
+        "disabled Export MIDI... must not show a hand cursor"
+    );
+
+    // Enabled submenu item does show it.
+    let events = note_events();
+    let with_events = note_snapshot(&events);
+    let menu = open_file_menu(&ctx, &mut ui_state, &with_events, rect);
+    assert_eq!(
+        hover_cursor(
+            &ctx,
+            &mut ui_state,
+            &with_events,
+            rect,
+            menu.copy_midi.center()
+        ),
+        egui::CursorIcon::PointingHand,
+        "enabled Copy MIDI must show a pointing hand"
     );
 }
 
@@ -1619,9 +1735,14 @@ fn tab_panel_hidden_by_default_and_top_bar_button_emits_toggle() {
 
 #[test]
 fn tab_panel_clamps_height_at_minimum_window_size_480x300() {
-    assert_eq!(tab::panel_height(10.0), 0.0);
-    assert_eq!(tab::panel_height(0.0), 0.0);
-    assert_eq!(tab::panel_height(f32::NAN), 0.0);
+    assert_eq!(clamped_tab_height(theme::TAB_PANEL_HEIGHT, 10.0), 0.0);
+    assert_eq!(clamped_tab_height(theme::TAB_PANEL_HEIGHT, 0.0), 0.0);
+    assert_eq!(clamped_tab_height(theme::TAB_PANEL_HEIGHT, f32::NAN), 0.0);
+    assert_eq!(
+        clamped_tab_height(10_000.0, 600.0),
+        (600.0 - theme::TAB_BOTTOM_MARGIN) * theme::TAB_MAX_HEIGHT_FRAC
+    );
+    assert_eq!(clamped_tab_height(1.0, 600.0), theme::TAB_MIN_PANEL_HEIGHT);
     let ctx = egui::Context::default();
     apply_theme(&ctx);
     let mut ui = tab_ui();
@@ -1638,13 +1759,147 @@ fn tab_panel_clamps_height_at_minimum_window_size_480x300() {
     );
     assert!(
         tab_rect.height() <= post_hud * theme::TAB_MAX_HEIGHT_FRAC + 1.0,
-        "tab {} exceeds 45% of post-HUD {post_hud}",
-        tab_rect.height()
+        "tab {} exceeds {:.0}% of post-HUD {post_hud}",
+        tab_rect.height(),
+        theme::TAB_MAX_HEIGHT_FRAC * 100.0
     );
     assert!(tab_rect.height() >= theme::TAB_MIN_PANEL_HEIGHT - 1.0);
     assert!(
         ui.state.last_canvas_rect.height() > 0.0,
         "piano roll must keep positive height"
+    );
+}
+
+#[test]
+fn tab_panel_splitter_resizes_and_clamps() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = tab_ui();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+    let snap = tab_snapshot(&[]);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    let tab_rect = ui.state.last_tab_rect;
+    assert!(
+        tab_rect.height() > 0.0,
+        "tab panel must render: {tab_rect:?}"
+    );
+    assert_eq!(ui.state.tab_height, theme::TAB_PANEL_HEIGHT);
+
+    let splitter = egui::pos2(tab_rect.center().x, tab_rect.top());
+    assert_eq!(
+        hover_cursor(&ctx, &mut ui, &snap, rect, splitter),
+        egui::CursorIcon::ResizeVertical,
+        "splitter hover must show the vertical-resize cursor"
+    );
+
+    let primary = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![primary(splitter, true)]);
+    let up = splitter - egui::vec2(0.0, 40.0);
+    let _ = run_frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        rect,
+        vec![egui::Event::PointerMoved(up)],
+    );
+    let expected = theme::TAB_PANEL_HEIGHT + 40.0;
+    assert!(
+        (ui.state.tab_height - expected).abs() < 1e-3,
+        "drag up must grow the panel: {} vs {expected}",
+        ui.state.tab_height
+    );
+    // The rect uses the height stored on the previous frame.
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert!((ui.state.last_tab_rect.height() - expected).abs() < 1e-3);
+    assert!(
+        (ui.state.last_canvas_rect.bottom() + theme::SCROLLBAR_HEIGHT
+            - ui.state.last_tab_rect.top())
+        .abs()
+            < 1e-3,
+        "timeline must shrink by the same amount"
+    );
+
+    // Drag far down: clamps to the minimum.
+    let down = splitter + egui::vec2(0.0, 10_000.0);
+    let _ = run_frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        rect,
+        vec![egui::Event::PointerMoved(down)],
+    );
+    assert_eq!(ui.state.tab_height, theme::TAB_MIN_PANEL_HEIGHT);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![primary(down, false)]);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+
+    // Drag far up: clamps to the maximum.
+    let splitter = egui::pos2(
+        ui.state.last_tab_rect.center().x,
+        ui.state.last_tab_rect.top(),
+    );
+    let _ = run_frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        rect,
+        vec![egui::Event::PointerMoved(splitter)],
+    );
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![primary(splitter, true)]);
+    let top = splitter - egui::vec2(0.0, 10_000.0);
+    let _ = run_frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        rect,
+        vec![egui::Event::PointerMoved(top)],
+    );
+    let max_h = (rect.height() - theme::TAB_BOTTOM_MARGIN) * theme::TAB_MAX_HEIGHT_FRAC;
+    assert!(
+        ui.state.tab_height > theme::TAB_MIN_PANEL_HEIGHT && ui.state.tab_height <= max_h + 1e-3,
+        "drag up must clamp to [{}, {max_h}]: {}",
+        theme::TAB_MIN_PANEL_HEIGHT,
+        ui.state.tab_height
+    );
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert!((ui.state.last_tab_rect.height() - ui.state.tab_height).abs() < 1e-3);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![primary(top, false)]);
+}
+
+#[test]
+fn tab_panel_has_bottom_margin_when_shown() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = NotefyUi::new();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let snap = tab_snapshot(&[]);
+
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert_eq!(ui.state.last_tab_rect, egui::Rect::NOTHING);
+    assert!(
+        (ui.state.last_canvas_rect.bottom() + theme::SCROLLBAR_HEIGHT - rect.bottom()).abs() < 0.5,
+        "hidden tab: timeline must reach the bottom edge: {:?}",
+        ui.state.last_canvas_rect
+    );
+
+    ui.set_show_tab(true);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    let tab_rect = ui.state.last_tab_rect;
+    assert!(tab_rect.height() > 0.0);
+    assert!(
+        (rect.bottom() - tab_rect.bottom() - theme::TAB_BOTTOM_MARGIN).abs() < 0.5,
+        "tab bottom {} must leave {} px above {}",
+        tab_rect.bottom(),
+        theme::TAB_BOTTOM_MARGIN,
+        rect.bottom()
+    );
+    assert!(
+        (ui.state.last_canvas_rect.bottom() + theme::SCROLLBAR_HEIGHT - tab_rect.top()).abs() < 0.5,
+        "timeline must end where the tab panel starts"
     );
 }
 

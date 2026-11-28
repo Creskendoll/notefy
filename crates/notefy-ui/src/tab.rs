@@ -81,18 +81,6 @@ fn fingerprint(events: &[NoteEvent], profile: &InstrumentProfile) -> u64 {
     h
 }
 
-pub(crate) fn panel_height(avail_h: f32) -> f32 {
-    if !avail_h.is_finite() || avail_h <= 0.0 {
-        return 0.0;
-    }
-    let h = theme::TAB_PANEL_HEIGHT.min(avail_h * theme::TAB_MAX_HEIGHT_FRAC);
-    if h < theme::TAB_MIN_PANEL_HEIGHT {
-        0.0
-    } else {
-        h
-    }
-}
-
 pub(crate) fn string_y(string_idx: usize, string_count: usize, staff_rect: Rect) -> f32 {
     if string_count == 0 || !staff_rect.height().is_finite() {
         return staff_rect.top();
