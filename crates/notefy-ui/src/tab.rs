@@ -3,10 +3,14 @@
 use std::time::Instant;
 
 use egui::{Align2, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind};
-use notefy_dsp::tab::{generate_tab_variants, InstrumentProfile, TabArrangement, TabNote};
+use notefy_dsp::tab::{
+    generate_tab_variants, InstrumentEntry, InstrumentProfile, TabArrangement, TabNote,
+};
 use notefy_dsp::{midi_to_label, NoteEvent};
 
 use crate::{theme, timeline, NotefyViewState, UiActions, VisualizerSnapshot};
+
+pub(crate) mod editor;
 
 pub(crate) type SolverFn = fn(&[NoteEvent], &InstrumentProfile) -> TabArrangement;
 
@@ -38,6 +42,12 @@ impl TabCache {
         &self.profile
     }
 
+    pub(crate) fn set_profile(&mut self, profile: InstrumentProfile) {
+        if self.profile != profile {
+            self.profile = profile;
+        }
+    }
+
     pub(crate) fn update(&mut self, events: &[NoteEvent]) -> &TabArrangement {
         let fp = fingerprint(events, &self.profile);
         if self.fingerprint != Some(fp) {
@@ -64,6 +74,7 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
 fn fingerprint(events: &[NoteEvent], profile: &InstrumentProfile) -> u64 {
     let mut h: u64 = 14695981039346656037;
     fnv(&mut h, &(events.len() as u64).to_le_bytes());
+    fnv(&mut h, &(profile.strings.len() as u64).to_le_bytes());
     for &s in &profile.strings {
         fnv(&mut h, &s.to_le_bytes());
     }
@@ -86,6 +97,18 @@ pub(crate) fn string_y(string_idx: usize, string_count: usize, staff_rect: Rect)
         return staff_rect.top();
     }
     staff_rect.top() + (string_idx as f32 + 0.5) * staff_rect.height() / string_count as f32
+}
+
+fn select_instrument(
+    entry: &InstrumentEntry,
+    state: &mut NotefyViewState,
+    actions: &mut UiActions,
+) {
+    state.active_instrument_id.clone_from(&entry.id);
+    state.tab_cache.set_profile(entry.profile.clone());
+    actions.instrument_action = Some(crate::InstrumentAction::Select {
+        id: entry.id.clone(),
+    });
 }
 
 fn find_event(events: &[NoteEvent], id: u64) -> Option<&NoteEvent> {
@@ -153,28 +176,18 @@ pub(crate) fn show(
 
     // Collapsed = header bar only; the arrow emits `toggle_tab` (host flips `show_tab`).
     let expanded = panel.height() > theme::TAB_HEADER_HEIGHT + 2.0;
-    if expanded {
-        state.tab_cache.update(snapshot.events);
-    }
-    let arrangement = &state.tab_cache.arrangement;
-    let variants = &arrangement.variants;
-    let tab_variant = state.tab_variant;
-    let effective = if tab_variant < variants.len() {
-        tab_variant
-    } else {
-        0
-    };
-    let profile = &state.tab_cache.profile;
-    let omitted_count = arrangement.omitted_count;
-    let string_count = profile.strings.len();
-
     let mut variant_rects = Vec::new();
     let mut omitted_rect = Rect::NOTHING;
     let mut toggle_rect = Rect::NOTHING;
 
     // Header: the same `CollapsingHeader` widget/style as the Settings panel.
+    let row = header_rect.shrink2(egui::vec2(8.0, 1.0));
+    let heading_width = 112.0_f32.min(row.width());
     ui.scope_builder(
-        egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 1.0))),
+        egui::UiBuilder::new().max_rect(Rect::from_min_size(
+            row.min,
+            egui::vec2(heading_width, row.height()),
+        )),
         |ui| {
             let header = egui::CollapsingHeader::new("Guitar Tab")
                 .id_salt("notefy_guitar_tab")
@@ -190,10 +203,98 @@ pub(crate) fn show(
         },
     );
 
+    if expanded {
+        let controls_rect = Rect::from_min_max(
+            Pos2::new(row.left() + heading_width, row.top()),
+            Pos2::new(
+                (row.left() + heading_width + 202.0).min(row.right()),
+                row.bottom(),
+            ),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(controls_rect), |ui| {
+            ui.horizontal_centered(|ui| {
+                let active_entry = state
+                    .instrument_entries
+                    .iter()
+                    .find(|entry| entry.id == state.active_instrument_id);
+                let is_dirty = active_entry.is_some_and(|entry| {
+                    entry.profile.strings != state.tab_cache.profile.strings
+                        || entry.profile.max_fret != state.tab_cache.profile.max_fret
+                });
+                let active_name = active_entry.map_or_else(
+                    || state.tab_cache.profile.name.as_str(),
+                    |entry| entry.profile.name.as_str(),
+                );
+                let selected_text = if is_dirty {
+                    format!("{active_name} *")
+                } else {
+                    active_name.to_owned()
+                };
+                egui::ComboBox::from_id_salt("tab_instrument_selector")
+                    .width(155.0)
+                    .selected_text(selected_text)
+                    .show_ui(ui, |ui| {
+                        let entries = state.instrument_entries.clone();
+                        let builtin_count = state
+                            .instrument_entries
+                            .iter()
+                            .take_while(|entry| entry.is_builtin)
+                            .count();
+                        for (index, entry) in entries.iter().enumerate() {
+                            if index == builtin_count && entries.len() > builtin_count {
+                                ui.separator();
+                            }
+                            if ui
+                                .selectable_label(
+                                    entry.id == state.active_instrument_id,
+                                    &entry.profile.name,
+                                )
+                                .clicked()
+                            {
+                                select_instrument(entry, state, actions);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                if ui
+                    .add_sized(
+                        egui::vec2(38.0, ui.available_height()),
+                        egui::SelectableLabel::new(state.instrument_editor_open, "Tune"),
+                    )
+                    .clicked()
+                {
+                    state.instrument_editor_open = !state.instrument_editor_open;
+                }
+            });
+        });
+    }
+
+    #[cfg(test)]
+    {
+        state.last_tab_toggle_rect = toggle_rect;
+    }
+    if !expanded {
+        return;
+    }
+
+    if state.instrument_editor_open {
+        editor::show(ui.ctx(), header_rect, snapshot, state, actions);
+    }
+    state.tab_cache.update(snapshot.events);
+    let arrangement = &state.tab_cache.arrangement;
+    let variants = &arrangement.variants;
+    let effective = if state.tab_variant < variants.len() {
+        state.tab_variant
+    } else {
+        0
+    };
+    let profile = &state.tab_cache.profile;
+    let omitted_count = arrangement.omitted_count;
+    let string_count = profile.strings.len();
+
     // Variant buttons + omitted badge, right-aligned in the header row (same rect as the
     // collapsing header). Explicit rects keep every item on one exact centre line.
     if expanded {
-        let row = header_rect.shrink2(egui::vec2(8.0, 1.0));
         let mut right = row.right();
         if omitted_count > 0 {
             let text = format!("{omitted_count} omitted");
@@ -240,14 +341,6 @@ pub(crate) fn show(
         }
         variant_rects.reverse();
     }
-    #[cfg(test)]
-    {
-        state.last_tab_toggle_rect = toggle_rect;
-    }
-    if !expanded {
-        return;
-    }
-
     let staff_rect = Rect::from_min_max(Pos2::new(panel.left(), header_rect.bottom()), panel.max);
     let gutter_rect = Rect::from_min_size(
         staff_rect.min,

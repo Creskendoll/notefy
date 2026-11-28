@@ -18,10 +18,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
+use notefy_dsp::tab::{InstrumentLibrary, InstrumentProfile};
 use notefy_dsp::{
     midi_octave, midi_to_hz, midi_to_name, AccidentalStyle, NoteEvent, NoteInfo, PitchEstimate,
 };
-use notefy_ui::{NotefyUi, VisualizerSnapshot};
+use notefy_ui::{InstrumentAction, NotefyUi, VisualizerSnapshot};
 
 const LOOP_SEC: f64 = 16.0;
 const SAMPLE_RATE: f32 = 48_000.0;
@@ -220,6 +221,8 @@ const POLY_PARTS: [(u8, f64, f64, f32); 6] = [
 
 struct PreviewApp {
     ui: NotefyUi,
+    instruments: InstrumentLibrary,
+    working_profile: InstrumentProfile,
     started_at: Instant,
     /// Added to wall-clock elapsed time so the seek bar can jump playback.
     time_offset: f64,
@@ -245,6 +248,8 @@ struct PreviewApp {
 impl PreviewApp {
     fn new(screenshot: Option<PathBuf>, poly: bool, tab: bool) -> Self {
         let now = Instant::now();
+        let instruments = InstrumentLibrary::new();
+        let working_profile = instruments.active_entry().profile;
         let mut hostile_events = Vec::with_capacity(100_000);
         for i in 0..100_000u64 {
             let start = if i == 50_000 {
@@ -279,6 +284,8 @@ impl PreviewApp {
                 ui.set_show_tab(tab);
                 ui
             },
+            instruments,
+            working_profile,
             started_at: now,
             time_offset: 0.0,
             events: Vec::with_capacity(MAX_HISTORY),
@@ -297,6 +304,57 @@ impl PreviewApp {
             fps_frames: 0,
             screenshot,
             screenshot_requested: false,
+        }
+    }
+
+    fn apply_instrument_action(&mut self, action: InstrumentAction) {
+        match action {
+            InstrumentAction::Select { id } => {
+                if let Ok(entry) = self.instruments.select(&id) {
+                    self.working_profile = entry.profile;
+                }
+            }
+            InstrumentAction::SaveAsNew {
+                name,
+                strings,
+                max_fret,
+            } => {
+                if let Ok(entry) = self.instruments.save_new(&name, strings, max_fret) {
+                    self.working_profile = entry.profile;
+                }
+            }
+            InstrumentAction::UpdateCustom {
+                id,
+                strings,
+                max_fret,
+            } => {
+                if let Ok(entry) = self.instruments.update_custom(&id, strings, max_fret) {
+                    self.working_profile = entry.profile;
+                }
+            }
+            InstrumentAction::RenameCustom { id, new_name } => {
+                if let Ok(entry) = self.instruments.rename_custom(&id, &new_name) {
+                    if self.instruments.active_id() == id {
+                        self.working_profile = InstrumentProfile::from_strings(
+                            entry.profile.name,
+                            self.working_profile.strings.clone(),
+                            self.working_profile.max_fret,
+                        );
+                    }
+                }
+            }
+            InstrumentAction::DeleteCustom { id } => {
+                if self.instruments.delete_custom(&id).is_ok() {
+                    self.working_profile = self.instruments.active_entry().profile;
+                }
+            }
+            InstrumentAction::EditWorking { strings, max_fret } => {
+                self.working_profile = InstrumentProfile::from_strings(
+                    self.working_profile.name.clone(),
+                    strings,
+                    max_fret,
+                );
+            }
         }
     }
 
@@ -544,6 +602,11 @@ impl eframe::App for PreviewApp {
         }
 
         let mut actions = notefy_ui::UiActions::default();
+        self.ui.set_instrument_state(
+            self.instruments.all_entries(),
+            self.instruments.active_id().to_owned(),
+            self.working_profile.clone(),
+        );
         self.ui.set_show_tab(self.show_tab);
         self.ui.set_tab_variant(self.tab_variant);
         egui::CentralPanel::default()
@@ -606,6 +669,9 @@ impl eframe::App for PreviewApp {
         }
         if let Some(idx) = actions.select_tab_variant {
             self.tab_variant = idx;
+        }
+        if let Some(action) = actions.instrument_action {
+            self.apply_instrument_action(action);
         }
 
         if let Some(path) = self.screenshot.clone() {
