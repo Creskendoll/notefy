@@ -3,6 +3,7 @@
 //! Iterative spectral salience over a precomputed 10-cent grid plus octave-safe
 //! harmonic subtraction. Every buffer is allocated once in `MultiF0Workspace::new`.
 
+use crate::pitch::ring_window;
 use crate::types::{PitchVoice, MAX_VOICES};
 use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
@@ -20,10 +21,11 @@ const KERNEL: [f32; 5] = [0.25, 0.75, 1.0, 0.75, 0.25];
 const OCTAVE_STEPS: usize = 120;
 const DUPLICATE_CENTS: f32 = 35.0;
 
-pub struct MultiF0Workspace {
+pub(crate) struct MultiF0Workspace {
     win_len: usize,
     r2c: Arc<dyn RealToComplex<f32>>,
     hann: Vec<f32>,
+    harmonic_w: [f32; NUM_HARMONICS],
     time_buf: Vec<f32>,
     spec_buf: Vec<Complex<f32>>,
     r2c_scratch: Vec<Complex<f32>>,
@@ -35,7 +37,7 @@ pub struct MultiF0Workspace {
 
 impl MultiF0Workspace {
     /// Allocates all buffers/plans; never call on the audio thread.
-    pub fn new(planner: &mut RealFftPlanner<f32>, win_len: usize, _sample_rate: f32) -> Self {
+    pub fn new(planner: &mut RealFftPlanner<f32>, win_len: usize) -> Self {
         let r2c = planner.plan_fft_forward(win_len);
         let spec_len = win_len / 2 + 1;
 
@@ -67,6 +69,7 @@ impl MultiF0Workspace {
             salience: vec![0.0; n_cands],
             cand_freqs,
             hann,
+            harmonic_w: std::array::from_fn(|i| 1.0 / ((i + 1) as f32).powf(0.75)),
             r2c,
         }
     }
@@ -90,17 +93,10 @@ impl MultiF0Workspace {
             return 0;
         }
 
-        let ring_len = ring.len();
         let win_len = self.win_len;
-        let start = (write_pos + ring_len - win_len) % ring_len;
-        let first = (ring_len - start).min(win_len);
-        for (i, &s) in ring[start..start + first].iter().enumerate() {
-            self.time_buf[i] = s * self.hann[i];
-        }
-        if first < win_len {
-            for (i, &s) in ring[..win_len - first].iter().enumerate() {
-                self.time_buf[first + i] = s * self.hann[first + i];
-            }
+        let (first, second) = ring_window(ring, write_pos, win_len);
+        for (i, (&s, h)) in first.iter().chain(second).zip(&self.hann).enumerate() {
+            self.time_buf[i] = s * h;
         }
 
         if self
@@ -120,8 +116,7 @@ impl MultiF0Workspace {
         self.residual.copy_from_slice(&self.mag);
 
         let spec_len = self.mag.len();
-        let win_len_f = win_len as f64;
-        let sr = sample_rate as f64;
+        let bin_scale = win_len as f64 / sample_rate as f64;
         let mut voice_count = 0usize;
         let mut initial_best = 0.0f32;
 
@@ -139,12 +134,12 @@ impl MultiF0Workspace {
             for (i, &f0) in self.cand_freqs.iter().enumerate() {
                 let mut sal = 0.0f32;
                 for h in 1..=NUM_HARMONICS {
-                    let b = f0 as f64 * h as f64 * win_len_f / sr;
+                    let b = f0 as f64 * h as f64 * bin_scale;
                     if b >= (spec_len - 1) as f64 {
                         break;
                     }
                     let (_, m) = local_peak(&self.residual, b);
-                    sal += m * (1.0 / (h as f32).powf(0.75));
+                    sal += m * self.harmonic_w[h - 1];
                 }
                 self.salience[i] = sal;
                 if sal > best_salience {
@@ -170,14 +165,10 @@ impl MultiF0Workspace {
                 let sub_i = best_i - OCTAVE_STEPS;
                 let sub_sal = self.salience[sub_i];
                 if sub_sal >= 0.85 * best_salience {
-                    let (_, sub_f1) = local_peak(
-                        &self.residual,
-                        self.cand_freqs[sub_i] as f64 * win_len_f / sr,
-                    );
-                    let (_, best_f1) = local_peak(
-                        &self.residual,
-                        self.cand_freqs[best_i] as f64 * win_len_f / sr,
-                    );
+                    let (_, sub_f1) =
+                        local_peak(&self.residual, self.cand_freqs[sub_i] as f64 * bin_scale);
+                    let (_, best_f1) =
+                        local_peak(&self.residual, self.cand_freqs[best_i] as f64 * bin_scale);
                     if sub_f1 >= 0.35 * best_f1 {
                         best_i = sub_i;
                     }
@@ -199,9 +190,9 @@ impl MultiF0Workspace {
             }
 
             // Octave-safe subtraction always runs, even if this pitch is later skipped.
-            let (_, f1_mag) = local_peak(&self.residual, best_f0 as f64 * win_len_f / sr);
+            let (_, f1_mag) = local_peak(&self.residual, best_f0 as f64 * bin_scale);
             for h in 1..=MAX_SUBTRACT_HARMONICS {
-                let b = best_f0 as f64 * h as f64 * win_len_f / sr;
+                let b = best_f0 as f64 * h as f64 * bin_scale;
                 if b >= (spec_len - 1) as f64 {
                     break;
                 }
@@ -257,4 +248,20 @@ fn local_peak(residual: &[f32], bin: f64) -> (usize, f32) {
         }
     }
     (peak_bin, peak_mag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harmonic_weights_match_formula() {
+        let mut planner = RealFftPlanner::new();
+        let ws = MultiF0Workspace::new(&mut planner, 2048);
+        assert_eq!(ws.harmonic_w.len(), NUM_HARMONICS);
+        for (i, &w) in ws.harmonic_w.iter().enumerate() {
+            let h = i + 1;
+            assert_eq!(w, 1.0 / (h as f32).powf(0.75));
+        }
+    }
 }

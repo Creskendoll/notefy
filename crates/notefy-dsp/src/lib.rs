@@ -11,6 +11,4 @@ pub mod note;
 pub mod pitch;
 pub mod tracker;
 
-extern crate realfft as _;
-
 pub use types::*;

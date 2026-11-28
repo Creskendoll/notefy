@@ -1,5 +1,8 @@
 //! End-to-end DSP pipeline test: synthetic melody → `PitchDetector` → `NoteTracker` → `NoteHistory`.
 
+mod common;
+
+use common::chord;
 use notefy_dsp::history::NoteHistory;
 use notefy_dsp::midi_to_hz;
 use notefy_dsp::pitch::PitchDetector;
@@ -150,16 +153,20 @@ const POLY_SR: f32 = 48_000.0;
 const POLY_HOP: u64 = 256;
 
 fn poly_frame(ts: u64, midis: &[u8]) -> PitchFrame {
+    poly_frame_with(ts, &midis.iter().map(|&m| (m, 0.9)).collect::<Vec<_>>())
+}
+
+fn poly_frame_with(ts: u64, voices: &[(u8, f32)]) -> PitchFrame {
     let mut frame = PitchFrame {
         timestamp_samples: ts,
         rms_db: -20.0,
-        voice_count: midis.len() as u8,
+        voice_count: voices.len() as u8,
         ..PitchFrame::default()
     };
-    for (i, &midi) in midis.iter().enumerate() {
+    for (i, &(midi, confidence)) in voices.iter().enumerate() {
         frame.voices[i] = PitchVoice {
             frequency_hz: midi_to_hz(midi as f32, 440.0),
-            confidence: 0.9,
+            confidence,
         };
     }
     frame
@@ -257,4 +264,97 @@ fn poly_tracker_shrinking_max_voices_closes_excess() {
     let evs = history.events();
     assert_eq!(evs.iter().filter(|e| e.is_active).count(), 1);
     assert_eq!(evs.iter().filter(|e| !e.is_active).count(), 2);
+}
+
+#[test]
+fn poly_tracker_duplicate_midi_keeps_higher_confidence() {
+    let cfg = TrackerConfig {
+        min_note_duration_ms: 0.0,
+        max_voices: 2,
+        ..TrackerConfig::default()
+    };
+    let mut tracker = NoteTracker::new(POLY_SR, cfg);
+    let mut history = NoteHistory::new(512, 60.0);
+
+    tracker.process_frame(&poly_frame_with(0, &[(60, 0.7), (60, 0.95)]), &mut history);
+
+    let evs = history.events();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].midi, 60);
+    assert!(
+        (evs[0].confidence - 0.95).abs() < 1e-6,
+        "got confidence {}",
+        evs[0].confidence
+    );
+}
+
+#[test]
+fn poly_tracker_evicts_least_confident_voice() {
+    let mut tracker = NoteTracker::new(POLY_SR, poly_config(3));
+    let mut history = NoteHistory::new(512, 60.0);
+
+    let voices = [(60, 0.6), (64, 0.95), (67, 0.8)];
+    let mut ts = 0u64;
+    for _ in 0..19 {
+        tracker.process_frame(&poly_frame_with(ts, &voices), &mut history);
+        ts += POLY_HOP;
+    }
+    assert_eq!(active_midis(&tracker), vec![60, 64, 67]);
+
+    tracker.set_config(poly_config(2));
+    tracker.process_frame(&poly_frame(ts, &[]), &mut history);
+
+    assert_eq!(active_midis(&tracker), vec![64, 67]);
+    let evs = history.events();
+    let c4 = evs.iter().find(|e| e.midi == 60).unwrap();
+    assert!(!c4.is_active, "least confident voice must be closed");
+    assert!(evs.iter().filter(|e| e.is_active).count() == 2);
+}
+
+#[test]
+fn poly_tracker_nan_confidence_and_zero_min_duration_do_not_panic() {
+    let cfg = TrackerConfig {
+        min_note_duration_ms: 0.0,
+        max_voices: 2,
+        ..TrackerConfig::default()
+    };
+    let mut tracker = NoteTracker::new(POLY_SR, cfg);
+    let mut history = NoteHistory::new(512, 60.0);
+
+    tracker.process_frame(
+        &poly_frame_with(0, &[(60, f32::NAN), (64, 0.9)]),
+        &mut history,
+    );
+    tracker.process_frame(
+        &poly_frame_with(POLY_HOP, &[(60, f32::NAN), (64, 0.9)]),
+        &mut history,
+    );
+
+    assert_eq!(active_midis(&tracker), vec![64]);
+}
+
+#[test]
+fn poly_audio_triad_end_to_end() {
+    let audio = chord(&[261.63, 329.63, 392.00], 1.0, POLY_SR);
+    let mut detector = PitchDetector::new();
+    detector.prepare(POLY_SR);
+    detector.set_max_voices(4);
+    let cfg = TrackerConfig {
+        min_confidence: 0.5,
+        max_voices: 4,
+        ..TrackerConfig::default()
+    };
+    let mut tracker = NoteTracker::new(POLY_SR, cfg);
+    let mut history = NoteHistory::new(512, 60.0);
+
+    for chunk in audio.chunks(256) {
+        detector.push_samples_poly(chunk, |frame| {
+            tracker.process_frame(&frame, &mut history);
+        });
+    }
+    tracker.finish(&mut history);
+
+    let mut midis: Vec<u8> = history.events().iter().map(|e| e.midi).collect();
+    midis.sort_unstable();
+    assert_eq!(midis, vec![60, 64, 67]);
 }

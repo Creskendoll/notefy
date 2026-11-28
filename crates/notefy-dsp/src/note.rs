@@ -14,12 +14,6 @@ pub(crate) fn hz_to_midi_f64(freq_hz: f32, a4_hz: f32) -> Option<f64> {
     midi.is_finite().then_some(midi)
 }
 
-/// Returns `f32::NAN` only for non-finite or non-positive inputs; callers use
-/// [`freq_to_note`].
-pub fn hz_to_midi(freq_hz: f32, a4_hz: f32) -> f32 {
-    hz_to_midi_f64(freq_hz, a4_hz).map_or(f32::NAN, |m| m as f32)
-}
-
 /// Quantize `freq_hz` to the nearest MIDI note (`0..=127`) and cents in `[-50.0, +50.0]`.
 ///
 /// Ties halfway between semitones round away from zero (`f64::round`).
@@ -54,7 +48,7 @@ mod tests {
         assert_eq!(info.octave, 4);
         assert!(info.cents.abs() < 1e-6);
         assert_eq!(midi_to_label(info.midi, AccidentalStyle::Sharps), "A4");
-        assert!((hz_to_midi(440.0, 440.0) - 69.0).abs() < 1e-6);
+        assert!((hz_to_midi_f64(440.0, 440.0).unwrap() - 69.0).abs() < 1e-6);
     }
 
     #[test]
@@ -156,12 +150,11 @@ mod tests {
                 freq_to_note(440.0, bad_a4, AccidentalStyle::Sharps).is_none(),
                 "expected None for a4 {bad_a4}"
             );
-            assert!(hz_to_midi(440.0, bad_a4).is_nan());
+            assert!(hz_to_midi_f64(440.0, bad_a4).is_none());
         }
-        assert!(hz_to_midi(0.0, 440.0).is_nan());
-        assert!(hz_to_midi(-10.0, 440.0).is_nan());
-        assert!(hz_to_midi(f32::NAN, 440.0).is_nan());
-        assert!(hz_to_midi(f32::INFINITY, 440.0).is_nan());
+        for bad_freq in [0.0, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(hz_to_midi_f64(bad_freq, 440.0).is_none());
+        }
     }
 
     #[test]

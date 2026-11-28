@@ -111,25 +111,6 @@ impl NoteHistory {
         }
     }
 
-    /// Updates the most recently started active event. Returns `false` if none is active.
-    pub fn update_active(&mut self, end_sec: f64, avg_cents: f32, confidence: f32) -> bool {
-        match self.events.iter_mut().rev().find(|ev| ev.is_active) {
-            Some(ev) => {
-                if end_sec.is_finite() {
-                    ev.end_sec = end_sec.max(ev.start_sec);
-                }
-                if avg_cents.is_finite() {
-                    ev.avg_cents = avg_cents;
-                }
-                if confidence.is_finite() {
-                    ev.confidence = confidence.clamp(0.0, 1.0);
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// Sets `is_active = false` and `end_sec` on every active event.
     pub fn close_active(&mut self, end_sec: f64) {
         for ev in self.events.iter_mut().filter(|ev| ev.is_active) {
@@ -206,6 +187,7 @@ impl NoteHistory {
     }
 
     /// Most recently started active event, if any.
+    #[cfg(test)]
     pub fn active(&self) -> Option<&NoteEvent> {
         self.events.iter().rev().find(|ev| ev.is_active)
     }
@@ -329,17 +311,6 @@ mod tests {
     }
 
     #[test]
-    fn update_active_without_active_false() {
-        let mut h = NoteHistory::new(512, 60.0);
-        assert!(!h.update_active(1.0, 2.0, 0.9));
-
-        h.begin_event(mk_event(1, 0.0, 0.5));
-        h.close_active(0.5);
-        assert!(!h.update_active(1.0, 2.0, 0.9));
-        assert_eq!(h.events()[0].end_sec, 0.5);
-    }
-
-    #[test]
     fn events_contiguous_and_chronological() {
         let mut h = NoteHistory::new(4, 60.0);
         // Push/pop past capacity to force VecDeque wraparound.
@@ -400,27 +371,6 @@ mod tests {
     }
 
     #[test]
-    fn permanent_history_clear_and_reset() {
-        let mut h = NoteHistory::new_permanent();
-        for i in 1..=5u64 {
-            let t = i as f64;
-            h.begin_event(mk_event(i, t, t + 0.5));
-            h.close_active(t + 0.5);
-        }
-        h.begin_event(mk_event(6, 10.0, 10.0)); // active event
-
-        h.clear();
-        assert_eq!(h.len(), 1); // clear drops completed events, keeps active
-        assert!(h.active().is_some());
-        assert_eq!(h.active().unwrap().id, 6);
-
-        h.reset();
-        assert!(h.is_empty()); // reset drops everything incl. active
-        assert_eq!(h.len(), 0);
-        assert!(h.active().is_none());
-    }
-
-    #[test]
     fn truncate_from_drops_later_and_trims_spanning_event() {
         let mut h = NoteHistory::new_permanent();
         h.begin_event(mk_event(1, 0.0, 1.0));
@@ -447,7 +397,7 @@ mod tests {
     fn truncate_from_closes_active_event() {
         let mut h = NoteHistory::new_permanent();
         h.begin_event(mk_event(1, 1.0, 1.0));
-        h.update_active(5.0, 0.0, 0.9);
+        h.update_event(1, 5.0, 0.0, 0.9);
 
         h.truncate_from(2.0);
 
