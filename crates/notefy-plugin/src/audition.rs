@@ -247,4 +247,51 @@ mod tests {
             "expected ~{expected} upward crossings, got {crossings}"
         );
     }
+
+    #[test]
+    fn audition_pump_streams_across_frames_under_ring_backpressure() {
+        let (mut tx, mut rx) = rtrb::RingBuffer::new(1_000);
+        let mut player = AuditionPlayer::new();
+        player.trigger(note(0.0, 0.5), None, SR, 440.0);
+        let total = player.pending.len();
+        let mut received = Vec::with_capacity(total);
+
+        // Each pump only fills the small ring; the rest must continue after draining.
+        while player.is_playing() {
+            player.pump(&mut tx);
+            while let Ok(sample) = rx.pop() {
+                received.push(sample);
+            }
+        }
+        while let Ok(sample) = rx.pop() {
+            received.push(sample);
+        }
+
+        assert_eq!(received.len(), total);
+        assert!(received
+            .iter()
+            .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    }
+
+    #[test]
+    fn audition_sanitizes_nan_and_out_of_range_note_bounds() {
+        let mut player = AuditionPlayer::new();
+
+        // Non-finite bounds fall back to the minimum reference-tone length.
+        player.trigger(note(f64::NAN, f64::NAN), None, SR, 440.0);
+        assert_near_count(
+            player.pending.len(),
+            (MIN_TONE_SEC * f64::from(SR)) as usize,
+        );
+        assert!(player.pending.iter().all(|s| s.is_finite()));
+
+        // Negative start clamps to 0; an end past the clip clamps to its last sample.
+        let clip = make_clip(SR, 48_000);
+        player.trigger(note(-1.0, 1.5), Some(&clip), SR, 440.0);
+        assert_near_count(player.pending.len(), 72_000);
+        assert!(player
+            .pending
+            .iter()
+            .all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
 }

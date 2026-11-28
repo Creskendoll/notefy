@@ -1,0 +1,778 @@
+use super::*;
+use notefy_dsp::{midi_to_hz, AccidentalStyle, NoteEvent};
+
+const SR: f32 = 48_000.0;
+const HOP: u64 = 256;
+
+fn voiced(midi: u8, frame_idx: u64) -> PitchFrame {
+    PitchFrame::from_mono(PitchEstimate {
+        frequency_hz: midi_to_hz(midi as f32, 440.0),
+        confidence: 0.95,
+        rms_db: -18.0,
+        is_voiced: true,
+        timestamp_samples: frame_idx * HOP,
+    })
+}
+
+fn unvoiced(frame_idx: u64) -> PitchFrame {
+    PitchFrame::from_mono(PitchEstimate {
+        frequency_hz: 0.0,
+        confidence: 0.0,
+        rms_db: -120.0,
+        is_voiced: false,
+        timestamp_samples: frame_idx * HOP,
+    })
+}
+
+fn chord(midis: &[u8], frame_idx: u64) -> PitchFrame {
+    let mut frame = PitchFrame {
+        rms_db: -18.0,
+        timestamp_samples: frame_idx * HOP,
+        ..PitchFrame::default()
+    };
+    for (voice, &midi) in frame.voices.iter_mut().zip(midis) {
+        *voice = notefy_dsp::PitchVoice {
+            frequency_hz: midi_to_hz(midi as f32, 440.0),
+            confidence: 0.95,
+        };
+        frame.voice_count += 1;
+    }
+    frame
+}
+
+fn make_pipeline() -> (rtrb::Producer<PitchFrame>, AudioShared, UiPipeline) {
+    let (prod, cons) = rtrb::RingBuffer::new(RING_CAPACITY);
+    let shared = AudioShared::new(SR);
+    let pipe = UiPipeline::new(cons, &shared);
+    (prod, shared, pipe)
+}
+
+fn push_note(prod: &mut rtrb::Producer<PitchFrame>, midi: u8, start_frame: u64, count: u64) {
+    for i in 0..count {
+        prod.push(voiced(midi, start_frame + i)).unwrap();
+    }
+}
+
+/// Push in ring-sized chunks so long free-play takes fit through the ring.
+fn pump_frames(
+    pipe: &mut UiPipeline,
+    prod: &mut rtrb::Producer<PitchFrame>,
+    shared: &AudioShared,
+    frames: Vec<PitchFrame>,
+) {
+    for chunk in frames.chunks(RING_CAPACITY / 2) {
+        for frame in chunk {
+            prod.push(*frame).unwrap();
+        }
+        pipe.pump_at(shared, Instant::now());
+    }
+}
+
+fn frames_of(midi: Option<u8>, start_frame: u64, count: u64) -> Vec<PitchFrame> {
+    (0..count)
+        .map(|i| match midi {
+            Some(midi) => voiced(midi, start_frame + i),
+            None => unvoiced(start_frame + i),
+        })
+        .collect()
+}
+
+fn frame_count(sec: f64) -> u64 {
+    (sec * SR as f64 / HOP as f64).round() as u64
+}
+
+#[test]
+fn free_play_silence_does_not_advance_playhead() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.set_follow_host(false);
+    assert!(!pipe.follow_host());
+    assert_eq!(pipe.silence_stop_sec(), DEFAULT_SILENCE_STOP_SEC);
+
+    let frames = frames_of(None, 0, frame_count(10.0));
+    pump_frames(&mut pipe, &mut prod, &shared, frames);
+
+    let snap = pipe.snapshot();
+    assert_eq!(snap.now_sec, 0.0, "idle silence must not move the playhead");
+    assert!(snap.events.is_empty());
+}
+
+#[test]
+fn free_play_auto_starts_on_note_and_auto_stops_after_silence_trimming_tail() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.set_follow_host(false);
+
+    let lead = frame_count(1.0);
+    let note = frame_count(0.5);
+    let mut frames = frames_of(None, 0, lead);
+    frames.extend(frames_of(Some(69), lead, note));
+    frames.extend(frames_of(None, lead + note, frame_count(3.2)));
+    pump_frames(&mut pipe, &mut prod, &shared, frames);
+
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 1);
+    let a4 = snap.events[0];
+    assert_eq!(a4.midi, 69);
+    assert!(a4.start_sec < 0.1, "A4 started at {}", a4.start_sec);
+    assert!(
+        (0.4..=0.6).contains(&a4.end_sec),
+        "A4 ended at {}",
+        a4.end_sec
+    );
+    assert!(!a4.is_active);
+    assert!(
+        (snap.now_sec - a4.end_sec).abs() <= 0.1,
+        "playhead {} not trimmed to note end {}",
+        snap.now_sec,
+        a4.end_sec
+    );
+}
+
+#[test]
+fn free_play_silence_stop_is_configurable() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.set_follow_host(false);
+
+    let note = frame_count(0.5);
+    let mut frames = frames_of(Some(69), 0, note);
+    frames.extend(frames_of(None, note, frame_count(1.2)));
+    pump_frames(&mut pipe, &mut prod, &shared, frames);
+    assert!(
+        pipe.snapshot().now_sec > 1.0,
+        "1.2 s silence is under the 3 s default"
+    );
+
+    // A 1 s threshold stops the same take; the playhead trims back to the note end.
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.set_follow_host(false);
+    pipe.set_silence_stop_sec(1.0);
+    let mut frames = frames_of(Some(69), 0, note);
+    frames.extend(frames_of(None, note, frame_count(1.2)));
+    pump_frames(&mut pipe, &mut prod, &shared, frames);
+
+    let snap = pipe.snapshot();
+    let a4 = snap.events[0];
+    assert!((snap.now_sec - a4.end_sec).abs() <= 0.1);
+}
+
+#[test]
+fn free_play_short_silence_under_limit_keeps_recording() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.set_follow_host(false);
+
+    let note = frame_count(0.5);
+    let mut frames = frames_of(Some(69), 0, note);
+    frames.extend(frames_of(None, note, frame_count(2.0)));
+    let c5_start = note + frame_count(2.0);
+    frames.extend(frames_of(Some(72), c5_start, note));
+    pump_frames(&mut pipe, &mut prod, &shared, frames);
+
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 2, "recording must bridge a short gap");
+    let c5 = snap.events[1];
+    assert_eq!(c5.midi, 72);
+    assert!(
+        (2.3..=2.7).contains(&c5.start_sec),
+        "C5 started at {}",
+        c5.start_sec
+    );
+}
+
+#[test]
+fn free_play_next_note_after_auto_stop_appends_at_last_note_end() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.set_follow_host(false);
+
+    let note = frame_count(0.5);
+    let mut frames = frames_of(Some(69), 0, note);
+    frames.extend(frames_of(None, note, frame_count(3.2)));
+    let idle_start = note + frame_count(3.2);
+    frames.extend(frames_of(None, idle_start, frame_count(3.0)));
+    let c5_start = idle_start + frame_count(3.0);
+    frames.extend(frames_of(Some(72), c5_start, note));
+    pump_frames(&mut pipe, &mut prod, &shared, frames);
+
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 2);
+    let (a4, c5) = (snap.events[0], snap.events[1]);
+    assert_eq!(a4.midi, 69);
+    assert_eq!(c5.midi, 72);
+    assert!(
+        (c5.start_sec - a4.end_sec).abs() <= 0.15,
+        "C5 start {} must append at A4 end {}",
+        c5.start_sec,
+        a4.end_sec
+    );
+}
+
+#[test]
+fn epoch_change_clears_state_and_updates_sample_rate() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let t0 = Instant::now();
+
+    // Feed 20 frames (~107 ms) of A4 -> active note in history.
+    push_note(&mut prod, 69, 1, 20);
+    pipe.pump_at(&shared, t0);
+    assert!(pipe.snapshot().active_note.is_some());
+    assert_eq!(pipe.snapshot().events.len(), 1);
+    let playhead = pipe.snapshot().now_sec;
+
+    // Simulate host re-init at 96 kHz + epoch bump, with a leftover stale frame in the ring.
+    prod.push(voiced(69, 21)).unwrap();
+    shared.set_sample_rate(96_000.0);
+    shared.bump_epoch();
+
+    pipe.pump_at(&shared, t0 + Duration::from_millis(16));
+    assert_eq!(pipe.sample_rate, 96_000.0);
+    let snap = pipe.snapshot();
+    assert!(snap.active_note.is_none());
+    assert!(snap.current_pitch.is_none());
+    // The active note is closed, the recorded notes and playhead survive.
+    assert_eq!(snap.events.len(), 1);
+    assert!(!snap.events[0].is_active);
+    assert_eq!(snap.now_sec, playhead);
+
+    // New epoch frames (timestamps restart at 0) continue from the playhead.
+    for i in 1..=30 {
+        prod.push(PitchFrame::from_mono(PitchEstimate {
+            frequency_hz: 440.0,
+            confidence: 0.95,
+            rms_db: -18.0,
+            is_voiced: true,
+            timestamp_samples: i * 512,
+        }))
+        .unwrap();
+    }
+    pipe.pump_at(&shared, t0 + Duration::from_millis(32));
+    let snap = pipe.snapshot();
+    assert_eq!(snap.active_note.map(|n| n.midi), Some(69));
+    assert_eq!(snap.events.len(), 2);
+    assert!(snap.events[1].start_sec >= playhead);
+    assert!(snap.now_sec > playhead);
+}
+
+#[test]
+fn mute_reset_and_reopen_preserve_recorded_notes() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let t0 = Instant::now();
+
+    push_note(&mut prod, 60, 1, 20);
+    pipe.pump_at(&shared, t0);
+    assert_eq!(pipe.snapshot().events.len(), 1);
+    let playhead = pipe.snapshot().now_sec;
+
+    // Editor closes and reopens (`build` calls `mark_opened`), with stale items queued.
+    push_note(&mut prod, 64, 21, 15);
+    pipe.mark_opened();
+    pipe.pump_at(&shared, t0 + Duration::from_millis(50));
+
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 1, "reopen must not wipe recorded notes");
+    assert_eq!(snap.events[0].midi, 60);
+    assert!(snap.active_note.is_none());
+    assert!(snap.current_pitch.is_none());
+    assert_eq!(snap.now_sec, playhead);
+
+    // Playback after reopening records from the playhead, not the stale frames.
+    push_note(&mut prod, 64, 100, 20);
+    pipe.pump_at(&shared, t0 + Duration::from_millis(66));
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 2);
+    assert_eq!(snap.events[1].midi, 64);
+    assert!(snap.events[1].start_sec >= playhead);
+}
+
+#[test]
+fn recording_starts_at_zero_even_after_idle_or_reset() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let t0 = Instant::now();
+
+    // Detector timestamps already advanced 5 s into silence before playback starts.
+    let idle_frames = (SR as u64 * 5) / HOP;
+    push_note(&mut prod, 69, idle_frames, 20);
+    pipe.pump_at(&shared, t0);
+
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 1);
+    assert!(
+        snap.events[0].start_sec < 0.15,
+        "note started at {}",
+        snap.events[0].start_sec
+    );
+    assert!(snap.now_sec > 0.0 && snap.now_sec < 1.0);
+
+    // Clear + reset to 0 s, then playback after an epoch bump starts at 0 s again.
+    pipe.apply_actions(UiActions {
+        clear_history: true,
+        ..Default::default()
+    });
+    shared.bump_epoch();
+    pipe.pump_at(&shared, t0 + Duration::from_millis(10));
+    push_note(&mut prod, 69, 21, 20);
+    pipe.pump_at(&shared, t0 + Duration::from_millis(16));
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 1);
+    assert!(
+        snap.events[0].start_sec < 0.15,
+        "post-reset note started at {}",
+        snap.events[0].start_sec
+    );
+}
+
+fn recorded_notes_pipe() -> (rtrb::Producer<PitchFrame>, AudioShared, UiPipeline) {
+    let (prod, shared, mut pipe) = make_pipeline();
+
+    // C4 [0.0, 2.0], E4 [3.0, 5.0] as if recorded earlier; playhead at 5.0.
+    for ev in [
+        NoteEvent {
+            id: 1,
+            midi: 60,
+            start_sec: 0.0,
+            end_sec: 2.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: true,
+        },
+        NoteEvent {
+            id: 2,
+            midi: 64,
+            start_sec: 3.0,
+            end_sec: 5.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: true,
+        },
+    ] {
+        pipe.history.begin_event(ev);
+        let end = ev.end_sec;
+        pipe.history.close_active(end);
+    }
+    pipe.playhead_sec = 5.0;
+    (prod, shared, pipe)
+}
+
+#[test]
+fn seek_to_moves_playhead_without_erasing_until_playback() {
+    let (_prod, _shared, mut pipe) = recorded_notes_pipe();
+
+    pipe.seek_to(1.5);
+
+    let snap = pipe.snapshot();
+    assert_eq!(snap.now_sec, 1.5);
+    assert_eq!(snap.events.len(), 2, "seek alone must not erase notes");
+    assert_eq!(snap.events[0].midi, 60);
+    assert_eq!(snap.events[1].midi, 64);
+}
+
+#[test]
+fn seek_to_and_record_punches_in_at_target_time() {
+    let (mut prod, shared, mut pipe) = recorded_notes_pipe();
+    let t0 = Instant::now();
+    pipe.seek_to(1.5);
+
+    push_note(&mut prod, 69, 1000, 20);
+    pipe.pump_at(&shared, t0);
+
+    let snap = pipe.snapshot();
+    assert_eq!(
+        snap.events.len(),
+        2,
+        "C4 remains trimmed, E4 is gone, A4 added"
+    );
+    assert_eq!(snap.events[0].midi, 60);
+    assert!((snap.events[0].end_sec - 1.5).abs() < 1e-9);
+    assert_eq!(snap.events[1].midi, 69);
+    assert!((snap.events[1].start_sec - 1.5).abs() < 0.05);
+    assert!(snap.now_sec > 1.5);
+}
+
+#[test]
+fn pipeline_retains_notes_past_60_seconds() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let t0 = Instant::now();
+
+    // C4 at 0 s, silence gap, E4 at ~180 s (three times the old 60 s pruning age).
+    push_note(&mut prod, 60, 1, 20);
+    for i in 21..=40 {
+        prod.push(unvoiced(i)).unwrap();
+    }
+    let far_frame = (SR as u64 * 180) / HOP;
+    push_note(&mut prod, 64, far_frame, 20);
+
+    pipe.pump_at(&shared, t0);
+
+    let snap = pipe.snapshot();
+    assert!(snap.now_sec > 60.0, "expected playhead past 60 s");
+    assert_eq!(snap.events.len(), 2);
+    assert_eq!(snap.events[0].midi, 60, "oldest note must be retained");
+    assert_eq!(snap.events[1].midi, 64);
+}
+
+#[test]
+fn host_playing_defaults_true_and_roundtrips() {
+    let shared = AudioShared::new(SR);
+    assert!(shared.host_playing());
+    shared.set_host_playing(false);
+    assert!(!shared.host_playing());
+}
+
+#[test]
+fn stall_closes_active_note_after_250ms() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let t0 = Instant::now();
+
+    push_note(&mut prod, 69, 1, 20);
+    pipe.pump_at(&shared, t0);
+    let expected_now = pipe.snapshot().now_sec;
+    assert!(pipe.snapshot().active_note.is_some());
+
+    // Before 250 ms: still active.
+    pipe.pump_at(&shared, t0 + Duration::from_millis(200));
+    assert!(pipe.snapshot().active_note.is_some());
+    assert!(pipe.snapshot().events[0].is_active);
+
+    // Past 250 ms without frames: note closes, HUD clears, playhead preserves audio time.
+    pipe.pump_at(&shared, t0 + Duration::from_millis(260));
+    let snap = pipe.snapshot();
+    assert!(snap.active_note.is_none());
+    assert!(snap.current_pitch.is_none());
+    assert_eq!(snap.events.len(), 1);
+    assert!(!snap.events[0].is_active);
+    assert_eq!(snap.now_sec, expected_now);
+}
+
+#[test]
+fn full_ring_drops_and_counts() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let extra = 50usize;
+    for i in 0..(RING_CAPACITY + extra) {
+        if prod.push(voiced(69, (i + 1) as u64)).is_err() {
+            shared.record_drop();
+        }
+    }
+    assert_eq!(shared.dropped_frames(), extra as u32);
+
+    // Consumer receives the oldest RING_CAPACITY frames (1..=256).
+    let mut count = 0usize;
+    let mut last_ts = 0u64;
+    while let Ok(frame) = pipe.consumer.pop() {
+        count += 1;
+        assert_eq!(frame.timestamp_samples, count as u64 * HOP);
+        last_ts = frame.timestamp_samples;
+    }
+    assert_eq!(count, RING_CAPACITY);
+    assert_eq!(last_ts, RING_CAPACITY as u64 * HOP);
+}
+
+#[test]
+fn clear_history_resets_board_and_playhead() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let t0 = Instant::now();
+
+    // Note 1 (C4), silence gap (> 60 ms = 15 hops), Note 2 (E4, still active).
+    push_note(&mut prod, 60, 1, 20);
+    for i in 21..=40 {
+        prod.push(unvoiced(i)).unwrap();
+    }
+    push_note(&mut prod, 64, 41, 20);
+
+    pipe.pump_at(&shared, t0);
+    assert_eq!(pipe.snapshot().events.len(), 2);
+
+    pipe.apply_actions(UiActions {
+        clear_history: true,
+        ..Default::default()
+    });
+
+    let snap = pipe.snapshot();
+    assert!(snap.events.is_empty());
+    assert!(snap.active_note.is_none());
+    assert_eq!(snap.now_sec, 0.0, "next take starts at 0 s");
+}
+
+#[test]
+fn pipeline_poly_chord_updates_active_notes() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let t0 = Instant::now();
+    pipe.set_config(TrackerConfig {
+        max_voices: 4,
+        ..TrackerConfig::default()
+    });
+
+    for i in 1..=20 {
+        prod.push(chord(&[60, 64, 67], i)).unwrap();
+    }
+    pipe.pump_at(&shared, t0);
+
+    let snap = pipe.snapshot();
+    let active: Vec<u8> = snap.active_notes.iter().map(|n| n.midi).collect();
+    assert_eq!(active, vec![60, 64, 67], "active_notes");
+    assert_eq!(snap.active_note.map(|n| n.midi), Some(60));
+    let events: Vec<u8> = snap.events.iter().map(|e| e.midi).collect();
+    assert_eq!(events, vec![60, 64, 67], "events");
+}
+
+#[test]
+fn delete_note_removes_target_from_events() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let t0 = Instant::now();
+
+    // C4 completed, E4 active.
+    push_note(&mut prod, 60, 1, 20);
+    for i in 21..=40 {
+        prod.push(unvoiced(i)).unwrap();
+    }
+    push_note(&mut prod, 64, 41, 20);
+    pipe.pump_at(&shared, t0);
+
+    let (completed, active) = {
+        let snap = pipe.snapshot();
+        assert_eq!(snap.events.len(), 2);
+        (snap.events[0].id, snap.events[1].id)
+    };
+
+    pipe.apply_actions(UiActions {
+        delete_note_id: Some(completed),
+        ..Default::default()
+    });
+    assert_eq!(pipe.snapshot().events.len(), 1);
+    assert_eq!(pipe.snapshot().events[0].id, active);
+
+    // Deleting the active note also resets the tracker.
+    pipe.apply_actions(UiActions {
+        delete_note_id: Some(active),
+        ..Default::default()
+    });
+    let snap = pipe.snapshot();
+    assert!(snap.events.is_empty());
+    assert!(snap.active_note.is_none());
+
+    // Unknown id is a no-op.
+    pipe.apply_actions(UiActions {
+        delete_note_id: Some(999),
+        ..Default::default()
+    });
+    assert!(pipe.snapshot().events.is_empty());
+}
+
+fn analyzed_a4_clip() -> AnalyzedClip {
+    AnalyzedClip {
+        clip: LoadedClip {
+            name: "clip.wav".to_owned(),
+            sample_rate: SR,
+            samples: vec![0.0; 8],
+        },
+        events: vec![NoteEvent {
+            id: 1,
+            midi: 69,
+            start_sec: 0.1,
+            end_sec: 0.9,
+            avg_cents: 2.0,
+            confidence: 0.9,
+            is_active: false,
+        }],
+        duration_sec: 1.0,
+    }
+}
+
+#[test]
+fn load_analyzed_clip_clears_previous_notes() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let t0 = Instant::now();
+
+    push_note(&mut prod, 60, 1, 20);
+    pipe.pump_at(&shared, t0);
+    assert_eq!(pipe.snapshot().events.len(), 1);
+
+    pipe.load_analyzed_clip(analyzed_a4_clip());
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 1, "previous C4 must be cleared");
+    assert_eq!(snap.events[0].midi, 69);
+    assert!(!snap.events[0].is_active);
+    assert_eq!(snap.now_sec, 0.0, "playhead starts at the clip's beginning");
+    assert_eq!(
+        pipe.loaded_clip().map(|c| c.name.as_str()),
+        Some("clip.wav")
+    );
+
+    // Live playback must not append to the clip's board.
+    push_note(&mut prod, 57, 21, 20);
+    pipe.pump_at(&shared, t0 + Duration::from_millis(16));
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 1);
+    assert_eq!(snap.events[0].midi, 69);
+    assert!(snap.current_pitch.is_none());
+    assert_eq!(snap.now_sec, 0.0);
+
+    // Clear drops the clip and live notes appear again.
+    pipe.apply_actions(UiActions {
+        clear_history: true,
+        ..Default::default()
+    });
+    assert!(pipe.loaded_clip().is_none());
+    assert!(pipe.snapshot().events.is_empty());
+}
+
+#[test]
+fn progressive_clip_load_updates_events_and_ignores_live_frames() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let t0 = Instant::now();
+
+    pipe.begin_clip_load("test.wav".to_owned());
+    assert_eq!(pipe.snapshot().loading.unwrap().label, "test.wav");
+
+    // Live frames are drained, not recorded, while the clip loads.
+    push_note(&mut prod, 60, 1, 20);
+    pipe.pump_at(&shared, t0);
+    {
+        let snap = pipe.snapshot();
+        assert!(snap.events.is_empty());
+        assert!(snap.current_pitch.is_none());
+        assert_eq!(snap.loading.unwrap().progress, None);
+    }
+
+    let ev = |id, midi, start_sec, end_sec| NoteEvent {
+        id,
+        midi,
+        start_sec,
+        end_sec,
+        avg_cents: 0.0,
+        confidence: 0.9,
+        is_active: false,
+    };
+    let ev1 = ev(1, 60, 0.0, 0.5);
+    let ev2 = ev(2, 64, 1.0, 1.5);
+
+    pipe.apply_clip_progress(0.25, vec![ev1], 0.5);
+    {
+        let snap = pipe.snapshot();
+        assert_eq!(snap.events.len(), 1);
+        assert_eq!(snap.events[0].midi, 60);
+        assert_eq!(snap.loading.as_ref().unwrap().progress, Some(0.25));
+        assert_eq!(snap.now_sec, 0.5);
+    }
+
+    pipe.apply_clip_progress(0.75, vec![ev1, ev2], 1.5);
+    {
+        let snap = pipe.snapshot();
+        assert_eq!(snap.events.len(), 2);
+        assert_eq!(snap.events[1].midi, 64);
+        assert_eq!(snap.loading.as_ref().unwrap().progress, Some(0.75));
+        assert_eq!(snap.now_sec, 1.5);
+    }
+
+    pipe.apply_clip_progress(f32::NAN, vec![ev1], 0.5);
+    assert_eq!(pipe.snapshot().loading.unwrap().progress, Some(0.0));
+
+    pipe.finish_clip_load(analyzed_a4_clip());
+    {
+        let snap = pipe.snapshot();
+        assert!(snap.loading.is_none());
+        assert_eq!(snap.events.len(), 1);
+        assert_eq!(snap.events[0].midi, 69);
+        assert_eq!(snap.now_sec, 0.0, "finished clip restarts at 0 s");
+    }
+    assert_eq!(
+        pipe.loaded_clip().map(|c| c.name.as_str()),
+        Some("clip.wav")
+    );
+}
+
+#[test]
+fn clear_history_cancels_loading_state() {
+    let (_prod, _shared, mut pipe) = make_pipeline();
+
+    pipe.begin_clip_load("test.wav".to_owned());
+    pipe.apply_clip_progress(
+        0.5,
+        vec![NoteEvent {
+            id: 1,
+            midi: 60,
+            start_sec: 0.0,
+            end_sec: 0.5,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: false,
+        }],
+        0.5,
+    );
+    assert!(pipe.snapshot().loading.is_some());
+    assert_eq!(pipe.snapshot().events.len(), 1);
+
+    pipe.apply_actions(UiActions {
+        clear_history: true,
+        ..Default::default()
+    });
+
+    let snap = pipe.snapshot();
+    assert!(snap.loading.is_none());
+    assert!(snap.events.is_empty());
+    assert_eq!(snap.now_sec, 0.0);
+}
+
+#[test]
+fn set_config_updates_snapshot_and_style() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let t0 = Instant::now();
+
+    // C#4 / Db4 (MIDI 61).
+    push_note(&mut prod, 61, 1, 20);
+    pipe.pump_at(&shared, t0);
+    assert_eq!(pipe.snapshot().events.len(), 1);
+    assert_eq!(pipe.snapshot().active_note.unwrap().name, "C#");
+
+    let mut config = pipe.config();
+    config.accidental_style = AccidentalStyle::Flats;
+    pipe.set_config(config);
+
+    // Must flip labels without splitting the active note.
+    let snap = pipe.snapshot();
+    assert_eq!(snap.accidental_style, AccidentalStyle::Flats);
+    assert_eq!(snap.active_note.unwrap().name, "Db");
+    assert_eq!(snap.events.len(), 1);
+    assert!(snap.events[0].is_active);
+    assert_eq!(pipe.config().accidental_style, AccidentalStyle::Flats);
+}
+
+#[test]
+fn seek_to_sanitizes_nan_and_negative() {
+    let (_prod, _shared, mut pipe) = recorded_notes_pipe();
+    assert_eq!(pipe.snapshot().now_sec, 5.0);
+
+    pipe.seek_to(f64::NAN);
+    assert_eq!(pipe.snapshot().now_sec, 5.0, "NaN must be a no-op");
+
+    pipe.seek_to(-2.0);
+    assert_eq!(pipe.snapshot().now_sec, 0.0, "negative targets clamp to 0");
+}
+
+#[test]
+fn fail_clip_load_resumes_live_capture() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.set_follow_host(false);
+    // Stale auto-stop anchor from a previous take at 10 s.
+    pipe.playhead_sec = 10.0;
+    pipe.last_active_playhead_sec = 10.0;
+
+    pipe.begin_clip_load("missing.wav".to_owned());
+    assert_eq!(pipe.playhead_sec, 0.0);
+    assert_eq!(pipe.last_active_playhead_sec, 0.0);
+
+    // Frames during the failed load are dropped.
+    push_note(&mut prod, 60, 1, 20);
+    pipe.pump_at(&shared, Instant::now());
+    assert!(pipe.snapshot().events.is_empty());
+
+    pipe.fail_clip_load();
+
+    // Live capture resumes; the later auto-stop trims to the new note, not the stale 10 s.
+    let note = frame_count(0.5);
+    let mut frames = frames_of(Some(69), 0, note);
+    frames.extend(frames_of(None, note, frame_count(3.2)));
+    pump_frames(&mut pipe, &mut prod, &shared, frames);
+
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 1, "{:?}", snap.events);
+    assert_eq!(snap.events[0].midi, 69);
+    assert!(!snap.events[0].is_active);
+    assert!(snap.now_sec < 1.0, "auto-stop rewound to {}", snap.now_sec);
+}

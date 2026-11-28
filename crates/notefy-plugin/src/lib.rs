@@ -267,11 +267,6 @@ mod tests {
     }
 
     #[test]
-    fn vst3_class_id_is_16_bytes() {
-        assert_eq!(NotefyPlugin::VST3_CLASS_ID.len(), 16);
-    }
-
-    #[test]
     fn editor_closed_skips_detection_and_reopen_bumps_epoch() {
         let mut plugin = NotefyPlugin::default();
         plugin.detector.prepare(48_000.0);
@@ -670,12 +665,11 @@ mod tests {
             .map(|channel| channel.iter().map(|s| s.to_bits()).collect())
             .collect();
         let mut plugin = NotefyPlugin::default();
-        let mut buffer = buffer_from(channels);
-        assert_eq!(
-            plugin.process_buffer(&mut buffer, true),
-            ProcessStatus::Normal
-        );
-        drop(buffer);
+        plugin.detector.prepare(48_000.0);
+        // Editor open so the detector actually runs; passthrough must still be bit-exact.
+        let mut slices: Vec<&mut [f32]> = channels.iter_mut().map(Vec::as_mut_slice).collect();
+        plugin.process_channels(&mut slices, true, true);
+        drop(slices);
 
         for (channel, expected_bits) in channels.iter().zip(expected) {
             let actual: Vec<u32> = channel.iter().map(|s| s.to_bits()).collect();
@@ -709,6 +703,12 @@ mod tests {
             ProcessStatus::Normal
         );
         assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn empty_block_with_editor_open_is_noop() {
+        let mut channels: Vec<Vec<f32>> = vec![Vec::new(), Vec::new()];
+        assert_passthrough(&mut channels);
     }
 
     #[test]

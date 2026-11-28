@@ -49,28 +49,15 @@ fn start_dialog(dialogs: &Arc<Dialogs>, kind: DialogKind, ctx: &egui::Context) {
         return;
     }
 
-    // macOS's rfd sync API must run on the main thread, so keep it inline there.
-    #[cfg(target_os = "macos")]
-    {
-        let _ = ctx;
+    let dialogs = dialogs.clone();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
         if let Some(path) = pick(kind) {
             *dialogs.result.lock() = Some((kind, path));
         }
         dialogs.open.store(false, Ordering::Release);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let dialogs = dialogs.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            if let Some(path) = pick(kind) {
-                *dialogs.result.lock() = Some((kind, path));
-            }
-            dialogs.open.store(false, Ordering::Release);
-            ctx.request_repaint();
-        });
-    }
+        ctx.request_repaint();
+    });
 }
 
 fn pick(kind: DialogKind) -> Option<PathBuf> {
@@ -116,11 +103,11 @@ fn start_clip_job(
     ctx.request_repaint();
 }
 
-/// Drain this frame's `ClipJobUpdate`s into the pipeline; keeps a still-running job.
-fn poll_clip_job(state: &EditorUserState, pipeline: &mut UiPipeline, ctx: &egui::Context) {
-    let Some(job) = state.clip_job.lock().take() else {
-        return;
-    };
+/// Drain this frame's `ClipJobUpdate`s; only the latest `Progress` is applied, and it is
+/// dropped when `Finished`/`Failed`/disconnect arrived in the same drain. Returns whether
+/// the job is still running.
+fn drain_clip_job(job: &ClipAnalysisJob, pipeline: &mut UiPipeline) -> bool {
+    let mut latest = None;
     let running = loop {
         match job.try_recv() {
             Ok(ClipJobUpdate::Decoding) => {}
@@ -128,25 +115,38 @@ fn poll_clip_job(state: &EditorUserState, pipeline: &mut UiPipeline, ctx: &egui:
                 progress,
                 events,
                 analyzed_sec,
-                ..
-            }) => pipeline.apply_clip_progress(progress, events, analyzed_sec),
+            }) => latest = Some((progress, events, analyzed_sec)),
             Ok(ClipJobUpdate::Finished(analyzed)) => {
+                latest = None;
                 pipeline.finish_clip_load(analyzed);
                 break false;
             }
             Ok(ClipJobUpdate::Failed(err)) => {
+                latest = None;
                 nih_plug::nih_log!("Notefy: {err}");
                 pipeline.fail_clip_load();
                 break false;
             }
             Err(TryRecvError::Empty) => break true,
             Err(TryRecvError::Disconnected) => {
+                latest = None;
                 pipeline.fail_clip_load();
                 break false;
             }
         }
     };
-    if running {
+    if let Some((progress, events, analyzed_sec)) = latest {
+        pipeline.apply_clip_progress(progress, events, analyzed_sec);
+    }
+    running
+}
+
+/// Poll the in-flight clip job, keeping it in `state.clip_job` while it runs.
+fn poll_clip_job(state: &EditorUserState, pipeline: &mut UiPipeline, ctx: &egui::Context) {
+    let Some(job) = state.clip_job.lock().take() else {
+        return;
+    };
+    if drain_clip_job(&job, pipeline) {
         *state.clip_job.lock() = Some(job);
         // Keeps the top-bar spinner and progress bar animating.
         ctx.request_repaint();
@@ -493,6 +493,10 @@ mod win_drop {
             nih_plug::nih_log!("Notefy: baseview child window not found; file drops disabled");
             return;
         }
+        // Subclassing the same HWND twice would lose baseview's window proc.
+        if subclasses().lock().contains_key(&(child as isize)) {
+            return;
+        }
         // baseview's OLE drop target swallows Explorer drops and egui-baseview
         // never reads its events; drop it so the shell uses WM_DROPFILES. The
         // standalone's own baseview window sits in the same hit-test chain.
@@ -550,5 +554,80 @@ mod win_drop {
             subclasses().lock().remove(&(hwnd as isize));
         }
         unsafe { CallWindowProcW(old_proc, hwnd, msg, wparam, lparam) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clip::a4_wav_bytes;
+    use crate::pipeline::{AudioShared, RING_CAPACITY};
+    use std::sync::Weak;
+    use std::time::{Duration, Instant};
+
+    fn make_pipeline() -> UiPipeline {
+        let (_prod, cons) = rtrb::RingBuffer::new(RING_CAPACITY);
+        UiPipeline::new(cons, &AudioShared::new(48_000.0))
+    }
+
+    /// Spawn a job and keep a weak handle to the worker's closure so tests can wait for exit.
+    fn spawn_job(bytes: &[u8]) -> (Weak<()>, ClipAnalysisJob) {
+        let worker = Arc::new(());
+        let weak = Arc::downgrade(&worker);
+        let job = ClipAnalysisJob::spawn(
+            "test.wav".to_owned(),
+            ClipSource::Bytes(bytes.into()),
+            TrackerConfig::default(),
+            -50.0,
+            Box::new(move || {
+                let _ = &worker;
+            }),
+        );
+        (weak, job)
+    }
+
+    fn wait_for_worker(weak: &Weak<()>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while weak.strong_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(weak.strong_count(), 0, "worker did not finish");
+    }
+
+    #[test]
+    fn drain_clip_job_applies_finished_and_skips_superseded_progress() {
+        let mut pipeline = make_pipeline();
+        pipeline.begin_clip_load("a4.wav".to_owned());
+        let (weak, job) = spawn_job(&a4_wav_bytes(2.0));
+        // Let the worker queue `Decoding`, `Progress` and `Finished` before the first drain.
+        wait_for_worker(&weak);
+
+        assert!(!drain_clip_job(&job, &mut pipeline));
+        let snap = pipeline.snapshot();
+        assert!(snap.loading.is_none());
+        // `Finished` restarts the playhead; applying a superseded `Progress` would move it.
+        assert_eq!(snap.now_sec, 0.0);
+        assert_eq!(snap.events.len(), 1, "{:?}", snap.events);
+        assert_eq!(snap.events[0].midi, 69);
+        assert_eq!(
+            pipeline.loaded_clip().map(|clip| clip.name.as_str()),
+            Some("test.wav")
+        );
+    }
+
+    #[test]
+    fn drain_clip_job_failed_input_clears_loading() {
+        let mut pipeline = make_pipeline();
+        pipeline.begin_clip_load("bad.wav".to_owned());
+        let (_weak, job) = spawn_job(b"not audio");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while drain_clip_job(&job, &mut pipeline) {
+            assert!(Instant::now() < deadline, "worker never failed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(pipeline.snapshot().loading.is_none());
+        assert!(pipeline.loaded_clip().is_none());
     }
 }

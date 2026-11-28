@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
@@ -72,6 +72,8 @@ pub fn decode_audio(
 
     let mut sample_rate = 0u32;
     let mut samples = Vec::new();
+    let mut buf: Option<SampleBuffer<f32>> = None;
+    let mut buf_spec: Option<SignalSpec> = None;
     loop {
         let packet = match format.next_packet() {
             Ok(packet) => packet,
@@ -93,7 +95,17 @@ pub fn decode_audio(
                 if sample_rate == 0 {
                     sample_rate = spec.rate;
                 }
-                let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                // Reuse one buffer; recreate only when the packet count or stream spec grows/changes.
+                // `SampleBuffer::capacity` counts samples, `decoded.capacity` frames.
+                if buf_spec != Some(spec)
+                    || buf
+                        .as_ref()
+                        .is_none_or(|buf| buf.capacity() < decoded.capacity() * channels)
+                {
+                    buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+                    buf_spec = Some(spec);
+                }
+                let buf = buf.as_mut().unwrap();
                 buf.copy_interleaved_ref(decoded);
                 samples.extend(
                     buf.samples()
@@ -120,38 +132,6 @@ pub fn decode_audio(
     })
 }
 
-/// Run the detector + tracker over the whole clip, then close the last note.
-pub fn analyze_clip(clip: LoadedClip, config: TrackerConfig, noise_gate_db: f32) -> AnalyzedClip {
-    let mut detector = PitchDetector::new();
-    detector.prepare(clip.sample_rate);
-    detector.set_noise_gate_db(noise_gate_db);
-    detector.set_max_voices(config.max_voices);
-    let mut tracker = NoteTracker::new(clip.sample_rate, config);
-    let mut history = NoteHistory::new_permanent();
-
-    for chunk in clip.samples.chunks(ANALYSIS_CHUNK) {
-        detector.push_samples_poly(chunk, |frame| tracker.process_frame(&frame, &mut history));
-    }
-    tracker.finish(&mut history);
-
-    let duration_sec = clip.samples.len() as f64 / clip.sample_rate as f64;
-    AnalyzedClip {
-        clip,
-        events: history.events().to_vec(),
-        duration_sec,
-    }
-}
-
-/// Decode + analyze an audio file selected in the `Open` dialog.
-pub fn analyze_audio_file(
-    name: String,
-    path: &Path,
-    config: TrackerConfig,
-    noise_gate_db: f32,
-) -> Result<AnalyzedClip, String> {
-    decode_audio(name, Some(path), None).map(|clip| analyze_clip(clip, config, noise_gate_db))
-}
-
 /// Emit a progressive UI snapshot every N analysis chunks (~16 * 1024 = 16,384 samples ≈ 0.34 s @ 48 kHz).
 const PROGRESS_EMIT_CHUNKS: usize = 16;
 
@@ -174,8 +154,6 @@ pub enum ClipJobUpdate {
         events: Vec<NoteEvent>,
         /// Audio time analyzed so far (seconds).
         analyzed_sec: f64,
-        /// Total clip duration (seconds).
-        duration_sec: f64,
     },
     /// Analysis completed; all notes closed (`tracker.finish`).
     Finished(AnalyzedClip),
@@ -185,7 +163,6 @@ pub enum ClipJobUpdate {
 
 /// Handle to an in-flight background decode + analysis job.
 pub struct ClipAnalysisJob {
-    name: String,
     rx: Receiver<ClipJobUpdate>,
     cancel: Arc<AtomicBool>,
 }
@@ -202,11 +179,10 @@ impl ClipAnalysisJob {
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let worker_name = name.clone();
         let worker_cancel = Arc::clone(&cancel);
         std::thread::spawn(move || {
             run_job(
-                worker_name,
+                name,
                 source,
                 config,
                 noise_gate_db,
@@ -215,11 +191,7 @@ impl ClipAnalysisJob {
                 &*on_update,
             );
         });
-        Self { name, rx, cancel }
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
+        Self { rx, cancel }
     }
 
     /// Non-blocking poll for the next update from the worker thread.
@@ -291,12 +263,12 @@ fn run_job(
         detector.push_samples_poly(chunk, |frame| tracker.process_frame(&frame, &mut history));
 
         let processed = ((chunk_idx + 1) * ANALYSIS_CHUNK).min(total_samples);
-        if (chunk_idx + 1) % PROGRESS_EMIT_CHUNKS == 0 || processed == total_samples {
+        // The final chunk reports through `Finished`, so never queue a full snapshot for it.
+        if (chunk_idx + 1) % PROGRESS_EMIT_CHUNKS == 0 && processed < total_samples {
             let update = ClipJobUpdate::Progress {
                 progress: (processed as f32 / total_samples as f32).clamp(0.0, 1.0),
                 events: history.events().to_vec(),
                 analyzed_sec: processed as f64 / clip.sample_rate as f64,
-                duration_sec,
             };
             if !send(update) {
                 return;
@@ -452,41 +424,93 @@ mod win_clipboard {
     }
 }
 
+/// Mono 16-bit WAV bytes of `samples` at 48 kHz (test fixtures only).
+#[cfg(test)]
+pub(crate) fn mono_wav_bytes(samples: &[f32]) -> Vec<u8> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut cursor = Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+    for &sample in samples {
+        writer
+            .write_sample((sample * i16::MAX as f32) as i16)
+            .unwrap();
+    }
+    writer.finalize().unwrap();
+    cursor.into_inner()
+}
+
+/// A `duration_sec` 440 Hz mono 16-bit WAV in memory (test fixtures only).
+#[cfg(test)]
+pub(crate) fn a4_wav_bytes(duration_sec: f32) -> Vec<u8> {
+    let rate = 48_000.0;
+    let n = (rate * duration_sec) as usize;
+    let samples: Vec<f32> = (0..n)
+        .map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / rate).sin())
+        .collect();
+    mono_wav_bytes(&samples)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const SR: u32 = 48_000;
 
-    /// A `duration_sec` 440 Hz mono 16-bit WAV in memory.
-    fn a4_wav_bytes(duration_sec: f32) -> Vec<u8> {
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: SR,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut cursor = Cursor::new(Vec::new());
-        let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
-        let n = (SR as f32 * duration_sec) as usize;
-        for i in 0..n {
-            let sample = 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / SR as f32).sin();
-            writer
-                .write_sample((sample * i16::MAX as f32) as i16)
-                .unwrap();
+    /// Run the production worker over `bytes` and block until it finishes.
+    fn analyze_bytes(bytes: Vec<u8>, config: TrackerConfig) -> AnalyzedClip {
+        let job = ClipAnalysisJob::spawn(
+            "t".to_owned(),
+            ClipSource::Bytes(bytes.into()),
+            config,
+            -50.0,
+            Box::new(|| {}),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match job
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(ClipJobUpdate::Finished(analyzed)) => return analyzed,
+                Ok(ClipJobUpdate::Failed(err)) => panic!("{err}"),
+                Ok(_) => {}
+                Err(err) => panic!("analysis worker: {err}"),
+            }
         }
-        writer.finalize().unwrap();
-        cursor.into_inner()
+    }
+
+    /// Drain every update until the worker reports `Finished`/`Failed`/disconnect.
+    fn drain_updates(job: &ClipAnalysisJob) -> Vec<ClipJobUpdate> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut updates = Vec::new();
+        loop {
+            match job
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(update) => {
+                    let last = matches!(
+                        update,
+                        ClipJobUpdate::Finished(_) | ClipJobUpdate::Failed(_)
+                    );
+                    updates.push(update);
+                    if last {
+                        return updates;
+                    }
+                }
+                Err(err) => panic!("analysis worker: {err}"),
+            }
+        }
     }
 
     #[test]
     fn decode_and_analyze_synthetic_wav_detects_a4() {
-        let bytes = a4_wav_bytes(1.0);
-        let clip = decode_audio("a4.wav".to_owned(), None, Some(&bytes)).unwrap();
-        assert_eq!(clip.sample_rate, SR as f32);
-        assert_eq!(clip.samples.len(), SR as usize);
-
-        let analyzed = analyze_clip(clip, TrackerConfig::default(), -50.0);
+        let analyzed = analyze_bytes(a4_wav_bytes(1.0), TrackerConfig::default());
         assert!(
             (analyzed.duration_sec - 1.0).abs() < 0.01,
             "duration {}",
@@ -495,6 +519,34 @@ mod tests {
         assert_eq!(analyzed.events.len(), 1, "{:?}", analyzed.events);
         assert_eq!(analyzed.events[0].midi, 69);
         assert!(!analyzed.events[0].is_active);
+    }
+
+    #[test]
+    fn decode_stereo_wav_downmixes_to_mono() {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: SR,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        for i in 0..SR {
+            let t = std::f32::consts::TAU * 440.0 * i as f32 / SR as f32;
+            writer
+                .write_sample(((0.8 * t.sin()) * i16::MAX as f32) as i16)
+                .unwrap();
+            writer.write_sample(0i16).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let clip = decode_audio("stereo.wav".to_owned(), None, Some(&cursor.into_inner())).unwrap();
+        assert_eq!(clip.samples.len(), SR as usize);
+        // Left-only signal averages down to half amplitude, sample by sample.
+        for (i, sample) in clip.samples.iter().enumerate().take(256) {
+            let expected = 0.4 * (std::f32::consts::TAU * 440.0 * i as f32 / SR as f32).sin();
+            assert!((sample - expected).abs() < 1e-3, "sample {i}: {sample}");
+        }
     }
 
     #[test]
@@ -515,16 +567,11 @@ mod tests {
             })
             .collect();
 
-        let clip = LoadedClip {
-            name: "chord.wav".to_owned(),
-            sample_rate,
-            samples,
-        };
         let config = TrackerConfig {
             max_voices: 4,
             ..TrackerConfig::default()
         };
-        let analyzed = analyze_clip(clip, config, -50.0);
+        let analyzed = analyze_bytes(mono_wav_bytes(&samples), config);
 
         let mut chord: Vec<u8> = analyzed
             .events
@@ -651,6 +698,85 @@ mod tests {
             }
         }
         panic!("expected a Failed update");
+    }
+
+    #[test]
+    fn streaming_job_path_missing_file_fails() {
+        let path =
+            std::env::temp_dir().join(format!("notefy_missing_clip_{}.wav", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let job = ClipAnalysisJob::spawn(
+            "missing.wav".to_owned(),
+            ClipSource::Path(path),
+            TrackerConfig::default(),
+            -50.0,
+            Box::new(|| {}),
+        );
+
+        match drain_updates(&job).pop() {
+            Some(ClipJobUpdate::Failed(msg)) => assert!(!msg.is_empty()),
+            other => panic!("expected Failed, got {}", update_name(&other)),
+        }
+    }
+
+    #[test]
+    fn streaming_job_drop_cancels_cleanly() {
+        let worker = Arc::new(());
+        let weak = Arc::downgrade(&worker);
+        let job = ClipAnalysisJob::spawn(
+            "a4.wav".to_owned(),
+            ClipSource::Bytes(a4_wav_bytes(10.0).into()),
+            TrackerConfig::default(),
+            -50.0,
+            Box::new(move || {
+                let _ = &worker;
+            }),
+        );
+        let cancel = Arc::clone(&job.cancel);
+        assert!(!cancel.load(Ordering::Acquire));
+
+        drop(job);
+        assert!(
+            cancel.load(Ordering::Acquire),
+            "Drop must request cancellation"
+        );
+
+        // The worker is owned only by its thread; it must exit at the next chunk boundary.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while weak.strong_count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(weak.strong_count(), 0, "worker did not stop after Drop");
+    }
+
+    #[test]
+    fn short_clip_finishes_without_progress() {
+        // 0.05 s ≈ 3 chunks, under the 16-chunk progress interval.
+        let job = ClipAnalysisJob::spawn(
+            "short.wav".to_owned(),
+            ClipSource::Bytes(a4_wav_bytes(0.05).into()),
+            TrackerConfig::default(),
+            -50.0,
+            Box::new(|| {}),
+        );
+        let updates = drain_updates(&job);
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, ClipJobUpdate::Progress { .. })),
+            "short clips must not queue progress"
+        );
+        assert!(matches!(updates.last(), Some(ClipJobUpdate::Finished(_))));
+    }
+
+    fn update_name(update: &Option<ClipJobUpdate>) -> &'static str {
+        match update {
+            Some(ClipJobUpdate::Decoding) => "Decoding",
+            Some(ClipJobUpdate::Progress { .. }) => "Progress",
+            Some(ClipJobUpdate::Finished(_)) => "Finished",
+            Some(ClipJobUpdate::Failed(_)) => "Failed",
+            None => "no update",
+        }
     }
 
     #[test]

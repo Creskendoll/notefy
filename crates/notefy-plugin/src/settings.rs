@@ -14,18 +14,6 @@ use notefy_dsp::MAX_VOICES;
 const ACCIDENTALS_TOOLTIP: &str = "Display sharp (C#) or flat (Db) note names";
 const MAX_VOICES_TOOLTIP: &str = "1 = monophonic MPM; 2-8 = polyphonic multi-F0";
 
-/// Settings rows, most frequently adjusted first.
-pub const SETTINGS_ORDER: [&str; 8] = [
-    "Max Voices",
-    "Noise Gate",
-    "Min Confidence",
-    "Min Note Duration",
-    "Silence Auto-Stop",
-    "Accidentals",
-    "Show Confidence Meter",
-    "A4 Reference",
-];
-
 /// Build a `TrackerConfig` from the current host parameter values.
 /// `release_hang_ms` and `hysteresis_cents` stay at their v1 defaults.
 pub fn tracker_config(params: &NotefyParams) -> TrackerConfig {
@@ -106,24 +94,6 @@ mod tests {
     use super::*;
     use crate::params::AccidentalStyleParam;
     use notefy_dsp::AccidentalStyle;
-
-    #[test]
-    fn settings_order_matches_priority_list() {
-        assert_eq!(
-            SETTINGS_ORDER,
-            [
-                "Max Voices",
-                "Noise Gate",
-                "Min Confidence",
-                "Min Note Duration",
-                "Silence Auto-Stop",
-                "Accidentals",
-                "Show Confidence Meter",
-                "A4 Reference",
-            ]
-        );
-        assert!(!SETTINGS_ORDER.contains(&"Sync Transport"));
-    }
 
     #[test]
     fn sync_pipeline_forwards_follow_host_and_silence_stop() {
