@@ -845,6 +845,56 @@ fn playback_starts_from_left_edge_and_auto_scrolls_past_right_edge() {
 }
 
 #[test]
+fn note_hover_tooltip_uses_middot_separators() {
+    assert_eq!(
+        note_hover_text("A4", 3.5, 0.9),
+        "A4 · Cents: +3.5 · Conf: 90%"
+    );
+    assert_eq!(
+        note_hover_text("A4", f32::NAN, f32::INFINITY),
+        "A4 · Cents: +0.0 · Conf: 0%"
+    );
+}
+
+#[test]
+fn offscreen_live_indicators_only_show_while_playhead_moves() {
+    let ctx = egui::Context::default();
+    let mut ui = crate::NotefyUi::new();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let events = [mk_event(1, 60, 0.0, 100.0, false)];
+    let snapshot = |now_sec| crate::VisualizerSnapshot {
+        current_pitch: None,
+        active_note: None,
+        active_notes: &[],
+        events: &events,
+        now_sec,
+        accidental_style: notefy_dsp::AccidentalStyle::Sharps,
+        follow_host: true,
+        loading: None,
+    };
+    ui.state.auto_focus = false;
+    ui.state.follow_live = false;
+    ui.state.view_start_sec = 50.0;
+    ui.state.view_span_sec = 10.0;
+
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot(10.0), screen, vec![], Some(0.0));
+    assert_eq!(ui.state.last_offscreen_rects.left, Rect::NOTHING);
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot(10.0), screen, vec![], Some(0.1));
+    assert_eq!(ui.state.last_offscreen_rects.left, Rect::NOTHING);
+
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot(10.01), screen, vec![], Some(0.2));
+    assert!(ui.state.last_offscreen_rects.left.width() > 0.0);
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot(10.01), screen, vec![], Some(0.5));
+    assert_eq!(ui.state.last_offscreen_rects.left, Rect::NOTHING);
+
+    ui.state.view_start_sec = 0.0;
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot(20.0), screen, vec![], Some(0.6));
+    assert_eq!(ui.state.last_offscreen_rects.right, Rect::NOTHING);
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot(20.01), screen, vec![], Some(0.7));
+    assert!(ui.state.last_offscreen_rects.right.width() > 0.0);
+}
+
+#[test]
 fn seek_bar_click_and_drag_emits_seek_to_sec() {
     let ctx = egui::Context::default();
     let mut ui = crate::NotefyUi::new();

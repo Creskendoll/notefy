@@ -1521,6 +1521,11 @@ fn offscreen_below_left_and_right_badges_click_to_jump() {
     ui.state.view_span_sec = 10.0;
     ui.state.view_start_sec = 50.0;
     let _ = run_frame_at(&ctx, &mut ui, &snap, screen, vec![], Some(0.1));
+    let moving_snap = VisualizerSnapshot {
+        now_sec: 10.01,
+        ..note_snapshot(&long)
+    };
+    let _ = run_frame_at(&ctx, &mut ui, &moving_snap, screen, vec![], Some(0.2));
     let left = ui.state.last_offscreen_rects.left;
     assert!(left.width() > 0.0, "playhead behind view: {left:?}");
     let act = click_at(&ctx, &mut ui, &snap, screen, left.center());
@@ -1547,9 +1552,14 @@ fn offscreen_below_left_and_right_badges_click_to_jump() {
     ui.state.view_span_sec = 10.0;
     ui.state.view_start_sec = 0.0;
     let _ = run_frame_at(&ctx, &mut ui, &snap, screen, vec![], Some(0.1));
+    let moving_snap = VisualizerSnapshot {
+        now_sec: 20.01,
+        ..snap
+    };
+    let _ = run_frame_at(&ctx, &mut ui, &moving_snap, screen, vec![], Some(0.2));
     let right = ui.state.last_offscreen_rects.right;
     assert!(right.width() > 0.0, "playhead ahead of view: {right:?}");
-    let act = click_at(&ctx, &mut ui, &snap, screen, right.center());
+    let act = click_at(&ctx, &mut ui, &moving_snap, screen, right.center());
     assert!(act.audition_note.is_none());
     assert!(ui.state.follow_live);
     assert!(
@@ -2103,9 +2113,9 @@ fn tab_panel_aligns_horizontally_with_timeline_canvas_and_note_x() {
         .expect("badge for event 42");
     let expected = timeline::time_to_x(2.5, 10.0, 10.0, canvas);
     assert!(
-        (badge.center().x - expected).abs() <= 1.0,
-        "badge center {} vs time_to_x {expected}",
-        badge.center().x
+        (badge.left() - expected).abs() <= 1.0,
+        "badge left {} vs time_to_x {expected}",
+        badge.left()
     );
 }
 

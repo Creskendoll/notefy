@@ -98,6 +98,9 @@ pub(crate) struct NotefyViewState {
     pub(crate) view_span_sec: f32,
     /// Follow the playhead (left-anchored until it passes the visible right edge).
     pub(crate) follow_live: bool,
+    /// Previous `(now_sec, egui_time)` sample and last plausible playhead movement time.
+    pub(crate) playhead_motion: Option<(f64, f64)>,
+    pub(crate) last_playhead_moved_at: Option<f64>,
     /// True while a primary drag started inside `ruler_canvas` is active.
     pub(crate) dragging_ruler: bool,
     /// Top-bar Auto-Focus camera toggle (default `true`).
@@ -141,6 +144,8 @@ impl NotefyViewState {
             view_start_sec: 0.0,
             view_span_sec: theme::DEFAULT_WINDOW_SEC,
             follow_live: true,
+            playhead_motion: None,
+            last_playhead_moved_at: None,
             dragging_ruler: false,
             auto_focus: true,
             show_tab: false,

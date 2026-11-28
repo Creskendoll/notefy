@@ -225,14 +225,20 @@ impl ClapPlugin for NotefyPlugin {
         Some("Real-time monophonic & polyphonic note visualizer");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
-    const CLAP_FEATURES: &'static [ClapFeature] =
-        &[ClapFeature::AudioEffect, ClapFeature::Analyzer];
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::AudioEffect,
+        ClapFeature::Analyzer,
+        ClapFeature::Utility,
+    ];
 }
 
 impl Vst3Plugin for NotefyPlugin {
     const VST3_CLASS_ID: [u8; 16] = *b"NotefyNotePlugin";
-    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
-        &[Vst3SubCategory::Fx, Vst3SubCategory::Analyzer];
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[
+        Vst3SubCategory::Fx,
+        Vst3SubCategory::Tools,
+        Vst3SubCategory::Analyzer,
+    ];
 }
 
 nih_export_vst3!(NotefyPlugin);
@@ -254,6 +260,23 @@ mod tests {
     fn params_are_exposed() {
         let plugin = NotefyPlugin::default();
         let _params: Arc<dyn Params> = plugin.params();
+    }
+
+    #[test]
+    fn plugin_categories_map_to_fl_studio_misc() {
+        // FL Studio groups VST3 Tools as Misc (like Tuner/Edison); Analyzer alone is
+        // "not selectable as insert". Tools first so hosts pick the Misc folder.
+        assert!(NotefyPlugin::VST3_SUBCATEGORIES.contains(&Vst3SubCategory::Fx));
+        assert!(NotefyPlugin::VST3_SUBCATEGORIES.contains(&Vst3SubCategory::Tools));
+        assert!(NotefyPlugin::VST3_SUBCATEGORIES.contains(&Vst3SubCategory::Analyzer));
+        assert_eq!(
+            NotefyPlugin::VST3_SUBCATEGORIES[1],
+            Vst3SubCategory::Tools,
+            "Tools must precede Analyzer for Misc folder priority"
+        );
+        assert!(NotefyPlugin::CLAP_FEATURES.contains(&ClapFeature::AudioEffect));
+        assert!(NotefyPlugin::CLAP_FEATURES.contains(&ClapFeature::Analyzer));
+        assert!(NotefyPlugin::CLAP_FEATURES.contains(&ClapFeature::Utility));
     }
 
     #[test]

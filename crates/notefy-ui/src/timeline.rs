@@ -6,7 +6,7 @@
 use egui::{
     Align2, CornerRadius, FontId, Id, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind,
 };
-use notefy_dsp::midi_to_label;
+use notefy_dsp::{midi_to_label, NoteEvent};
 use std::time::{Duration, Instant};
 
 mod viewport;
@@ -14,8 +14,95 @@ pub(crate) use viewport::*;
 
 use crate::{theme, NotefyViewState, VisualizerSnapshot};
 
+/// Apply the timeline's mouse gestures to any canvas sharing its viewport.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_canvas_gestures(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    state: &mut NotefyViewState,
+    events: &[NoteEvent],
+    canvas_rect: Rect,
+    render_now_safe: f64,
+    max_ev_end: f64,
+    allow_vertical: bool,
+) {
+    let canvas_w = canvas_rect.width().max(1.0);
+    let cursor = ui.input(|i| i.pointer.hover_pos());
+    let cursor_frac_x = cursor
+        .map(|p| ((p.x - canvas_rect.left()) / canvas_w).clamp(0.0, 1.0))
+        .unwrap_or(0.5);
+    let cursor_frac_y = cursor
+        .map(|p| ((p.y - canvas_rect.top()) / canvas_rect.height().max(1.0)).clamp(0.0, 1.0))
+        .unwrap_or(0.5);
+
+    if response.hovered() {
+        let (scroll, modifiers, zoom_delta) =
+            ui.input(|i| (i.smooth_scroll_delta, i.modifiers, i.zoom_delta()));
+        if modifiers.ctrl || modifiers.command || modifiers.mac_cmd {
+            if zoom_delta.is_finite() && zoom_delta > 0.0 && (zoom_delta - 1.0).abs() > 1e-4 {
+                apply_horizontal_zoom(
+                    state,
+                    1.0 / zoom_delta,
+                    cursor_frac_x,
+                    render_now_safe,
+                    max_ev_end,
+                );
+            }
+        } else {
+            let scroll_y = if modifiers.shift && scroll.x.abs() > scroll.y.abs() {
+                scroll.x
+            } else {
+                scroll.y
+            };
+            if scroll_y.is_finite() && scroll_y != 0.0 {
+                let mut modifiers = modifiers;
+                if !allow_vertical {
+                    modifiers.shift = true;
+                    modifiers.alt = false;
+                }
+                apply_scroll(
+                    state,
+                    scroll_y,
+                    modifiers,
+                    cursor_frac_x,
+                    cursor_frac_y,
+                    render_now_safe,
+                    max_ev_end,
+                );
+            }
+        }
+    }
+
+    if response.dragged_by(PointerButton::Middle) {
+        let drag_delta = response.drag_delta();
+        let row_h = if allow_vertical {
+            row_height(state.view.0, state.view.1, canvas_rect)
+        } else {
+            1.0
+        };
+        apply_middle_drag(
+            state,
+            if allow_vertical {
+                drag_delta
+            } else {
+                egui::vec2(drag_delta.x, 0.0)
+            },
+            canvas_w,
+            row_h,
+            render_now_safe,
+            max_ev_end,
+        );
+    }
+
+    let modifiers = ui.input(|i| i.modifiers);
+    if response.clicked_by(PointerButton::Secondary) && modifiers.ctrl {
+        apply_zoom_to_fit(state, events, render_now_safe);
+    }
+}
+
 /// How long the clicked note block keeps its highlight border.
 pub(crate) const CLICK_HIGHLIGHT: Duration = Duration::from_millis(200);
+const PLAYHEAD_MOVING_GRACE_SEC: f64 = 0.2;
 
 /// Fill and edge colors for an active semitone row: seek-bar accent wash.
 pub(crate) fn active_row_colors() -> (egui::Color32, egui::Color32) {
@@ -23,6 +110,37 @@ pub(crate) fn active_row_colors() -> (egui::Color32, egui::Color32) {
         theme::ACCENT.gamma_multiply(0.10),
         theme::ACCENT.gamma_multiply(0.25),
     )
+}
+
+fn playhead_is_moving(state: &mut NotefyViewState, now_sec: f64, frame_time: f64) -> bool {
+    if !now_sec.is_finite() || !frame_time.is_finite() {
+        state.playhead_motion = None;
+        state.last_playhead_moved_at = None;
+        return false;
+    }
+
+    if let Some((previous_sec, previous_time)) = state.playhead_motion {
+        let elapsed = frame_time - previous_time;
+        let movement = (now_sec - previous_sec).abs();
+        if elapsed > 0.0 && movement > f64::EPSILON && movement <= elapsed * 8.0 {
+            state.last_playhead_moved_at = Some(frame_time);
+        }
+    }
+    state.playhead_motion = Some((now_sec, frame_time));
+
+    state.last_playhead_moved_at.is_some_and(|moved_at| {
+        frame_time >= moved_at && frame_time - moved_at <= PLAYHEAD_MOVING_GRACE_SEC
+    })
+}
+
+fn note_hover_text(label: &str, cents: f32, confidence: f32) -> String {
+    let cents = if cents.is_finite() { cents } else { 0.0 };
+    let conf_pct = if confidence.is_finite() {
+        confidence.clamp(0.0, 1.0) * 100.0
+    } else {
+        0.0
+    };
+    format!("{label} · Cents: {cents:+.1} · Conf: {conf_pct:.0}%")
 }
 
 /// Subtle background wash plus edge lines over one semitone row.
@@ -179,80 +297,23 @@ pub(crate) fn show(
     // --- growing board ---
     let render_now_safe = finite_or(render_now, 0.0);
     let max_ev_end = max_event_end(snapshot.events, render_now_safe);
-    let canvas_w = canvas_rect.width().max(1.0);
-    let canvas_h_px = canvas_rect.height().max(1.0);
-
-    // cursor fractions over canvas for cursor-anchored zoom
+    let frame_time = ui.input(|i| i.time);
+    let playhead_is_moving = playhead_is_moving(state, render_now, frame_time);
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
-    let cursor_frac_x = hover_pos
-        .map(|p| ((p.x - canvas_rect.left()) / canvas_w).clamp(0.0, 1.0))
-        .unwrap_or(0.5);
-    let cursor_frac_y = hover_pos
-        .map(|p| ((p.y - canvas_rect.top()) / canvas_h_px).clamp(0.0, 1.0))
-        .unwrap_or(0.5);
 
     // --- FL Studio input handling ---
     let canvas_or_window_focused = !ui.ctx().wants_keyboard_input();
 
-    // Mouse wheel (only when pointer over canvas).
-    // egui 0.31 routes Ctrl/Cmd+wheel to its separate zoom channel (`zoom_delta`), leaving
-    // `smooth_scroll_delta` at zero, and folds Shift+wheel into the x component. Read that path
-    // directly so Ctrl compresses/zooms the timeline instead of the global UI.
-    if response.hovered() {
-        let (scroll, modifiers, zoom_delta) =
-            ui.input(|i| (i.smooth_scroll_delta, i.modifiers, i.zoom_delta()));
-        let zoom_mod = modifiers.ctrl || modifiers.command || modifiers.mac_cmd;
-        if zoom_mod {
-            // Playlist-style: wheel down (zoom_delta < 1) compresses (span grows); wheel up zooms in.
-            if zoom_delta.is_finite() && (zoom_delta - 1.0).abs() > 1e-4 {
-                apply_horizontal_zoom(
-                    state,
-                    1.0 / zoom_delta,
-                    cursor_frac_x,
-                    render_now_safe,
-                    max_ev_end,
-                );
-            }
-        } else {
-            // Shift+wheel arrives as horizontal scroll; plain/Alt stay on the vertical delta.
-            let scroll_y = if modifiers.shift && scroll.x.abs() > scroll.y.abs() {
-                scroll.x
-            } else {
-                scroll.y
-            };
-            if scroll_y.is_finite() && scroll_y != 0.0 {
-                apply_scroll(
-                    state,
-                    scroll_y,
-                    modifiers,
-                    cursor_frac_x,
-                    cursor_frac_y,
-                    render_now_safe,
-                    max_ev_end,
-                );
-            }
-        }
-    }
-
-    // Middle-mouse drag -> 2D pan
-    if response.dragged_by(PointerButton::Middle) {
-        let drag_delta = response.drag_delta();
-        let row_h_now = row_height(state.view.0, state.view.1, canvas_rect);
-        apply_middle_drag(
-            state,
-            drag_delta,
-            canvas_w,
-            row_h_now,
-            render_now_safe,
-            max_ev_end,
-        );
-    }
-
-    // Ctrl + Right-Click -> zoom to fit
-    let modifiers_now = ui.input(|i| i.modifiers);
-    if response.clicked_by(PointerButton::Secondary) && modifiers_now.ctrl {
-        apply_zoom_to_fit(state, snapshot.events, render_now_safe);
-    }
+    handle_canvas_gestures(
+        ui,
+        &response,
+        state,
+        snapshot.events,
+        canvas_rect,
+        render_now_safe,
+        max_ev_end,
+        true,
+    );
 
     // Keyboard
     if canvas_or_window_focused {
@@ -638,7 +699,7 @@ pub(crate) fn show(
             state.manual_view = true;
         }
     }
-    if offscreen.left {
+    if playhead_is_moving && offscreen.left {
         let resp = paint_offscreen_pill(
             ui,
             &painter,
@@ -656,7 +717,7 @@ pub(crate) fn show(
             apply_follow_playhead(state, playhead_sec, span);
         }
     }
-    if offscreen.right {
+    if playhead_is_moving && offscreen.right {
         let resp = paint_offscreen_pill(
             ui,
             &painter,
@@ -686,25 +747,18 @@ pub(crate) fn show(
 
     // Hover tooltip inspection
     if let Some(ev) = &hovered_note {
-        let cents = if ev.avg_cents.is_finite() {
-            ev.avg_cents
-        } else {
-            0.0
-        };
-        let conf_pct = if ev.confidence.is_finite() {
-            ev.confidence.clamp(0.0, 1.0) * 100.0
-        } else {
-            0.0
-        };
-        let label = midi_to_label(ev.midi, snapshot.accidental_style);
+        let text = note_hover_text(
+            &midi_to_label(ev.midi, snapshot.accidental_style),
+            ev.avg_cents,
+            ev.confidence,
+        );
 
         egui::show_tooltip_at_pointer(
             ui.ctx(),
             ui.layer_id(),
             Id::new("notefy_note_tooltip"),
             |ui| {
-                ui.strong(label);
-                ui.label(format!("Cents: {cents:+.1} c | Conf: {conf_pct:.0}%"));
+                ui.label(text);
             },
         );
     }

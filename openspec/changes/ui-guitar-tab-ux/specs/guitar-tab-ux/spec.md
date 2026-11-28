@@ -58,3 +58,28 @@ Hovering or interacting with the Guitar Tab staff canvas (`canvas_rect`) SHALL s
 #### Scenario: Clicking a fret badge still auditions without starting a pan
 - **WHEN** the user primary-clicks a fret badge inside the Guitar Tab `canvas_rect`
 - **THEN** `actions.audition_note` SHALL be emitted for that note's `NoteEvent`
+
+### Requirement: Offscreen Live indicators only while the playhead moves
+The timeline SHALL show the `"◀ Live"` or `"Live ▶"` offscreen indicator only while `snapshot.now_sec` advances as playback or recording runs. A stationary playhead SHALL hide both indicators.
+
+#### Scenario: Stationary playhead hides Live indicators
+- **WHEN** the playhead is outside the visible time range and `snapshot.now_sec` remains stationary
+- **THEN** neither Live indicator SHALL be rendered
+
+#### Scenario: Moving playhead shows the relevant Live indicator
+- **WHEN** playback or recording advances `snapshot.now_sec` and the playhead is outside the visible time range
+- **THEN** the corresponding left or right Live indicator SHALL be rendered
+
+### Requirement: Concise note hover metrics
+Hovering a timeline note SHALL show note label, cents, and confidence on one line, separated by `" · "`, without the standalone `"c"` suffix.
+
+#### Scenario: Note hover uses middot-separated metrics
+- **WHEN** the pointer hovers over a timeline note
+- **THEN** the tooltip SHALL show `"{label} · Cents: {cents:+.1} · Conf: {conf_pct:.0}%"` on one line
+
+### Requirement: Concise tab badge hover tooltip
+Hovering a tab badge SHALL retain note name, string position, and fret without showing the note's timestamp.
+
+#### Scenario: Tab badge tooltip omits timestamp
+- **WHEN** the pointer hovers over a tab badge
+- **THEN** the tooltip SHALL show note name, `"String N (label)"`, and fret, and SHALL NOT show a trailing timestamp

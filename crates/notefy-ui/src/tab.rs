@@ -96,6 +96,27 @@ fn find_event(events: &[NoteEvent], id: u64) -> Option<&NoteEvent> {
         .or_else(|| events.iter().find(|e| e.id == id))
 }
 
+fn variant_tooltip(min: u8, max: u8) -> String {
+    format!("Frets {min}–{max}")
+}
+
+fn badge_tooltip_text(
+    note: &TabNote,
+    profile: &InstrumentProfile,
+    accidental_style: notefy_dsp::AccidentalStyle,
+) -> String {
+    format!(
+        "{} · String {} ({}) · Fret {}",
+        midi_to_label(note.midi, accidental_style),
+        note.string_idx + 1,
+        profile
+            .string_labels
+            .get(note.string_idx)
+            .map_or("?", String::as_str),
+        note.fret
+    )
+}
+
 pub(crate) fn show(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
@@ -146,8 +167,6 @@ pub(crate) fn show(
     let profile = &state.tab_cache.profile;
     let omitted_count = arrangement.omitted_count;
     let string_count = profile.strings.len();
-    let view_start_sec = state.view_start_sec;
-    let span = state.view_span_sec;
 
     let mut variant_rects = Vec::new();
     let mut omitted_rect = Rect::NOTHING;
@@ -200,7 +219,7 @@ pub(crate) fn show(
         for (i, variant) in variants.iter().enumerate().rev() {
             let min = variant.notes.iter().map(|n| n.fret).min().unwrap_or(0);
             let max = variant.notes.iter().map(|n| n.fret).max().unwrap_or(0);
-            let tooltip = format!("Frets {min}–{max} · avg {:.1}", variant.mean_fret);
+            let tooltip = variant_tooltip(min, max);
             let btn = ui
                 .put(
                     egui::Rect::from_center_size(
@@ -212,6 +231,9 @@ pub(crate) fn show(
                 .on_hover_text(tooltip);
             variant_rects.push(btn.rect);
             right = btn.rect.left() - 4.0;
+            if btn.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
             if btn.clicked() {
                 actions.select_tab_variant = Some(i);
             }
@@ -235,6 +257,27 @@ pub(crate) fn show(
         Pos2::new(gutter_rect.right(), staff_rect.top()),
         staff_rect.max,
     );
+    let canvas_resp = ui.interact(
+        canvas_rect,
+        Id::new("tab_canvas_gestures"),
+        Sense::click_and_drag(),
+    );
+    let render_now_safe = timeline::finite_or(snapshot.now_sec, 0.0);
+    timeline::handle_canvas_gestures(
+        ui,
+        &canvas_resp,
+        state,
+        snapshot.events,
+        canvas_rect,
+        render_now_safe,
+        timeline::max_event_end(snapshot.events, render_now_safe),
+        false,
+    );
+    let arrangement = &state.tab_cache.arrangement;
+    let variants = &arrangement.variants;
+    let profile = &state.tab_cache.profile;
+    let view_start_sec = state.view_start_sec;
+    let span = state.view_span_sec;
     painter.rect_filled(gutter_rect, CornerRadius::ZERO, theme::PANEL_BG);
 
     // String lines, gutter labels, playhead.
@@ -344,25 +387,32 @@ fn paint_badge(
         return;
     }
     let view_end_sec = view_start_sec + span as f64;
-    let x = timeline::time_to_x(note.start_sec, view_end_sec, span, canvas_rect);
-    if !x.is_finite() {
-        return;
-    }
-    let w = theme::TAB_BADGE_MIN_WIDTH;
-    if x + w / 2.0 < canvas_rect.left() || x - w / 2.0 > canvas_rect.right() {
+    let event = find_event(snapshot.events, note.event_id);
+    let end_sec = match event {
+        Some(event) if event.is_active && snapshot.now_sec.is_finite() => {
+            snapshot.now_sec.max(note.start_sec)
+        }
+        Some(event) if event.is_active => note.start_sec,
+        Some(event) if event.end_sec.is_finite() => event.end_sec.max(note.start_sec),
+        _ => note.start_sec,
+    };
+    let x0 = timeline::time_to_x(note.start_sec, view_end_sec, span, canvas_rect);
+    let x1 = timeline::time_to_x(end_sec, view_end_sec, span, canvas_rect);
+    let w = (x1 - x0).max(theme::TAB_BADGE_MIN_WIDTH);
+    if !x0.is_finite() || !w.is_finite() {
         return;
     }
     let y = string_y(note.string_idx, string_count, staff_rect);
-    let rect = Rect::from_min_size(
-        Pos2::new(x - w / 2.0, y - badge_h / 2.0),
-        egui::vec2(w, badge_h),
-    );
+    let rect = Rect::from_min_size(Pos2::new(x0, y - badge_h / 2.0), egui::vec2(w, badge_h));
+    if rect.right() < canvas_rect.left() || rect.left() > canvas_rect.right() {
+        return;
+    }
     let clipped = rect.intersect(canvas_rect);
     if clipped.width() <= 0.0 || clipped.height() <= 0.0 {
         return;
     }
 
-    let active = find_event(snapshot.events, note.event_id).is_some_and(|e| e.is_active);
+    let active = event.is_some_and(|e| e.is_active);
     let highlighted = last_clicked
         .is_some_and(|(id, at)| id == note.event_id && at.elapsed() < timeline::CLICK_HIGHLIGHT);
     let (fill, text_color) = if active {
@@ -385,26 +435,25 @@ fn paint_badge(
         StrokeKind::Inside,
     );
     if badge_h >= 9.0 {
+        let (pos, align) = if w > theme::TAB_BADGE_MIN_WIDTH + 1.0 && clipped.left() == rect.left()
+        {
+            (
+                Pos2::new(clipped.left() + 4.0, clipped.center().y),
+                Align2::LEFT_CENTER,
+            )
+        } else {
+            (clipped.center(), Align2::CENTER_CENTER)
+        };
         painter.text(
-            clipped.center(),
-            Align2::CENTER_CENTER,
+            pos,
+            align,
             note.fret.to_string(),
             FontId::monospace((badge_h * 0.68).clamp(9.0, 13.0)),
             text_color,
         );
     }
 
-    let tooltip = format!(
-        "{} · String {} ({}) · Fret {} · {:.2}s",
-        midi_to_label(note.midi, snapshot.accidental_style),
-        note.string_idx + 1,
-        profile
-            .string_labels
-            .get(note.string_idx)
-            .map_or("?", String::as_str),
-        note.fret,
-        note.start_sec
-    );
+    let tooltip = badge_tooltip_text(note, profile, snapshot.accidental_style);
     let resp = ui
         .interact(
             clipped,
@@ -423,3 +472,6 @@ fn paint_badge(
     }
     badge_rects.push((note.event_id, clipped));
 }
+
+#[cfg(test)]
+mod tests;
