@@ -97,8 +97,8 @@ const DEFAULT_MPQN: u32 = 500_000;
 /// Decode a Standard MIDI File (Format 0 or 1) into `NoteEvent`s sorted by start time.
 ///
 /// Honours PPQN division and `0xFF 0x51` tempo events (default 120 BPM), running status,
-/// and pairs `NoteOn`/`NoteOff` per `(channel, pitch)` across all tracks (Format 1 tracks
-/// share one timeline). Unclosed notes end at the file's last tick. SMPTE-timed files and
+/// and pairs `NoteOn`/`NoteOff` per `(channel, pitch)` on one absolute-tick timeline merged
+/// across tracks. Unclosed notes end at their own track's final tick. SMPTE-timed files and
 /// malformed data return `Err`.
 pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
     if bytes.len() < 14 || &bytes[0..4] != b"MThd" {
@@ -124,11 +124,10 @@ pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
 
     let mut tempos = vec![(0u64, DEFAULT_MPQN)];
     let mut raw: Vec<(u64, u64, u8)> = Vec::new();
-    // (channel, key, start_tick), shared across tracks so Format 1 pairs span tracks.
-    let mut pending: Vec<(u8, u8, u64)> = Vec::new();
-    let mut last_tick = 0u64;
+    let mut msgs: Vec<NoteMsg> = Vec::new();
+    let mut track_ends = Vec::with_capacity(usize::from(track_count));
     let mut pos = header_end;
-    for _ in 0..track_count {
+    for track_idx in 0..usize::from(track_count) {
         let chunk = bytes
             .get(pos..pos + 8)
             .filter(|c| &c[0..4] == b"MTrk")
@@ -139,17 +138,30 @@ pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
             .checked_add(len)
             .filter(|e| *e <= bytes.len())
             .ok_or("truncated MIDI track data")?;
-        last_tick = last_tick.max(parse_track(
-            &bytes[pos..end],
-            &mut tempos,
-            &mut raw,
-            &mut pending,
-        )?);
+        let end_tick = parse_track(&bytes[pos..end], track_idx, &mut tempos, &mut msgs)?;
+        track_ends.push(end_tick);
         pos = end;
     }
-    // Unclosed notes end at the file's last tick (at least one tick long).
-    for (_, key, start) in pending {
-        raw.push((start, last_tick, key));
+
+    // Format 1 tracks share one timeline: pair notes in absolute-tick order, NoteOff first
+    // on equal ticks (stable sort keeps each track's own event order).
+    msgs.sort_by_key(|m| (m.tick, m.on, m.track));
+    let mut pending: Vec<(u8, u8, u64, usize)> = Vec::new();
+    for msg in msgs {
+        if msg.on {
+            pending.push((msg.channel, msg.key, msg.tick, msg.track));
+        } else if let Some(pos) = pending
+            .iter()
+            .position(|&(c, k, _, _)| c == msg.channel && k == msg.key)
+        {
+            // FIFO: a NoteOff closes the oldest pending same-key note.
+            let (_, _, start, _) = pending.remove(pos);
+            raw.push((start, msg.tick, msg.key));
+        }
+    }
+    // Unclosed notes end at their own track's final tick.
+    for (_, key, start, track) in pending {
+        raw.push((start, track_ends[track], key));
     }
 
     tempos.sort_unstable_by_key(|t| t.0);
@@ -176,13 +188,21 @@ pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
     Ok(events)
 }
 
-/// Read one track's events, pushing `(start_tick, end_tick, midi)` notes and tempo changes.
-/// Returns the track's final tick.
+/// A channel note message from one track, merged by absolute tick before pairing.
+struct NoteMsg {
+    tick: u64,
+    on: bool,
+    track: usize,
+    channel: u8,
+    key: u8,
+}
+
+/// Read one track's events, pushing tempo changes and note messages. Returns the final tick.
 fn parse_track(
     track: &[u8],
+    track_idx: usize,
     tempos: &mut Vec<(u64, u32)>,
-    notes: &mut Vec<(u64, u64, u8)>,
-    pending: &mut Vec<(u8, u8, u64)>,
+    msgs: &mut Vec<NoteMsg>,
 ) -> Result<u64, String> {
     let mut i = 0;
     let mut tick = 0u64;
@@ -227,17 +247,15 @@ fn parse_track(
                     0xC0 | 0xD0 => None,
                     _ => Some(read_byte(track, &mut i)?),
                 };
-                if status & 0xF0 == 0x90 && velocity.unwrap_or(0) > 0 {
-                    pending.push((channel, key, tick));
-                } else if status & 0xF0 == 0x80 || status & 0xF0 == 0x90 {
-                    // FIFO: a NoteOff closes the oldest pending same-key note.
-                    if let Some(pos) = pending
-                        .iter()
-                        .position(|&(c, k, _)| c == channel && k == key)
-                    {
-                        let (_, _, start) = pending.remove(pos);
-                        notes.push((start, tick, key));
-                    }
+                let on = status & 0xF0 == 0x90 && velocity.unwrap_or(0) > 0;
+                if status & 0xF0 == 0x80 || status & 0xF0 == 0x90 {
+                    msgs.push(NoteMsg {
+                        tick,
+                        on,
+                        track: track_idx,
+                        channel,
+                        key,
+                    });
                 }
             }
         }
@@ -422,6 +440,49 @@ mod tests {
         assert!((got[0].1 - 200.0).abs() < 1e-6, "first end {}", got[0].1);
         assert!((got[1].0 - 100.0).abs() < 1e-6, "second start {}", got[1].0);
         assert!((got[1].1 - 300.0).abs() < 1e-6, "second end {}", got[1].1);
+    }
+
+    #[test]
+    fn merges_format1_tracks_by_absolute_tick_before_pairing() {
+        // Track 0: NoteOn 60 at tick 100. Track 1: 62 on 0, off 50, then off 60 at 150.
+        // Track-order pairing would close the tick-100 note at 50; absolute order gives
+        // 62: 0-50 and 60: 100-150.
+        let late_on = [0x64, 0x90, 60, 100, 0x00, 0xFF, 0x2F, 0x00];
+        let early = [
+            0x00, 0x90, 62, 100, // on @ 0
+            0x32, 0x80, 62, 0, // off @ 50
+            0x64, 0x80, 60, 0, // off @ 150
+            0x00, 0xFF, 0x2F, 0x00,
+        ];
+        let parsed = midi_bytes_to_events(&smf(1, 480, &[&late_on, &early])).unwrap();
+        assert_eq!(parsed.len(), 2);
+        // 120 BPM, 480 PPQN => 960 ticks per second.
+        let ticks = |sec: f64| sec * 960.0;
+        assert_eq!(parsed[0].midi, 62);
+        assert!((ticks(parsed[0].start_sec) - 0.0).abs() < 1e-6);
+        assert!((ticks(parsed[0].end_sec) - 50.0).abs() < 1e-6);
+        assert_eq!(parsed[1].midi, 60);
+        assert!((ticks(parsed[1].start_sec) - 100.0).abs() < 1e-6);
+        assert!((ticks(parsed[1].end_sec) - 150.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn closes_unclosed_note_at_its_own_track_end() {
+        // Conductor track runs to tick 960; the open note's track ends at tick 100.
+        let conductor = [
+            0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20, // 120 BPM
+            0x87, 0x40, 0xFF, 0x2F, 0x00, // EndOfTrack @ 960
+        ];
+        let open = [0x00, 0x90, 60, 100, 0x64, 0xFF, 0x2F, 0x00]; // EndOfTrack @ 100
+        let parsed = midi_bytes_to_events(&smf(1, 480, &[&conductor, &open])).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].midi, 60);
+        assert_eq!(parsed[0].start_sec, 0.0);
+        assert!(
+            (parsed[0].end_sec * 960.0 - 100.0).abs() < 1e-6,
+            "unclosed note should end at its track's tick 100, got {}",
+            parsed[0].end_sec
+        );
     }
 
     #[test]
