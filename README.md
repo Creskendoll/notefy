@@ -163,9 +163,9 @@ xtask/             # nih_plug_xtask bundler
 - **Repeated notes**: fast re-attacks of the same pitch without a silent gap merge into one note event.
 - **Audio-time scrolling**: the timeline advances with audio samples and pauses when host transport is paused (with **Sync Transport** enabled by default) or when the host stops calling `process()`.
 
-## Iteration 2 Roadmap
+## Roadmap
 
-- Guitar tab / fretboard mapping (out of scope for Iteration 1).
+- Guitar tab / fretboard mapping (planned in `openspec/changes/guitar-tab-visualization/`).
 
 ## Troubleshooting
 
