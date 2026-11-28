@@ -8,7 +8,8 @@ use std::cmp::Ordering;
 
 use super::{
     InstrumentProfile, TabArrangement, TabNote, TabVariant, CHORD_WINDOW_SEC, MAX_CLUSTER_FRETS,
-    MAX_TAB_VARIANTS, MAX_ZONE_CANDIDATES, MIN_VARIANT_MEAN_GAP, OVERLAP_TOLERANCE_SEC,
+    MAX_ENUMERATED_VOICINGS, MAX_TAB_VARIANTS, MAX_ZONE_CANDIDATES, MIN_VARIANT_MEAN_GAP,
+    OVERLAP_TOLERANCE_SEC,
 };
 
 const W_ZONE: f32 = 4.0;
@@ -226,11 +227,17 @@ fn backtrack(
     current: &mut Voicing,
     out: &mut Vec<Voicing>,
 ) {
+    if out.len() >= MAX_ENUMERATED_VOICINGS {
+        return;
+    }
     if idx == notes.len() {
         out.push(current.clone());
         return;
     }
     for &(string_idx, fret) in &notes[idx].positions {
+        if out.len() >= MAX_ENUMERATED_VOICINGS {
+            break;
+        }
         if used[string_idx] {
             continue;
         }
@@ -516,4 +523,26 @@ fn has_open(v: &Voicing) -> bool {
 
 fn max_fret_of(v: &Voicing) -> u8 {
     v.iter().map(|&(_, fret)| fret).max().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voicing_enumeration_is_capped_and_deterministic() {
+        let notes: Vec<Note> = (0..8)
+            .map(|idx| Note {
+                id: idx,
+                midi: 60 + idx as u8,
+                start_sec: 0.0,
+                end_sec: 0.0,
+                confidence: 1.0,
+                positions: (0..12).map(|string_idx| (string_idx, 0)).collect(),
+            })
+            .collect();
+        let first = enumerate_voicings(&notes);
+        assert_eq!(first.len(), MAX_ENUMERATED_VOICINGS);
+        assert_eq!(enumerate_voicings(&notes), first);
+    }
 }
