@@ -421,6 +421,40 @@ fn actions_are_one_frame_pulses() {
 }
 
 #[test]
+fn clicking_buttons_does_not_retain_focus_or_consume_space() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = NotefyUi::new();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let snap = base_snapshot(5.0);
+
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    let clear = ui.last_menu_rects.clear;
+    let clicked = click_at(&ctx, &mut ui, &snap, rect, clear.center());
+    assert!(clicked.clear_history, "test must click Clear");
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    assert!(!ctx.wants_keyboard_input());
+
+    let actions = run_frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        rect,
+        vec![egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: Some(egui::Key::Space),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(!actions.clear_history, "Space must not activate Clear");
+    assert_eq!(actions, UiActions::default());
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    assert!(!ctx.wants_keyboard_input());
+}
+
+#[test]
 fn dropped_file_populates_ui_actions() {
     let ctx = egui::Context::default();
     apply_theme(&ctx);
@@ -580,7 +614,30 @@ fn file_menu_open_audio_emits_action() {
 }
 
 #[test]
-fn file_menu_export_midi_disabled_when_empty_and_enabled_with_events() {
+fn file_menu_open_midi_emits_action() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui_state = NotefyUi::new();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let snap = base_snapshot(5.0);
+
+    let menu = open_file_menu(&ctx, &mut ui_state, &snap, rect);
+    assert!(menu.open_midi.width() > 0.0, "Open MIDI... item must exist");
+    assert!(
+        menu.open_midi.top() >= menu.open.bottom(),
+        "Open MIDI... must follow Open Audio..."
+    );
+
+    let act = click_at(&ctx, &mut ui_state, &snap, rect, menu.open_midi.center());
+    assert!(act.open_midi);
+    assert!(!act.open_audio);
+
+    let next = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+    assert!(!next.open_midi);
+}
+
+#[test]
+fn file_menu_export_and_copy_midi_disabled_when_empty_and_enabled_with_events() {
     let ctx = egui::Context::default();
     apply_theme(&ctx);
     let mut ui_state = NotefyUi::new();
@@ -839,6 +896,54 @@ fn confidence_meter_fits_inside_hud_band_when_enabled() {
     let r = ui.last_hud_rects;
     assert!(r.conf_bar.width() > 0.0 && r.conf_bar.height() > 0.0);
     assert_eq!(r.conf_fill.width(), 0.0);
+}
+
+#[test]
+fn compact_hud_rects_fit_inside_sixty_pixels_without_overlap() {
+    for (w, h) in [(900.0, 300.0), (480.0, 300.0)] {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut ui = NotefyUi::new();
+        ui.set_show_confidence_meter(true);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+        let snapshot = VisualizerSnapshot {
+            active_note: Some(CHORD[0]),
+            active_notes: &CHORD,
+            ..base_snapshot(5.0)
+        };
+
+        let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
+        let hud = ui.last_hud_rects;
+        for (name, item) in [
+            ("confidence", hud.conf_bar),
+            ("tuning", hud.tuning_bar),
+            ("pills", hud.pills),
+        ] {
+            assert!(
+                item.width() > 0.0 && item.height() > 0.0,
+                "{name}: {item:?}"
+            );
+            let top = item.top() - theme::MENU_BAR_HEIGHT;
+            let bottom = item.bottom() - theme::MENU_BAR_HEIGHT;
+            assert!(
+                top >= 0.0 && bottom <= theme::HUD_HEIGHT,
+                "{name} {item:?} outside local HUD range [0, {}]",
+                theme::HUD_HEIGHT
+            );
+        }
+        assert!(
+            hud.pills.bottom() <= hud.tuning_bar.top(),
+            "pills {:?} overlap tuning bar {:?}",
+            hud.pills,
+            hud.tuning_bar
+        );
+        assert!(
+            hud.tuning_bar.bottom() <= hud.conf_bar.top(),
+            "tuning bar {:?} overlaps confidence bar {:?}",
+            hud.tuning_bar,
+            hud.conf_bar
+        );
+    }
 }
 
 /// One note block (id 7, A4) at 4..6 s.
