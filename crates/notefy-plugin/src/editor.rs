@@ -3,6 +3,7 @@
 use crate::clip::{
     copy_midi_to_clipboard, export_midi_to_path, ClipAnalysisJob, ClipJobUpdate, ClipSource,
 };
+use crate::instruments::InstrumentStore;
 use crate::params::{AccidentalStyleParam, NotefyParams};
 use crate::pipeline::{AudioShared, UiPipeline};
 use crate::settings;
@@ -11,10 +12,11 @@ use nih_plug::prelude::Editor;
 use nih_plug::prelude::{GuiContext, ParentWindowHandle};
 use nih_plug_egui::egui::{self, Vec2};
 use nih_plug_egui::{create_egui_editor, resizable_window::ResizableWindow};
+use notefy_dsp::tab::InstrumentAction;
 use notefy_dsp::tracker::TrackerConfig;
 use notefy_dsp::PitchFrame;
 use notefy_ui::{NotefyUi, UiActions};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
@@ -90,6 +92,16 @@ fn clip_name(path: &Path) -> String {
         || "audio".to_owned(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+fn apply_instrument_action(
+    instruments: &mut InstrumentStore,
+    persisted_field: &RwLock<String>,
+    action: InstrumentAction,
+) {
+    if let Err(err) = instruments.apply_action(action, persisted_field) {
+        nih_plug::nih_log!("Notefy: instrument action failed: {err}");
+    }
 }
 
 /// Decode + analyze `source` in the background, replacing (and cancelling) any previous job.
@@ -175,6 +187,8 @@ struct EditorUserState {
     drops: DropQueue,
     /// In-flight background clip analysis; replacing or dropping it cancels it.
     clip_job: Mutex<Option<ClipAnalysisJob>>,
+    instruments: InstrumentStore,
+    last_instrument_rev: u64,
 }
 
 pub fn create(
@@ -187,6 +201,10 @@ pub fn create(
     let drops: DropQueue = Arc::default();
     let mut pipeline = UiPipeline::new(consumer, &shared);
     pipeline.set_audition_tx(audition_tx);
+    let instruments = InstrumentStore::load(
+        crate::instruments::default_config_path(),
+        &params.tab_instrument.read(),
+    );
     let user_state = EditorUserState {
         ui: NotefyUi::new(),
         pipeline: Mutex::new(pipeline),
@@ -195,6 +213,8 @@ pub fn create(
         dialogs: Arc::new(Dialogs::default()),
         drops: drops.clone(),
         clip_job: Mutex::new(None),
+        instruments,
+        last_instrument_rev: 0,
     };
 
     let inner = create_egui_editor(
@@ -237,8 +257,25 @@ pub fn create(
                         state.ui.set_tab_variant(tab_variant_param_to_idx(
                             state.params.tab_variant.value(),
                         ));
+                        let revision = state.instruments.revision();
+                        if state.last_instrument_rev != revision {
+                            state.ui.set_instrument_state(
+                                state.instruments.entries(),
+                                state.instruments.active_id().to_owned(),
+                                state.instruments.working_profile().clone(),
+                            );
+                            state.last_instrument_rev = revision;
+                        }
                         state.ui.show(ui, &snapshot)
                     };
+
+                    if let Some(action) = actions.instrument_action {
+                        apply_instrument_action(
+                            &mut state.instruments,
+                            &state.params.tab_instrument,
+                            action,
+                        );
+                    }
 
                     if actions.toggle_accidental_style {
                         let next = match state.params.accidental_style.value() {
@@ -689,5 +726,32 @@ mod tests {
         assert_eq!(tab_variant_idx_to_param(3), 3);
         assert_eq!(tab_variant_idx_to_param(99), 3);
         assert_eq!(tab_variant_idx_to_param(usize::MAX), 3);
+    }
+
+    #[test]
+    fn editor_instrument_action_updates_store_and_persisted_param() {
+        let mut instruments = InstrumentStore::load(None, "");
+        let persisted = RwLock::new(String::new());
+
+        apply_instrument_action(
+            &mut instruments,
+            &persisted,
+            InstrumentAction::SaveAsNew {
+                name: "Drop D".to_owned(),
+                strings: vec![64, 59, 55, 50, 45, 38],
+                max_fret: 24,
+            },
+        );
+
+        assert_eq!(instruments.active_id(), "custom:1");
+        assert_eq!(
+            instruments.working_profile().strings,
+            vec![64, 59, 55, 50, 45, 38]
+        );
+        let snapshot = notefy_dsp::tab::ActiveInstrumentSnapshot::from_json(&persisted.read())
+            .expect("instrument action should persist a valid snapshot");
+        assert_eq!(snapshot.id, "custom:1");
+        assert_eq!(snapshot.name, "Drop D");
+        assert_eq!(snapshot.strings, vec![64, 59, 55, 50, 45, 38]);
     }
 }
