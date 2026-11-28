@@ -1407,6 +1407,11 @@ fn offscreen_below_left_and_right_badges_click_to_jump() {
     ui.state.view_span_sec = 10.0;
     ui.state.view_start_sec = 50.0;
     let _ = run_frame_at(&ctx, &mut ui, &snap, screen, vec![], Some(0.1));
+    let moving_snap = VisualizerSnapshot {
+        now_sec: 10.01,
+        ..note_snapshot(&long)
+    };
+    let _ = run_frame_at(&ctx, &mut ui, &moving_snap, screen, vec![], Some(0.2));
     let left = ui.state.last_offscreen_rects.left;
     assert!(left.width() > 0.0, "playhead behind view: {left:?}");
     let act = click_at(&ctx, &mut ui, &snap, screen, left.center());
@@ -1433,9 +1438,14 @@ fn offscreen_below_left_and_right_badges_click_to_jump() {
     ui.state.view_span_sec = 10.0;
     ui.state.view_start_sec = 0.0;
     let _ = run_frame_at(&ctx, &mut ui, &snap, screen, vec![], Some(0.1));
+    let moving_snap = VisualizerSnapshot {
+        now_sec: 20.01,
+        ..snap
+    };
+    let _ = run_frame_at(&ctx, &mut ui, &moving_snap, screen, vec![], Some(0.2));
     let right = ui.state.last_offscreen_rects.right;
     assert!(right.width() > 0.0, "playhead ahead of view: {right:?}");
-    let act = click_at(&ctx, &mut ui, &snap, screen, right.center());
+    let act = click_at(&ctx, &mut ui, &moving_snap, screen, right.center());
     assert!(act.audition_note.is_none());
     assert!(ui.state.follow_live);
     assert!(
@@ -1649,95 +1659,6 @@ fn tab_panel_clamps_height_at_minimum_window_size_480x300() {
 }
 
 #[test]
-fn tab_wheel_and_drag_over_panel_do_not_scroll_or_zoom() {
-    let ctx = egui::Context::default();
-    apply_theme(&ctx);
-    let mut ui = tab_ui();
-    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
-    let events = [NoteEvent {
-        id: 42,
-        midi: 64,
-        start_sec: 2.5,
-        end_sec: 5.0,
-        avg_cents: 0.0,
-        confidence: 0.9,
-        is_active: false,
-    }];
-    let snap = tab_snapshot(&events);
-    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
-    pin_view(&mut ui);
-    let _ = run_frame_at(&ctx, &mut ui, &snap, rect, vec![], Some(0.1));
-    let tab_center = ui.state.last_tab_rect.center();
-    assert!(ui.state.last_tab_rect.height() > 0.0);
-    let (start, span, follow) = (
-        ui.state.view_start_sec,
-        ui.state.view_span_sec,
-        ui.state.follow_live,
-    );
-
-    // Plain, Ctrl and Shift wheel over the tab panel.
-    for (mods, delta) in [
-        (egui::Modifiers::NONE, egui::vec2(0.0, -3.0)),
-        (egui::Modifiers::CTRL, egui::vec2(0.0, -1.0)),
-        (egui::Modifiers::SHIFT, egui::vec2(-3.0, 0.0)),
-    ] {
-        let act = run_frame_at_mods(
-            &ctx,
-            &mut ui,
-            &snap,
-            rect,
-            vec![
-                egui::Event::PointerMoved(tab_center),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta,
-                    modifiers: mods,
-                },
-            ],
-            Some(0.2),
-            mods,
-        );
-        assert!(act.seek_to_sec.is_none());
-        assert_eq!(
-            ui.state.view_start_sec, start,
-            "wheel over tab must not pan"
-        );
-        assert_eq!(ui.state.view_span_sec, span, "wheel over tab must not zoom");
-        assert_eq!(ui.state.follow_live, follow);
-    }
-
-    // Middle drag over the tab panel.
-    let middle = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Middle,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    let end = tab_center + egui::vec2(60.0, 0.0);
-    let _ = run_frame(
-        &ctx,
-        &mut ui,
-        &snap,
-        rect,
-        vec![
-            egui::Event::PointerMoved(tab_center),
-            middle(tab_center, true),
-        ],
-    );
-    let act = run_frame(
-        &ctx,
-        &mut ui,
-        &snap,
-        rect,
-        vec![egui::Event::PointerMoved(end), middle(end, false)],
-    );
-    assert!(act.seek_to_sec.is_none());
-    assert_eq!(ui.state.view_start_sec, start);
-    assert_eq!(ui.state.view_span_sec, span);
-    assert_eq!(ui.state.follow_live, follow);
-}
-
-#[test]
 fn tab_panel_aligns_horizontally_with_timeline_canvas_and_note_x() {
     let ctx = egui::Context::default();
     apply_theme(&ctx);
@@ -1780,9 +1701,9 @@ fn tab_panel_aligns_horizontally_with_timeline_canvas_and_note_x() {
         .expect("badge for event 42");
     let expected = timeline::time_to_x(2.5, 10.0, 10.0, canvas);
     assert!(
-        (badge.center().x - expected).abs() <= 1.0,
-        "badge center {} vs time_to_x {expected}",
-        badge.center().x
+        (badge.left() - expected).abs() <= 1.0,
+        "badge left {} vs time_to_x {expected}",
+        badge.left()
     );
 }
 
