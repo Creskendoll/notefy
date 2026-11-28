@@ -5,12 +5,14 @@
 //! - `L`: toggle sustained long-note test
 //! - `E`: toggle hostile edge-case snapshot (NaN/inf, end < start, out-of-range MIDI, 100k events)
 //! - `C`: toggle the opt-in confidence meter (hidden by default)
+//! - `T`: toggle the guitar tab panel
 //! - `P`: toggle the polyphonic chord demo (C4–E4–G4 triad over a sustained C3 bass)
 //!
 //! The top seek bar requests playback jumps via `UiActions::seek_to_sec`.
 //!
 //! `--screenshot <path>` renders a few seconds, saves a PNG of the window, and exits.
 //! `--poly` starts in the polyphonic chord demo.
+//! `--tab` starts with the guitar tab panel visible (combinable with `--poly` and `--screenshot`).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -231,6 +233,8 @@ struct PreviewApp {
     long_note_mode: bool,
     poly_mode: bool,
     edge_case_mode: bool,
+    show_tab: bool,
+    tab_variant: usize,
     hostile_events: Vec<NoteEvent>,
     fps_last_update: Instant,
     fps_frames: u32,
@@ -239,7 +243,7 @@ struct PreviewApp {
 }
 
 impl PreviewApp {
-    fn new(screenshot: Option<PathBuf>, poly: bool) -> Self {
+    fn new(screenshot: Option<PathBuf>, poly: bool, tab: bool) -> Self {
         let now = Instant::now();
         let mut hostile_events = Vec::with_capacity(100_000);
         for i in 0..100_000u64 {
@@ -272,6 +276,7 @@ impl PreviewApp {
                 let mut ui = NotefyUi::new();
                 // Screenshot runs show the meter so the capture includes it.
                 ui.set_show_confidence_meter(screenshot.is_some());
+                ui.set_show_tab(tab);
                 ui
             },
             started_at: now,
@@ -285,6 +290,8 @@ impl PreviewApp {
             long_note_mode: false,
             poly_mode: poly,
             edge_case_mode: false,
+            show_tab: tab,
+            tab_variant: 0,
             hostile_events,
             fps_last_update: now,
             fps_frames: 0,
@@ -478,7 +485,7 @@ impl PreviewApp {
                 ""
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                "Notefy Preview — {fps} FPS{mode} | Space: Silence  L: Long  P: Poly  E: Edge  C: Conf"
+                "Notefy Preview — {fps} FPS{mode} | Space: Silence  L: Long  P: Poly  E: Edge  C: Conf  T: Tab"
             )));
             self.fps_frames = 0;
             self.fps_last_update = Instant::now();
@@ -519,6 +526,9 @@ impl eframe::App for PreviewApp {
                 let show = !self.ui.show_confidence_meter();
                 self.ui.set_show_confidence_meter(show);
             }
+            if i.key_pressed(egui::Key::T) {
+                self.show_tab = !self.show_tab;
+            }
         });
         if was_poly && !self.poly_mode {
             // Drop the rebuilt poly board so normal history starts clean.
@@ -534,6 +544,8 @@ impl eframe::App for PreviewApp {
         }
 
         let mut actions = notefy_ui::UiActions::default();
+        self.ui.set_show_tab(self.show_tab);
+        self.ui.set_tab_variant(self.tab_variant);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
@@ -588,6 +600,12 @@ impl eframe::App for PreviewApp {
         }
         if let Some(id) = actions.delete_note_id {
             self.events.retain(|e| e.id != id);
+        }
+        if actions.toggle_tab {
+            self.show_tab = !self.show_tab;
+        }
+        if let Some(idx) = actions.select_tab_variant {
+            self.tab_variant = idx;
         }
 
         if let Some(path) = self.screenshot.clone() {
@@ -681,15 +699,18 @@ fn save_png(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result
 fn main() -> eframe::Result {
     let mut screenshot = None;
     let mut poly = false;
+    let mut tab = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
             screenshot = Some(PathBuf::from(args.next().unwrap_or_else(|| {
-                eprintln!("usage: preview [--poly] [--screenshot <path>]");
+                eprintln!("usage: preview [--poly] [--tab] [--screenshot <path>]");
                 std::process::exit(2);
             })));
         } else if arg == "--poly" {
             poly = true;
+        } else if arg == "--tab" {
+            tab = true;
         }
     }
 
@@ -705,7 +726,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             notefy_ui::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(PreviewApp::new(screenshot, poly)))
+            Ok(Box::new(PreviewApp::new(screenshot, poly, tab)))
         }),
     )
 }

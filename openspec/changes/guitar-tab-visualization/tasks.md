@@ -95,7 +95,7 @@ Multiple coding agents can implement this change concurrently by following the w
 
 > **Blocked by:** Sections 2, 3. **Parallel with:** Section 5.
 
-- [ ] 6.1 Update `crates/notefy-ui/examples/preview.rs` to hold `show_tab: bool` and `tab_variant: usize`, handle `UiActions::toggle_tab` and `UiActions::select_tab_variant`, bind keyboard `T` to toggle the tab panel, and accept a `--tab` CLI flag (combinable with `--poly` and `--screenshot <path>`). Verify compilation and run `cargo run -p notefy-ui --example preview -- --tab --screenshot target/tab_preview.png` (`[AGENT]`).
+- [x] 6.1 Update `crates/notefy-ui/examples/preview.rs` to hold `show_tab: bool` and `tab_variant: usize`, handle `UiActions::toggle_tab` and `UiActions::select_tab_variant`, bind keyboard `T` to toggle the tab panel, and accept a `--tab` CLI flag (combinable with `--poly` and `--screenshot <path>`). Verify compilation and run `cargo run -p notefy-ui --example preview -- --tab --screenshot target/tab_preview.png` (`[AGENT]`).
 
 ---
 
