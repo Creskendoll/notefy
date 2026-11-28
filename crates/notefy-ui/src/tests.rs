@@ -435,6 +435,42 @@ fn clicking_buttons_does_not_retain_focus_or_consume_space() {
     assert_eq!(ctx.memory(|memory| memory.focused()), None);
     assert!(!ctx.wants_keyboard_input());
 
+    let mut view_state = NotefyViewState::new();
+    let mut actions = UiActions::default();
+    let mut render_menu = |events| {
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    ui.vertical(|ui| {
+                        let _ = draw_menu_bar(ui, &snap, &mut view_state, &mut actions);
+                    });
+                });
+        });
+    };
+    render_menu(vec![]);
+    render_menu(vec![egui::Event::Key {
+        key: egui::Key::Tab,
+        physical_key: Some(egui::Key::Tab),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(
+        ctx.memory(|memory| memory.focused()).is_some(),
+        "Tab navigation must focus a menu widget"
+    );
+    assert!(ctx.wants_keyboard_input());
+
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    assert!(!ctx.wants_keyboard_input());
+
     let actions = run_frame(
         &ctx,
         &mut ui,

@@ -10,6 +10,8 @@ pub(crate) mod tab;
 pub mod theme;
 pub mod timeline;
 
+const COPY_MIDI_TOOLTIP: &str = "Copy notes as Standard MIDI File (in FL Studio: Piano Roll menu -> File -> Paste from MIDI clipboard / Shift+Ctrl+V)";
+
 /// Progress of an audio file being decoded/analyzed in the background.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadingProgress {
@@ -447,9 +449,8 @@ fn draw_menu_bar(
                             !snapshot.events.is_empty(),
                             egui::Button::new("Copy MIDI"),
                         )
-                        .on_hover_text(
-                            "Copy notes as Standard MIDI File (in FL Studio: Piano Roll menu -> File -> Paste from MIDI clipboard / Shift+Ctrl+V)",
-                        );
+                        .on_hover_text(COPY_MIDI_TOOLTIP)
+                        .on_disabled_hover_text(COPY_MIDI_TOOLTIP);
                     let copy = with_hand_cursor(ui, copy);
                     rects.copy_midi = copy.rect;
                     if copy.clicked() {
