@@ -143,9 +143,9 @@ pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
         pos = end;
     }
 
-    // Format 1 tracks share one timeline: pair notes in absolute-tick order, NoteOff first
-    // on equal ticks (stable sort keeps each track's own event order).
-    msgs.sort_by_key(|m| (m.tick, m.on, m.track));
+    // Format 1 tracks share one timeline: pair notes in absolute-tick order. The stable sort
+    // keeps each track's own event order for equal ticks.
+    msgs.sort_by_key(|m| (m.tick, m.track));
     let mut pending: Vec<(u8, u8, u64, usize)> = Vec::new();
     for msg in msgs {
         if msg.on {
@@ -464,6 +464,27 @@ mod tests {
         assert_eq!(parsed[1].midi, 60);
         assert!((ticks(parsed[1].start_sec) - 100.0).abs() < 1e-6);
         assert!((ticks(parsed[1].end_sec) - 150.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn keeps_same_track_order_for_equal_tick_note_on_off() {
+        // One track: NoteOn then NoteOff on the same key at tick 480, EndOfTrack at 960.
+        // Off-first sorting would ignore the NoteOff and stretch the note to tick 960.
+        let track = [
+            0x83, 0x60, 0x90, 60, 100, // on @ 480
+            0x00, 0x80, 60, 0, // off @ 480
+            0x83, 0x60, 0xFF, 0x2F, 0x00, // EndOfTrack @ 960
+        ];
+        let parsed = midi_bytes_to_events(&smf(0, 480, &[&track])).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].midi, 60);
+        // 120 BPM, 480 PPQN => 960 ticks per second; a zero-length note lasts one tick.
+        assert!((parsed[0].start_sec * 960.0 - 480.0).abs() < 1e-6);
+        assert!(
+            (parsed[0].end_sec * 960.0 - 481.0).abs() < 1e-6,
+            "expected one-tick note, got end tick {}",
+            parsed[0].end_sec * 960.0
+        );
     }
 
     #[test]
