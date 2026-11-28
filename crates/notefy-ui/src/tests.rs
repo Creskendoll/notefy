@@ -1965,6 +1965,48 @@ fn tab_fret_badge_click_emits_audition_note() {
 }
 
 #[test]
+fn tab_badge_click_auditions_with_unsorted_event_ids() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = tab_ui();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    // Ids descending: binary search alone would miss event 42.
+    let events = [
+        NoteEvent {
+            id: 42,
+            midi: 64,
+            start_sec: 2.5,
+            end_sec: 5.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: false,
+        },
+        NoteEvent {
+            id: 7,
+            midi: 60,
+            start_sec: 1.0,
+            end_sec: 2.0,
+            avg_cents: 0.0,
+            confidence: 0.9,
+            is_active: false,
+        },
+    ];
+    let snap = tab_snapshot(&events);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    pin_view(&mut ui);
+    let _ = run_frame_at(&ctx, &mut ui, &snap, rect, vec![], Some(0.1));
+    let badge = ui
+        .state
+        .last_tab_badge_rects
+        .iter()
+        .find(|(id, _)| *id == 42)
+        .map(|(_, r)| *r)
+        .expect("badge for event 42");
+    let act = click_at(&ctx, &mut ui, &snap, rect, badge.center());
+    assert_eq!(act.audition_note.map(|e| e.id), Some(42));
+}
+
+#[test]
 fn tab_cache_skips_recompute_when_unchanged_or_live_note_sustains() {
     let events = [NoteEvent {
         id: 1,

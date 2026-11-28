@@ -3,9 +3,7 @@
 use std::time::Instant;
 
 use egui::{Align2, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind};
-use notefy_dsp::tab::{
-    generate_tab_variants, InstrumentProfile, TabArrangement, TabNote, TabVariant,
-};
+use notefy_dsp::tab::{generate_tab_variants, InstrumentProfile, TabArrangement, TabNote};
 use notefy_dsp::{midi_to_label, NoteEvent};
 
 use crate::{theme, timeline, NotefyViewState, UiActions, VisualizerSnapshot};
@@ -35,6 +33,7 @@ impl TabCache {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn profile(&self) -> &InstrumentProfile {
         &self.profile
     }
@@ -106,6 +105,7 @@ fn find_event(events: &[NoteEvent], id: u64) -> Option<&NoteEvent> {
         .binary_search_by_key(&id, |e| e.id)
         .ok()
         .map(|i| &events[i])
+        .or_else(|| events.iter().find(|e| e.id == id))
 }
 
 pub(crate) fn show(
@@ -126,11 +126,15 @@ pub(crate) fn show(
         return;
     }
 
-    let profile = state.tab_cache.profile().clone();
-    let arrangement = state.tab_cache.update(snapshot.events).clone();
-    let variants: Vec<TabVariant> = arrangement.variants;
+    state.tab_cache.update(snapshot.events);
+    let arrangement = &state.tab_cache.arrangement;
+    let profile = &state.tab_cache.profile;
+    let variants = &arrangement.variants;
     let omitted_count = arrangement.omitted_count;
     let string_count = profile.strings.len();
+    let tab_variant = state.tab_variant;
+    let view_start_sec = state.view_start_sec;
+    let span = state.view_span_sec;
 
     let painter = ui.painter_at(panel);
     painter.rect_filled(panel, CornerRadius::ZERO, theme::BG);
@@ -159,8 +163,8 @@ pub(crate) fn show(
     painter.rect_filled(header_rect, CornerRadius::ZERO, theme::PANEL_BG);
     painter.rect_filled(gutter_rect, CornerRadius::ZERO, theme::PANEL_BG);
 
-    let effective = if state.tab_variant < variants.len() {
-        state.tab_variant
+    let effective = if tab_variant < variants.len() {
+        tab_variant
     } else {
         0
     };
@@ -244,10 +248,9 @@ pub(crate) fn show(
         );
     }
 
-    let span = state.view_span_sec;
-    let view_end_sec = state.view_start_sec + span as f64;
+    let view_end_sec = view_start_sec + span as f64;
     if snapshot.now_sec.is_finite()
-        && snapshot.now_sec >= state.view_start_sec
+        && snapshot.now_sec >= view_start_sec
         && snapshot.now_sec <= view_end_sec
     {
         let px = timeline::time_to_x(snapshot.now_sec, view_end_sec, span, canvas_rect);
@@ -273,14 +276,16 @@ pub(crate) fn show(
                     ui,
                     &painter,
                     snapshot,
-                    state,
+                    &mut state.last_clicked,
                     actions,
                     note,
-                    &profile,
+                    profile,
                     canvas_rect,
                     staff_rect,
                     string_count,
                     badge_h,
+                    view_start_sec,
+                    span,
                     &mut badge_rects,
                 );
             }
@@ -304,7 +309,7 @@ fn paint_badge(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     snapshot: &VisualizerSnapshot<'_>,
-    state: &mut NotefyViewState,
+    last_clicked: &mut Option<(u64, Instant)>,
     actions: &mut UiActions,
     note: &TabNote,
     profile: &InstrumentProfile,
@@ -312,13 +317,14 @@ fn paint_badge(
     staff_rect: Rect,
     string_count: usize,
     badge_h: f32,
+    view_start_sec: f64,
+    span: f32,
     badge_rects: &mut Vec<(u64, Rect)>,
 ) {
     if !note.start_sec.is_finite() || note.string_idx >= string_count {
         return;
     }
-    let span = state.view_span_sec;
-    let view_end_sec = state.view_start_sec + span as f64;
+    let view_end_sec = view_start_sec + span as f64;
     let x = timeline::time_to_x(note.start_sec, view_end_sec, span, canvas_rect);
     if !x.is_finite() {
         return;
@@ -338,8 +344,7 @@ fn paint_badge(
     }
 
     let active = find_event(snapshot.events, note.event_id).is_some_and(|e| e.is_active);
-    let highlighted = state
-        .last_clicked
+    let highlighted = last_clicked
         .is_some_and(|(id, at)| id == note.event_id && at.elapsed() < timeline::CLICK_HIGHLIGHT);
     let (fill, text_color) = if active {
         (theme::ACTIVE_NOTE, theme::BLOCK_LABEL_TEXT)
@@ -393,7 +398,7 @@ fn paint_badge(
     }
     if resp.clicked() {
         if let Some(ev) = find_event(snapshot.events, note.event_id) {
-            state.last_clicked = Some((ev.id, Instant::now()));
+            *last_clicked = Some((ev.id, Instant::now()));
             actions.audition_note = Some(*ev);
         }
     }
