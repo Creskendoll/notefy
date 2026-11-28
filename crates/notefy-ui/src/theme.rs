@@ -44,7 +44,6 @@ pub const TAB_PANEL_HEIGHT: f32 = 148.0;
 pub const TAB_MIN_PANEL_HEIGHT: f32 = 48.0;
 pub const TAB_HEADER_HEIGHT: f32 = 24.0;
 pub const TAB_MAX_HEIGHT_FRAC: f32 = 0.60;
-pub const TAB_BOTTOM_MARGIN: f32 = 6.0;
 pub const TAB_SPLITTER_HIT_HEIGHT: f32 = 6.0;
 pub const TAB_BADGE_MIN_WIDTH: f32 = 18.0;
 pub const TAB_BADGE_HEIGHT: f32 = 15.0;

@@ -679,7 +679,6 @@ fn menu_bar_has_dividers_between_all_buttons() {
         ("File", r.file),
         ("Follow Host", r.follow_host),
         ("Auto-Focus", r.auto_focus),
-        ("Tab", r.tab),
         ("Clear", r.clear),
         ("#/b", r.accidental),
     ];
@@ -718,7 +717,6 @@ fn hovering_top_bar_buttons_sets_pointing_hand() {
         ("File", r.file),
         ("Follow Host", r.follow_host),
         ("Auto-Focus", r.auto_focus),
-        ("Tab", r.tab),
         ("Clear", r.clear),
         ("#/b", r.accidental),
     ];
@@ -1712,7 +1710,7 @@ fn tab_snapshot(events: &[NoteEvent]) -> VisualizerSnapshot<'_> {
 }
 
 #[test]
-fn tab_panel_hidden_by_default_and_top_bar_button_emits_toggle() {
+fn tab_panel_header_toggles_expanded_state() {
     let ctx = egui::Context::default();
     apply_theme(&ctx);
     let mut ui = NotefyUi::new();
@@ -1720,17 +1718,56 @@ fn tab_panel_hidden_by_default_and_top_bar_button_emits_toggle() {
     let snap = tab_snapshot(&[]);
     assert!(!ui.show_tab());
     let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
-    assert_eq!(ui.state.last_tab_rect, egui::Rect::NOTHING);
-    let tab_pos = ui.last_menu_rects.tab.center();
-    assert!(
-        ui.last_menu_rects.tab.width() > 0.0,
-        "Tab button must exist"
+
+    // Collapsed: header bar only, no staff, no variant buttons.
+    let collapsed = egui::Rect::from_min_size(
+        egui::Pos2::new(0.0, rect.bottom() - theme::TAB_HEADER_HEIGHT - 1.0),
+        egui::vec2(900.0, theme::TAB_HEADER_HEIGHT + 1.0),
     );
-    let act = click_at(&ctx, &mut ui, &snap, rect, tab_pos);
+    assert!(
+        (ui.state.last_tab_rect.height() - collapsed.height()).abs() < 0.5,
+        "collapsed panel must be the header bar: {:?}",
+        ui.state.last_tab_rect
+    );
+    assert!(
+        (ui.state.last_tab_rect.bottom() - rect.bottom()).abs() < 0.5,
+        "collapsed header bar must sit flush with the bottom edge"
+    );
+    assert!(ui.state.last_tab_variant_rects.is_empty());
+    assert!(ui.state.last_tab_badge_rects.is_empty());
+    let toggle = ui.state.last_tab_toggle_rect;
+    assert!(
+        toggle.width() > 0.0 && toggle.height() > 0.0,
+        "collapse arrow must exist: {toggle:?}"
+    );
+
+    // Splitter is inert while collapsed.
+    let bar_center = ui.state.last_tab_rect.center();
+    assert_ne!(
+        hover_cursor(&ctx, &mut ui, &snap, rect, bar_center),
+        egui::CursorIcon::ResizeVertical,
+        "collapsed panel must not offer the resize cursor"
+    );
+
+    // Arrow click emits the one-frame toggle pulse; the host owns `show_tab`.
+    let act = click_at(&ctx, &mut ui, &snap, rect, toggle.center());
     assert!(act.toggle_tab);
     assert!(!ui.show_tab(), "host owns show_tab; click must not flip it");
     let next = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
     assert!(!next.toggle_tab, "toggle is a one-frame pulse");
+
+    // Host expands: staff and variant buttons appear below the same header.
+    ui.set_show_tab(true);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    let tab_rect = ui.state.last_tab_rect;
+    assert!(
+        tab_rect.height() >= theme::TAB_MIN_PANEL_HEIGHT,
+        "expanded panel must grow past the header: {tab_rect:?}"
+    );
+    assert!(
+        tab_rect.contains_rect(ui.state.last_tab_toggle_rect),
+        "header arrow stays at the top when expanded"
+    );
 }
 
 #[test]
@@ -1740,7 +1777,7 @@ fn tab_panel_clamps_height_at_minimum_window_size_480x300() {
     assert_eq!(clamped_tab_height(theme::TAB_PANEL_HEIGHT, f32::NAN), 0.0);
     assert_eq!(
         clamped_tab_height(10_000.0, 600.0),
-        (600.0 - theme::TAB_BOTTOM_MARGIN) * theme::TAB_MAX_HEIGHT_FRAC
+        600.0 * theme::TAB_MAX_HEIGHT_FRAC
     );
     assert_eq!(clamped_tab_height(1.0, 600.0), theme::TAB_MIN_PANEL_HEIGHT);
     let ctx = egui::Context::default();
@@ -1858,7 +1895,7 @@ fn tab_panel_splitter_resizes_and_clamps() {
         rect,
         vec![egui::Event::PointerMoved(top)],
     );
-    let max_h = (rect.height() - theme::TAB_BOTTOM_MARGIN) * theme::TAB_MAX_HEIGHT_FRAC;
+    let max_h = rect.height() * theme::TAB_MAX_HEIGHT_FRAC;
     assert!(
         ui.state.tab_height > theme::TAB_MIN_PANEL_HEIGHT && ui.state.tab_height <= max_h + 1e-3,
         "drag up must clamp to [{}, {max_h}]: {}",
@@ -1871,31 +1908,35 @@ fn tab_panel_splitter_resizes_and_clamps() {
 }
 
 #[test]
-fn tab_panel_has_bottom_margin_when_shown() {
+fn tab_panel_sits_flush_against_bottom_edge() {
     let ctx = egui::Context::default();
     apply_theme(&ctx);
     let mut ui = NotefyUi::new();
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
     let snap = tab_snapshot(&[]);
 
+    // Collapsed: the header bar is flush with the bottom edge (no margin above Settings).
     let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
-    assert_eq!(ui.state.last_tab_rect, egui::Rect::NOTHING);
+    let collapsed = ui.state.last_tab_rect;
     assert!(
-        (ui.state.last_canvas_rect.bottom() + theme::SCROLLBAR_HEIGHT - rect.bottom()).abs() < 0.5,
-        "hidden tab: timeline must reach the bottom edge: {:?}",
-        ui.state.last_canvas_rect
+        (collapsed.bottom() - rect.bottom()).abs() < 0.5,
+        "collapsed header {} must reach {rect:?} bottom",
+        collapsed.bottom()
+    );
+    assert!(
+        (ui.state.last_canvas_rect.bottom() + theme::SCROLLBAR_HEIGHT - collapsed.top()).abs()
+            < 0.5,
+        "timeline must end where the tab panel starts"
     );
 
+    // Expanded: same flush bottom edge, zero-gap above Settings.
     ui.set_show_tab(true);
     let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
     let tab_rect = ui.state.last_tab_rect;
-    assert!(tab_rect.height() > 0.0);
     assert!(
-        (rect.bottom() - tab_rect.bottom() - theme::TAB_BOTTOM_MARGIN).abs() < 0.5,
-        "tab bottom {} must leave {} px above {}",
-        tab_rect.bottom(),
-        theme::TAB_BOTTOM_MARGIN,
-        rect.bottom()
+        (tab_rect.bottom() - rect.bottom()).abs() < 0.5,
+        "expanded tab bottom {} must reach {rect:?} bottom",
+        tab_rect.bottom()
     );
     assert!(
         (ui.state.last_canvas_rect.bottom() + theme::SCROLLBAR_HEIGHT - tab_rect.top()).abs() < 0.5,

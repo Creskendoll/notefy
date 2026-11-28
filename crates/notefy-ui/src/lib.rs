@@ -123,6 +123,8 @@ pub(crate) struct NotefyViewState {
     #[cfg(test)]
     pub(crate) last_tab_rect: egui::Rect,
     #[cfg(test)]
+    pub(crate) last_tab_toggle_rect: egui::Rect,
+    #[cfg(test)]
     pub(crate) last_tab_variant_rects: Vec<egui::Rect>,
     #[cfg(test)]
     pub(crate) last_tab_badge_rects: Vec<(u64, egui::Rect)>,
@@ -159,6 +161,8 @@ impl NotefyViewState {
             #[cfg(test)]
             last_tab_rect: egui::Rect::NOTHING,
             #[cfg(test)]
+            last_tab_toggle_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
             last_tab_variant_rects: Vec::new(),
             #[cfg(test)]
             last_tab_badge_rects: Vec::new(),
@@ -176,7 +180,6 @@ struct MenuRects {
     export: egui::Rect,
     copy_midi: egui::Rect,
     auto_focus: egui::Rect,
-    tab: egui::Rect,
     follow_host: egui::Rect,
     clear: egui::Rect,
     accidental: egui::Rect,
@@ -191,7 +194,6 @@ impl MenuRects {
         export: egui::Rect::NOTHING,
         copy_midi: egui::Rect::NOTHING,
         auto_focus: egui::Rect::NOTHING,
-        tab: egui::Rect::NOTHING,
         follow_host: egui::Rect::NOTHING,
         clear: egui::Rect::NOTHING,
         accidental: egui::Rect::NOTHING,
@@ -254,20 +256,18 @@ impl NotefyUi {
 
             let render_now = snapshot.now_sec;
             let avail = ui.available_size();
+            // The Guitar Tab header bar is always visible; expanding adds the staff body.
+            let collapsed_h = theme::TAB_HEADER_HEIGHT + 1.0;
             let tab_h = if self.state.show_tab {
-                clamped_tab_height(self.state.tab_height, avail.y)
+                clamped_tab_height(self.state.tab_height, avail.y).max(collapsed_h)
             } else {
-                0.0
+                collapsed_h
             };
-            let bottom_margin = if tab_h > 0.0 {
-                theme::TAB_BOTTOM_MARGIN
-            } else {
-                0.0
-            };
+            let tab_h = tab_h.min(avail.y.max(0.0));
             let top_left = ui.cursor().min;
             let timeline_rect = egui::Rect::from_min_size(
                 top_left,
-                egui::vec2(avail.x, (avail.y - tab_h - bottom_margin).max(0.0)),
+                egui::vec2(avail.x, (avail.y - tab_h).max(0.0)),
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(timeline_rect), |ui| {
                 timeline::show(ui, snapshot, &mut self.state, render_now, dt, &mut actions);
@@ -280,35 +280,31 @@ impl NotefyUi {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(tab_rect), |ui| {
                     tab::show(ui, snapshot, &mut self.state, &mut actions);
                 });
-                let margin_rect = egui::Rect::from_min_size(
-                    tab_rect.left_bottom(),
-                    egui::vec2(avail.x, bottom_margin),
-                );
-                ui.painter()
-                    .rect_filled(margin_rect, egui::CornerRadius::ZERO, theme::BG);
 
-                // Splitter on the tab panel's top border; registered last so it owns the
-                // hover and drag under the pointer.
-                let splitter_rect = egui::Rect::from_center_size(
-                    egui::pos2(tab_rect.center().x, tab_rect.top()),
-                    egui::vec2(avail.x, theme::TAB_SPLITTER_HIT_HEIGHT),
-                );
-                let splitter = ui.interact(
-                    splitter_rect,
-                    egui::Id::new("tab_panel_splitter"),
-                    egui::Sense::drag(),
-                );
-                if splitter.hovered() || splitter.dragged() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                }
-                if splitter.dragged() {
-                    let requested = tab_h - splitter.drag_delta().y;
-                    self.state.tab_height = clamped_tab_height(requested, avail.y);
+                // Splitter only while expanded; registered last so it owns the pointer.
+                if tab_h > collapsed_h {
+                    let splitter_rect = egui::Rect::from_center_size(
+                        egui::pos2(tab_rect.center().x, tab_rect.top()),
+                        egui::vec2(avail.x, theme::TAB_SPLITTER_HIT_HEIGHT),
+                    );
+                    let splitter = ui.interact(
+                        splitter_rect,
+                        egui::Id::new("tab_panel_splitter"),
+                        egui::Sense::drag(),
+                    );
+                    if splitter.hovered() || splitter.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                    if splitter.dragged() {
+                        let requested = tab_h - splitter.drag_delta().y;
+                        self.state.tab_height = clamped_tab_height(requested, avail.y);
+                    }
                 }
             } else {
                 #[cfg(test)]
                 {
                     self.state.last_tab_rect = egui::Rect::NOTHING;
+                    self.state.last_tab_toggle_rect = egui::Rect::NOTHING;
                     self.state.last_tab_variant_rects = Vec::new();
                     self.state.last_tab_badge_rects = Vec::new();
                     self.state.last_tab_omitted_rect = egui::Rect::NOTHING;
@@ -362,13 +358,13 @@ fn with_hand_cursor(ui: &egui::Ui, resp: egui::Response) -> egui::Response {
 }
 
 /// Effective Guitar Tab height: `requested` clamped to
-/// `[TAB_MIN_PANEL_HEIGHT, (avail_y - TAB_BOTTOM_MARGIN) * TAB_MAX_HEIGHT_FRAC]`, or `0.0` when
-/// there is not enough room to show the panel.
+/// `[TAB_MIN_PANEL_HEIGHT, avail_y * TAB_MAX_HEIGHT_FRAC]`, or `0.0` when there is not enough
+/// room to show the panel.
 fn clamped_tab_height(requested: f32, avail_y: f32) -> f32 {
     if !avail_y.is_finite() {
         return 0.0;
     }
-    let max_h = (avail_y - theme::TAB_BOTTOM_MARGIN).max(0.0) * theme::TAB_MAX_HEIGHT_FRAC;
+    let max_h = avail_y.max(0.0) * theme::TAB_MAX_HEIGHT_FRAC;
     if max_h < theme::TAB_MIN_PANEL_HEIGHT {
         return 0.0;
     }
@@ -466,16 +462,6 @@ fn draw_menu_bar(
                         state.manual_view = false;
                         state.follow_live = true;
                     }
-                }
-
-                ui.separator();
-                let tab_btn = ui
-                    .selectable_label(state.show_tab, "Tab")
-                    .on_hover_text("Show guitar tablature");
-                let tab_btn = with_hand_cursor(ui, tab_btn);
-                rects.tab = tab_btn.rect;
-                if tab_btn.clicked() {
-                    actions.toggle_tab = true;
                 }
 
                 ui.separator();

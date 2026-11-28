@@ -114,16 +114,6 @@ pub(crate) fn show(
         return;
     }
 
-    state.tab_cache.update(snapshot.events);
-    let arrangement = &state.tab_cache.arrangement;
-    let profile = &state.tab_cache.profile;
-    let variants = &arrangement.variants;
-    let omitted_count = arrangement.omitted_count;
-    let string_count = profile.strings.len();
-    let tab_variant = state.tab_variant;
-    let view_start_sec = state.view_start_sec;
-    let span = state.view_span_sec;
-
     let painter = ui.painter_at(panel);
     painter.rect_filled(panel, CornerRadius::ZERO, theme::BG);
     painter.line_segment(
@@ -138,6 +128,81 @@ pub(crate) fn show(
         Pos2::new(panel.left(), panel.top() + 1.0),
         Pos2::new(panel.right(), panel.top() + 1.0 + theme::TAB_HEADER_HEIGHT),
     );
+    painter.rect_filled(header_rect, CornerRadius::ZERO, theme::PANEL_BG);
+
+    // Collapsed = header bar only; the arrow emits `toggle_tab` (host flips `show_tab`).
+    let expanded = panel.height() > theme::TAB_HEADER_HEIGHT + 2.0;
+    if expanded {
+        state.tab_cache.update(snapshot.events);
+    }
+    let arrangement = &state.tab_cache.arrangement;
+    let variants = &arrangement.variants;
+    let tab_variant = state.tab_variant;
+    let effective = if tab_variant < variants.len() {
+        tab_variant
+    } else {
+        0
+    };
+
+    let mut variant_rects = Vec::new();
+    let mut toggle_rect = Rect::NOTHING;
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 3.0))),
+        |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+            ui.horizontal(|ui| {
+                let toggle = ui
+                    .allocate_response(egui::vec2(14.0, 18.0), egui::Sense::click())
+                    .on_hover_text("Show or hide the guitar tablature");
+                egui::collapsing_header::paint_default_icon(
+                    ui,
+                    if expanded { 1.0 } else { 0.0 },
+                    &toggle,
+                );
+                toggle_rect = toggle.rect;
+                if toggle.clicked() {
+                    actions.toggle_tab = true;
+                }
+                let title = ui
+                    .selectable_label(false, "Guitar Tab")
+                    .on_hover_text("Show or hide the guitar tablature");
+                if title.clicked() {
+                    actions.toggle_tab = true;
+                }
+                if expanded {
+                    for (i, variant) in variants.iter().enumerate() {
+                        let min = variant.notes.iter().map(|n| n.fret).min().unwrap_or(0);
+                        let max = variant.notes.iter().map(|n| n.fret).max().unwrap_or(0);
+                        let tooltip = format!("Frets {min}–{max} · avg {:.1}", variant.mean_fret);
+                        let btn = ui
+                            .add_sized(
+                                egui::vec2(20.0, 18.0),
+                                egui::Button::new(format!("{}", i + 1)).selected(i == effective),
+                            )
+                            .on_hover_text(tooltip);
+                        variant_rects.push(btn.rect);
+                        if btn.clicked() {
+                            actions.select_tab_variant = Some(i);
+                        }
+                    }
+                }
+            });
+        },
+    );
+    #[cfg(test)]
+    {
+        state.last_tab_toggle_rect = toggle_rect;
+    }
+    if !expanded {
+        return;
+    }
+
+    let profile = &state.tab_cache.profile;
+    let omitted_count = arrangement.omitted_count;
+    let string_count = profile.strings.len();
+    let view_start_sec = state.view_start_sec;
+    let span = state.view_span_sec;
+
     let staff_rect = Rect::from_min_max(Pos2::new(panel.left(), header_rect.bottom()), panel.max);
     let gutter_rect = Rect::from_min_size(
         staff_rect.min,
@@ -147,42 +212,7 @@ pub(crate) fn show(
         Pos2::new(gutter_rect.right(), staff_rect.top()),
         staff_rect.max,
     );
-
-    painter.rect_filled(header_rect, CornerRadius::ZERO, theme::PANEL_BG);
     painter.rect_filled(gutter_rect, CornerRadius::ZERO, theme::PANEL_BG);
-
-    let effective = if tab_variant < variants.len() {
-        tab_variant
-    } else {
-        0
-    };
-
-    // Header: label + variant buttons.
-    let mut variant_rects = Vec::new();
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 3.0))),
-        |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
-            ui.horizontal(|ui| {
-                ui.label("Guitar Tab");
-                for (i, variant) in variants.iter().enumerate() {
-                    let min = variant.notes.iter().map(|n| n.fret).min().unwrap_or(0);
-                    let max = variant.notes.iter().map(|n| n.fret).max().unwrap_or(0);
-                    let tooltip = format!("Frets {min}–{max} · avg {:.1}", variant.mean_fret);
-                    let btn = ui
-                        .add_sized(
-                            egui::vec2(20.0, 18.0),
-                            egui::Button::new(format!("{}", i + 1)).selected(i == effective),
-                        )
-                        .on_hover_text(tooltip);
-                    variant_rects.push(btn.rect);
-                    if btn.clicked() {
-                        actions.select_tab_variant = Some(i);
-                    }
-                }
-            });
-        },
-    );
 
     // Omitted badge, right-aligned.
     let mut omitted_rect = Rect::NOTHING;
