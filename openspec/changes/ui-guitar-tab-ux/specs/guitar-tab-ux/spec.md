@@ -78,8 +78,8 @@ Hovering a timeline note SHALL retain cents and confidence metrics without the s
 - **THEN** the tooltip SHALL show cents and confidence values without `"c |"`
 
 ### Requirement: Concise tab badge hover tooltip
-Hovering a tab badge SHALL retain note name, fret, and time without repeating string-position metadata.
+Hovering a tab badge SHALL retain note name, string position, and fret without showing the note's timestamp.
 
-#### Scenario: Tab badge tooltip omits string-position metadata
+#### Scenario: Tab badge tooltip omits timestamp
 - **WHEN** the pointer hovers over a tab badge
-- **THEN** the tooltip SHALL show note name, fret, and time, and SHALL NOT show `"String N (label)"`
+- **THEN** the tooltip SHALL show note name, `"String N (label)"`, and fret, and SHALL NOT show a trailing timestamp

@@ -120,7 +120,7 @@ fn variant_tooltip_omits_avg() {
 }
 
 #[test]
-fn badge_tooltip_omits_string_position() {
+fn badge_tooltip_omits_timestamp() {
     let note = TabNote {
         event_id: 1,
         midi: 64,
@@ -128,10 +128,9 @@ fn badge_tooltip_omits_string_position() {
         fret: 5,
         start_sec: 1.25,
     };
-    assert_eq!(
-        badge_tooltip_text(&note, notefy_dsp::AccidentalStyle::Sharps),
-        "E4 · Fret 5 · 1.25s"
-    );
+    let profile = InstrumentProfile::guitar_6_standard();
+    let tooltip = badge_tooltip_text(&note, &profile, notefy_dsp::AccidentalStyle::Sharps);
+    assert_eq!(tooltip, "E4 · String 3 (G) · Fret 5");
 }
 
 #[test]

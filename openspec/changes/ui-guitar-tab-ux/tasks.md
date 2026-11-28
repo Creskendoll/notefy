@@ -20,7 +20,7 @@
 
 ## 5. Follow-up Tooltip & Live Indicator UX
 
-- [x] 5.1 Show offscreen Live indicators only while `snapshot.now_sec` advances; remove the `"c"` suffix from note hover metrics and omit redundant string-position metadata from tab badge tooltips; add unit tests.
+- [x] 5.1 Show offscreen Live indicators only while `snapshot.now_sec` advances; remove the `"c"` suffix from note hover metrics and omit the trailing timestamp from tab badge tooltips while retaining string position; add unit tests.
 - [x] 5.2 `[AGENT]` Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `powershell -File scripts/check-isolation.ps1`.
 
 ## Definition of Done
