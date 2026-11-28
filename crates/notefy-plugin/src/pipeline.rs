@@ -374,6 +374,24 @@ impl UiPipeline {
         self.loaded_clip = Some(analyzed.clip);
     }
 
+    /// Replace the board with MIDI-imported notes (UI thread only).
+    pub fn load_midi_events(&mut self, events: Vec<NoteEvent>) {
+        while self.consumer.pop().is_ok() {}
+        self.reset_board();
+        let mut max_end: f64 = 0.0;
+        for ev in events {
+            let end_sec = ev.end_sec;
+            if end_sec.is_finite() {
+                max_end = max_end.max(end_sec.max(0.0));
+            }
+            self.history.begin_event(ev);
+            self.history.close_active(end_sec);
+        }
+        self.loaded_clip = None;
+        self.loading = None;
+        self.playhead_sec = max_end;
+    }
+
     /// Move the playhead without erasing notes; the next incoming frame punches in:
     /// notes at or after the target are truncated and recording starts there.
     pub fn seek_to(&mut self, target_sec: f64) {
@@ -406,8 +424,8 @@ impl UiPipeline {
         self.audition_tx = Some(tx);
     }
 
-    /// Render the clicked note: the clip slice when a clip is loaded, else a
-    /// reference tone at the note's pitch.
+    /// Render the clicked note as an isolated synthesized tone at the note's
+    /// pitch; any loaded clip is ignored.
     pub fn trigger_audition(&mut self, event: NoteEvent) {
         self.audition_player.trigger(
             event,
