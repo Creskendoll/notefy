@@ -262,16 +262,17 @@ mod tests {
 
     #[test]
     fn store_handles_missing_and_corrupt_files() {
+        let builtin_count = notefy_dsp::tab::InstrumentLibrary::builtin_entries().len();
         let missing = temp_config_path("missing");
         let store = InstrumentStore::load(Some(missing.clone()), "");
-        assert_eq!(store.entries().len(), 7);
+        assert_eq!(store.entries().len(), builtin_count);
         assert_eq!(store.active_id(), "builtin:guitar-6");
 
         let corrupt = temp_config_path("corrupt");
         std::fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
         std::fs::write(&corrupt, "{{not json").unwrap();
         let store = InstrumentStore::load(Some(corrupt.clone()), "");
-        assert_eq!(store.entries().len(), 7);
+        assert_eq!(store.entries().len(), builtin_count);
         assert_eq!(store.active_id(), "builtin:guitar-6");
 
         std::fs::remove_dir_all(missing.parent().unwrap()).ok();
