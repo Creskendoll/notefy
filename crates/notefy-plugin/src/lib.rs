@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub mod audition;
 pub mod clip;
 pub mod editor;
+pub mod instruments;
 pub mod params;
 pub mod pipeline;
 pub mod settings;

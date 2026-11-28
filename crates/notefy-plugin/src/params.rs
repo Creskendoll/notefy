@@ -41,6 +41,10 @@ pub struct NotefyParams {
     #[persist = "editor-state"]
     pub editor_state: Arc<EguiState>,
 
+    /// Active tab instrument snapshot persisted with DAW projects/presets.
+    #[persist = "tab-instrument"]
+    pub tab_instrument: parking_lot::RwLock<String>,
+
     #[id = "noise_gate"]
     pub noise_gate_db: FloatParam,
 
@@ -95,6 +99,7 @@ impl NotefyParams {
     ) -> Self {
         Self {
             editor_state: EguiState::from_size(900, 520),
+            tab_instrument: parking_lot::RwLock::new(String::new()),
             noise_gate_db: FloatParam::new(
                 "Noise Gate",
                 noise_gate_db,
@@ -342,13 +347,19 @@ mod tests {
             editor_state: EguiState::from_size(1200, 700),
             ..Default::default()
         };
+        *src.tab_instrument.write() = r#"{"id":"custom:1","name":"Drop D"}"#.to_owned();
 
-        // Persistent fields (`editor-state`) round-trip through serialize_fields / deserialize_fields.
+        // Persistent fields round-trip through serialize_fields / deserialize_fields.
         let serialized = src.serialize_fields();
         let dst = NotefyParams::default();
         assert_eq!(dst.editor_state.size(), (900, 520));
+        assert_eq!(&*dst.tab_instrument.read(), "");
         dst.deserialize_fields(&serialized);
         assert_eq!(dst.editor_state.size(), (1200, 700));
+        assert_eq!(
+            &*dst.tab_instrument.read(),
+            r#"{"id":"custom:1","name":"Drop D"}"#
+        );
 
         // Parameter values round-trip cleanly through ParamPtr normalized & string APIs.
         let map: HashMap<String, ParamPtr> = dst
