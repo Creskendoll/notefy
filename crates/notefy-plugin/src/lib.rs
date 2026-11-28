@@ -614,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_rate_change_reinitializes_snapshot() {
+    fn sample_rate_change_reinitializes_pipeline() {
         const BLOCK: usize = 512;
         let mut plugin = NotefyPlugin::default();
         let consumer = plugin.consumer.take().unwrap();
@@ -643,7 +643,6 @@ mod tests {
             // Each rate contributes ~1 s; epoch bumps continue from the playhead.
             expected_now += 1.0;
             let snap = pipe.snapshot();
-            assert_eq!(snap.sample_rate, rate);
             assert!(snap.active_note.is_some(), "no note detected at {rate} Hz");
             assert!(!snap.events.is_empty());
             assert!(

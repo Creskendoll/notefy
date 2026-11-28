@@ -555,9 +555,7 @@ impl eframe::App for PreviewApp {
                         active_notes: &[],
                         events: &self.hostile_events,
                         now_sec: 10_000.0,
-                        sample_rate: 0.0,
                         accidental_style: self.accidental_style,
-                        window_sec: -1.0,
                         follow_host: true,
                         loading: None,
                     }
@@ -568,9 +566,7 @@ impl eframe::App for PreviewApp {
                         active_notes: &self.active_notes,
                         events: &self.events,
                         now_sec,
-                        sample_rate: SAMPLE_RATE,
                         accidental_style: self.accidental_style,
-                        window_sec: 10.0,
                         follow_host: true,
                         loading: None,
                     }
