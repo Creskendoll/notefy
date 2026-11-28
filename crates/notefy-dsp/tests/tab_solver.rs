@@ -461,7 +461,11 @@ fn bass_4_string_caps_chord_and_places_low_e1() {
 
 #[test]
 fn guitar_8_string_dense_chord_places_low_fsharp1_within_cap() {
-    let profile = InstrumentProfile::guitar_8_standard();
+    let profile = InstrumentProfile::from_strings(
+        "8-String Custom".to_owned(),
+        vec![64, 59, 55, 50, 45, 40, 35, 30],
+        24,
+    );
     let events: Vec<NoteEvent> = [30u8, 35, 40, 45, 50, 55, 59, 64]
         .iter()
         .enumerate()

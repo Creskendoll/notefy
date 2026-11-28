@@ -27,7 +27,6 @@ pub const MAX_ENUMERATED_VOICINGS: usize = 2048;
 
 pub const BUILTIN_GUITAR_6_ID: &str = "builtin:guitar-6";
 pub const BUILTIN_GUITAR_7_ID: &str = "builtin:guitar-7";
-pub const BUILTIN_GUITAR_8_ID: &str = "builtin:guitar-8";
 pub const BUILTIN_BASS_4_ID: &str = "builtin:bass-4";
 pub const BUILTIN_BASS_5_ID: &str = "builtin:bass-5";
 pub const BUILTIN_UKULELE_4_ID: &str = "builtin:ukulele-4";
@@ -69,18 +68,6 @@ impl InstrumentProfile {
             name: "Guitar (7-String Standard)".to_owned(),
             strings: vec![64, 59, 55, 50, 45, 40, 35],
             string_labels: ["e", "B", "G", "D", "A", "E", "B"]
-                .iter()
-                .map(|label| (*label).to_owned())
-                .collect(),
-            max_fret: 24,
-        }
-    }
-
-    pub fn guitar_8_standard() -> Self {
-        Self {
-            name: "Guitar (8-String Standard)".to_owned(),
-            strings: vec![64, 59, 55, 50, 45, 40, 35, 30],
-            string_labels: ["e", "B", "G", "D", "A", "E", "B", "F#"]
                 .iter()
                 .map(|label| (*label).to_owned())
                 .collect(),
@@ -276,12 +263,6 @@ mod tests {
                 InstrumentProfile::guitar_7_standard(),
                 vec![64, 59, 55, 50, 45, 40, 35],
                 vec!["e", "B", "G", "D", "A", "E", "B"],
-                24,
-            ),
-            (
-                InstrumentProfile::guitar_8_standard(),
-                vec![64, 59, 55, 50, 45, 40, 35, 30],
-                vec!["e", "B", "G", "D", "A", "E", "B", "F#"],
                 24,
             ),
             (
