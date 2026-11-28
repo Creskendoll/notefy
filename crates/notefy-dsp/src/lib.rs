@@ -9,6 +9,7 @@ pub mod midi;
 pub mod multi_f0;
 pub mod note;
 pub mod pitch;
+pub mod tab;
 pub mod tracker;
 
 pub use types::*;
