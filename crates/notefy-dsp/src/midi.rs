@@ -1,4 +1,4 @@
-//! Standard MIDI File (SMF Format 0, one track, 480 PPQN) export from `NoteEvent`s.
+//! Standard MIDI File (SMF) helpers: Format 0 export and Format 0/1 import of `NoteEvent`s.
 //! Pure `std`; no external MIDI crates.
 
 use crate::types::NoteEvent;
@@ -91,6 +91,183 @@ pub fn events_to_midi_bytes(events: &[NoteEvent], tempo_bpm: f64) -> Vec<u8> {
     out
 }
 
+/// Tempo (µs per quarter note) for 120 BPM, used when a file has no `Set Tempo` event.
+const DEFAULT_MPQN: u32 = 500_000;
+
+/// Decode a Standard MIDI File (Format 0 or 1) into `NoteEvent`s sorted by start time.
+///
+/// Honours PPQN division and `0xFF 0x51` tempo events (default 120 BPM), running status,
+/// and pairs `NoteOn`/`NoteOff` per `(channel, pitch)`. Unclosed notes end at the track's
+/// last tick. SMPTE-timed files and malformed data return `Err`.
+pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
+    if bytes.len() < 14 || &bytes[0..4] != b"MThd" {
+        return Err("not a Standard MIDI File (missing MThd header)".into());
+    }
+    let header_len = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let header_end = 8 + header_len;
+    if header_len < 6 || header_end > bytes.len() {
+        return Err("truncated MIDI header".into());
+    }
+    let format = u16::from_be_bytes([bytes[8], bytes[9]]);
+    let track_count = u16::from_be_bytes([bytes[10], bytes[11]]);
+    let division = u16::from_be_bytes([bytes[12], bytes[13]]);
+    if format > 1 {
+        return Err(format!("unsupported MIDI format {format} (only 0 and 1)"));
+    }
+    if division & 0x8000 != 0 {
+        return Err("SMPTE timecode MIDI files are not supported".into());
+    }
+    if division == 0 {
+        return Err("invalid MIDI division: 0 ticks per quarter note".into());
+    }
+
+    let mut tempos = vec![(0u64, DEFAULT_MPQN)];
+    let mut raw: Vec<(u64, u64, u8)> = Vec::new();
+    let mut pos = header_end;
+    for _ in 0..track_count {
+        let chunk = bytes
+            .get(pos..pos + 8)
+            .filter(|c| &c[0..4] == b"MTrk")
+            .ok_or("truncated MIDI track")?;
+        let len = u32::from_be_bytes(chunk[4..8].try_into().unwrap()) as usize;
+        pos += 8;
+        let end = pos
+            .checked_add(len)
+            .filter(|e| *e <= bytes.len())
+            .ok_or("truncated MIDI track data")?;
+        parse_track(&bytes[pos..end], &mut tempos, &mut raw)?;
+        pos = end;
+    }
+
+    tempos.sort_unstable_by_key(|t| t.0);
+    let mut events: Vec<NoteEvent> = raw
+        .into_iter()
+        .map(|(start, end, midi)| NoteEvent {
+            id: 0,
+            midi,
+            start_sec: tick_to_sec(start, division, &tempos),
+            end_sec: tick_to_sec(end.max(start + 1), division, &tempos),
+            avg_cents: 0.0,
+            confidence: 1.0,
+            is_active: false,
+        })
+        .collect();
+    events.sort_by(|a, b| {
+        a.start_sec
+            .total_cmp(&b.start_sec)
+            .then(a.midi.cmp(&b.midi))
+    });
+    for (i, ev) in events.iter_mut().enumerate() {
+        ev.id = i as u64 + 1;
+    }
+    Ok(events)
+}
+
+/// Read one track's events, pushing `(start_tick, end_tick, midi)` notes and tempo changes.
+fn parse_track(
+    track: &[u8],
+    tempos: &mut Vec<(u64, u32)>,
+    notes: &mut Vec<(u64, u64, u8)>,
+) -> Result<(), String> {
+    let mut i = 0;
+    let mut tick = 0u64;
+    let mut running: Option<u8> = None;
+    let mut active = [None::<u64>; 16 * 128];
+    while i < track.len() {
+        tick += u64::from(read_vlq(track, &mut i)?);
+        let first = *track.get(i).ok_or("truncated MIDI event")?;
+        let status = if first & 0x80 == 0 {
+            running.ok_or("MIDI running status without a status byte")?
+        } else {
+            i += 1;
+            first
+        };
+        match status {
+            0xFF => {
+                running = None; // SMF: sysex and meta events cancel running status
+                let kind = read_byte(track, &mut i)?;
+                let len = read_vlq(track, &mut i)? as usize;
+                let end = i.checked_add(len).ok_or("truncated MIDI meta event")?;
+                let data = track.get(i..end).ok_or("truncated MIDI meta event")?;
+                if kind == 0x51 && data.len() >= 3 {
+                    tempos.push((tick, u32::from_be_bytes([0, data[0], data[1], data[2]])));
+                }
+                i = end;
+                if kind == 0x2F {
+                    break;
+                }
+            }
+            0xF0 | 0xF7 => {
+                running = None;
+                let len = read_vlq(track, &mut i)? as usize;
+                i = i.checked_add(len).ok_or("truncated MIDI sysex event")?;
+                if i > track.len() {
+                    return Err("truncated MIDI sysex event".into());
+                }
+            }
+            _ => {
+                running = Some(status);
+                let key = read_byte(track, &mut i)?;
+                let velocity = match status & 0xF0 {
+                    0xC0 | 0xD0 => None,
+                    _ => Some(read_byte(track, &mut i)?),
+                };
+                let slot = (status & 0x0F) as usize * 128 + (key & 0x7F) as usize;
+                if status & 0xF0 == 0x90 && velocity.unwrap_or(0) > 0 {
+                    active[slot].get_or_insert(tick);
+                } else if status & 0xF0 == 0x80 || (status & 0xF0 == 0x90 && velocity == Some(0)) {
+                    if let Some(start) = active[slot].take() {
+                        notes.push((start, tick, key & 0x7F));
+                    }
+                }
+            }
+        }
+    }
+    // Unclosed notes end at the track's final tick (at least one tick long).
+    for (slot, start) in active.iter().enumerate() {
+        if let Some(start) = *start {
+            notes.push((start, tick, (slot % 128) as u8));
+        }
+    }
+    Ok(())
+}
+
+/// Convert an absolute tick to seconds through the sorted tempo map.
+fn tick_to_sec(tick: u64, ppqn: u16, tempos: &[(u64, u32)]) -> f64 {
+    let mut sec = 0.0;
+    let mut prev_tick = 0u64;
+    let mut mpqn = DEFAULT_MPQN;
+    let per_tick = |mpqn: u32| mpqn as f64 / 1e6 / f64::from(ppqn);
+    for &(at, value) in tempos {
+        if at >= tick {
+            break;
+        }
+        sec += (at - prev_tick) as f64 * per_tick(mpqn);
+        prev_tick = at;
+        mpqn = value;
+    }
+    sec + (tick - prev_tick) as f64 * per_tick(mpqn)
+}
+
+fn read_byte(track: &[u8], i: &mut usize) -> Result<u8, String> {
+    let b = *track.get(*i).ok_or("truncated MIDI event")?;
+    *i += 1;
+    Ok(b)
+}
+
+/// Read an SMF variable-length quantity (1–4 bytes).
+fn read_vlq(track: &[u8], i: &mut usize) -> Result<u32, String> {
+    let mut value = 0u32;
+    for _ in 0..4 {
+        let b = read_byte(track, i)?;
+        value = (value << 7) | u32::from(b & 0x7F);
+        if b & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err("MIDI variable-length quantity longer than 4 bytes".into())
+}
+
 /// Append `value` as an SMF variable-length quantity (1–4 bytes, ≤ 28 bits).
 fn write_vlq(out: &mut Vec<u8>, mut value: u32) {
     let mut buf = [0u8; 4];
@@ -103,4 +280,111 @@ fn write_vlq(out: &mut Vec<u8>, mut value: u32) {
         value >>= 7;
     }
     out.extend_from_slice(&buf[i..]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(midi: u8, start_sec: f64, end_sec: f64) -> NoteEvent {
+        NoteEvent {
+            id: 0,
+            midi,
+            start_sec,
+            end_sec,
+            avg_cents: 0.0,
+            confidence: 0.8,
+            is_active: false,
+        }
+    }
+
+    /// Wrap raw track bodies in an SMF header.
+    fn smf(format: u16, division: u16, tracks: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MThd");
+        out.extend_from_slice(&6u32.to_be_bytes());
+        out.extend_from_slice(&format.to_be_bytes());
+        out.extend_from_slice(&(tracks.len() as u16).to_be_bytes());
+        out.extend_from_slice(&division.to_be_bytes());
+        for track in tracks {
+            out.extend_from_slice(b"MTrk");
+            out.extend_from_slice(&(track.len() as u32).to_be_bytes());
+            out.extend_from_slice(track);
+        }
+        out
+    }
+
+    #[test]
+    fn round_trip_smf_format0_events() {
+        let wanted = [note(60, 0.0, 0.5), note(64, 0.25, 0.75), note(67, 1.0, 1.5)];
+        let parsed = midi_bytes_to_events(&events_to_midi_bytes(&wanted, 120.0)).unwrap();
+        assert_eq!(parsed.len(), wanted.len());
+        for (want, got) in wanted.iter().zip(&parsed) {
+            assert_eq!(got.midi, want.midi);
+            assert!(
+                (got.start_sec - want.start_sec).abs() <= 0.002,
+                "start {} vs {}",
+                got.start_sec,
+                want.start_sec
+            );
+            assert!(
+                (got.end_sec - want.end_sec).abs() <= 0.002,
+                "end {} vs {}",
+                got.end_sec,
+                want.end_sec
+            );
+            assert_eq!(got.avg_cents, 0.0);
+            assert_eq!(got.confidence, 1.0);
+            assert!(!got.is_active);
+        }
+        assert_eq!(parsed.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn parses_format1_with_tempo_change() {
+        // Track 0: 120 BPM at tick 0, 240 BPM at tick 480.
+        let conductor = [
+            0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20, // 500_000 µs
+            0x83, 0x60, 0xFF, 0x51, 0x03, 0x03, 0xD0, 0x90, // 250_000 µs
+            0x00, 0xFF, 0x2F, 0x00,
+        ];
+        // Track 1: running-status NoteOn/NoteOff pairs, 60 then 62.
+        let notes = [
+            0x00, 0x90, 60, 100, // tick 0: on
+            0x83, 0x60, 60, 0, // tick 480: running status, vel 0 = off
+            0x00, 62, 100, // tick 480: on
+            0x83, 0x60, 62, 0, // tick 960: off
+            0x00, 0xFF, 0x2F, 0x00,
+        ];
+        let parsed = midi_bytes_to_events(&smf(1, 480, &[&conductor, &notes])).unwrap();
+        assert_eq!(parsed.len(), 2);
+        let times = [
+            (parsed[0].midi, parsed[0].start_sec, parsed[0].end_sec),
+            (parsed[1].midi, parsed[1].start_sec, parsed[1].end_sec),
+        ];
+        for (got, (midi, start, end)) in times.iter().zip([(60, 0.0, 0.5), (62, 0.5, 0.75)]) {
+            assert_eq!(got.0, midi);
+            assert!((got.1 - start).abs() < 1e-9, "start {} vs {start}", got.1);
+            assert!((got.2 - end).abs() < 1e-9, "end {} vs {end}", got.2);
+        }
+        assert_eq!(parsed[0].id, 1);
+        assert_eq!(parsed[1].id, 2);
+    }
+
+    #[test]
+    fn rejects_invalid_and_smpte_midi() {
+        assert!(midi_bytes_to_events(&[]).is_err());
+        assert!(midi_bytes_to_events(b"not a midi file").is_err());
+
+        let smpte = smf(0, 0xE250, &[]); // high bit set = SMPTE
+        let err = midi_bytes_to_events(&smpte).unwrap_err();
+        assert!(err.contains("SMPTE"), "unexpected error: {err}");
+
+        assert!(midi_bytes_to_events(&smf(2, 480, &[])).is_err(), "format 2");
+        assert!(midi_bytes_to_events(&smf(0, 0, &[])).is_err(), "zero PPQN");
+
+        let mut truncated = smf(0, 480, &[&[0x00, 0x90, 60, 100]]);
+        truncated.truncate(truncated.len() - 2);
+        assert!(midi_bytes_to_events(&truncated).is_err(), "short track");
+    }
 }
