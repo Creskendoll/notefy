@@ -1,6 +1,9 @@
 use super::*;
 use crate::NotefyUi;
-use notefy_dsp::tab::{TabArrangement, TabNote, TabVariant};
+use notefy_dsp::tab::{
+    InstrumentLibrary, TabArrangement, TabNote, TabVariant, BUILTIN_BASS_4_ID, BUILTIN_GUITAR_6_ID,
+    MAX_STRINGS, MAX_STRING_MIDI, MIN_STRING_MIDI,
+};
 
 fn event(id: u64, midi: u8, start_sec: f64, end_sec: f64, is_active: bool) -> NoteEvent {
     NoteEvent {
@@ -368,4 +371,143 @@ fn tab_canvas_ctrl_right_click_zooms_to_fit() {
     assert!(ui.state.view_start_sec < 2.0);
     assert!(ui.state.view.0 < 60.0);
     assert!(!ui.state.follow_live);
+}
+
+#[test]
+fn tab_cache_recomputes_on_profile_change() {
+    let mut cache = TabCache::with_solver(solver);
+    let events = [event(1, 28, 1.0, 2.0, false)];
+    cache.update(&events);
+    let before = cache.recompute_count();
+
+    cache.set_profile(InstrumentProfile::bass_4_standard());
+    cache.update(&events);
+
+    assert_eq!(cache.recompute_count(), before + 1);
+    assert_eq!(cache.arrangement.variants[0].notes[0].string_idx, 3);
+    assert_eq!(cache.arrangement.variants[0].notes[0].fret, 0);
+}
+
+#[test]
+fn selecting_instrument_updates_profile_and_recomputes_tabs() {
+    let mut ui = ui();
+    let events = [event(1, 28, 1.0, 2.0, false)];
+    ui.state.tab_cache.update(&events);
+    let before = ui.state.tab_cache.recompute_count();
+    let entry = InstrumentLibrary::builtin_entries()
+        .into_iter()
+        .find(|entry| entry.id == BUILTIN_BASS_4_ID)
+        .unwrap();
+    let mut actions = UiActions::default();
+
+    select_instrument(&entry, &mut ui.state, &mut actions);
+    ui.state.tab_cache.update(&events);
+
+    assert_eq!(ui.state.tab_cache.profile().strings, [43, 38, 33, 28]);
+    assert_eq!(ui.state.tab_cache.recompute_count(), before + 1);
+    assert_eq!(
+        actions.instrument_action,
+        Some(crate::InstrumentAction::Select {
+            id: BUILTIN_BASS_4_ID.to_owned()
+        })
+    );
+    assert_eq!(ui.state.active_instrument_id, BUILTIN_BASS_4_ID);
+    assert_eq!(
+        ui.state.tab_cache.arrangement.variants[0].notes[0].string_idx,
+        3
+    );
+}
+
+#[test]
+fn string_editor_add_remove_and_pitch_bounds() {
+    let guitar = InstrumentProfile::guitar_6_standard();
+    let seven = editor::add_string(&guitar).unwrap();
+    assert_eq!(seven.strings.len(), 7);
+    assert_eq!(seven.strings[6], 35);
+    assert!(editor::add_string(&InstrumentProfile::from_strings(
+        "Many".to_owned(),
+        vec![40; MAX_STRINGS],
+        24
+    ))
+    .is_none());
+
+    let lowered = editor::set_string_midi(&guitar, 5, MIN_STRING_MIDI).unwrap();
+    assert!(editor::set_string_midi(&lowered, 5, MIN_STRING_MIDI - 1).is_none());
+    let raised = editor::set_string_midi(&guitar, 5, MAX_STRING_MIDI).unwrap();
+    assert!(editor::set_string_midi(&raised, 5, MAX_STRING_MIDI + 1).is_none());
+
+    let six = editor::remove_string(&seven, 6).unwrap();
+    assert_eq!(six.strings, guitar.strings);
+    assert!(editor::remove_string(
+        &InstrumentProfile::from_strings("One".to_owned(), vec![40], 24),
+        0
+    )
+    .is_none());
+}
+
+#[test]
+fn string_editor_save_as_rename_delete_actions() {
+    let entries = InstrumentLibrary::new().all_entries();
+    let profile = InstrumentProfile::guitar_6_standard();
+    let mut prompt = editor::StringEditorState {
+        prompt: editor::NamePrompt::SaveAs("Drop D".to_owned()),
+        error: None,
+    };
+    assert_eq!(
+        editor::confirm_name_prompt(&mut prompt, &entries, BUILTIN_GUITAR_6_ID, &profile),
+        Some(crate::InstrumentAction::SaveAsNew {
+            name: "Drop D".to_owned(),
+            strings: profile.strings.clone(),
+            max_fret: profile.max_fret,
+        })
+    );
+    let custom = InstrumentLibrary::new()
+        .save_new("Drop D", profile.strings.clone(), profile.max_fret)
+        .unwrap();
+    let mut rename = editor::StringEditorState {
+        prompt: editor::NamePrompt::Rename("Drop D Heavy".to_owned()),
+        error: None,
+    };
+    assert_eq!(
+        editor::confirm_name_prompt(
+            &mut rename,
+            &[entries[0].clone(), custom.clone()],
+            &custom.id,
+            &profile
+        ),
+        Some(crate::InstrumentAction::RenameCustom {
+            id: custom.id.clone(),
+            new_name: "Drop D Heavy".to_owned(),
+        })
+    );
+    assert_eq!(
+        editor::update_custom_action(&custom, &profile),
+        crate::InstrumentAction::UpdateCustom {
+            id: custom.id.clone(),
+            strings: profile.strings.clone(),
+            max_fret: profile.max_fret,
+        }
+    );
+    assert_eq!(
+        editor::delete_custom_action(&custom),
+        crate::InstrumentAction::DeleteCustom { id: custom.id }
+    );
+}
+
+#[test]
+fn string_editor_rejects_empty_and_duplicate_names() {
+    let entries = InstrumentLibrary::new().all_entries();
+    let profile = InstrumentProfile::guitar_6_standard();
+    for name in ["  ", "bass (4-string standard)"] {
+        let mut prompt = editor::StringEditorState {
+            prompt: editor::NamePrompt::SaveAs(name.to_owned()),
+            error: None,
+        };
+        assert!(
+            editor::confirm_name_prompt(&mut prompt, &entries, BUILTIN_GUITAR_6_ID, &profile)
+                .is_none()
+        );
+        assert!(prompt.error.is_some());
+        assert!(matches!(prompt.prompt, editor::NamePrompt::SaveAs(_)));
+    }
 }

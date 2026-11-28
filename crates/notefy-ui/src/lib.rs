@@ -5,6 +5,8 @@
 use notefy_dsp::{AccidentalStyle, NoteEvent, NoteInfo, PitchEstimate};
 use std::time::Instant;
 
+pub use notefy_dsp::tab::InstrumentAction;
+
 pub mod hud;
 pub(crate) mod tab;
 pub mod theme;
@@ -86,6 +88,8 @@ pub struct UiActions {
     pub toggle_tab: bool,
     /// User clicked tab variation button `i` (0-based).
     pub select_tab_variant: Option<usize>,
+    /// Instrument-management request emitted by the Tab panel.
+    pub instrument_action: Option<InstrumentAction>,
 }
 
 pub(crate) struct NotefyViewState {
@@ -110,6 +114,10 @@ pub(crate) struct NotefyViewState {
     pub(crate) tab_height: f32,
     pub(crate) tab_variant: usize,
     pub(crate) tab_cache: tab::TabCache,
+    pub(crate) instrument_entries: Vec<notefy_dsp::tab::InstrumentEntry>,
+    pub(crate) active_instrument_id: String,
+    pub(crate) instrument_editor_open: bool,
+    pub(crate) instrument_editor: tab::editor::StringEditorState,
     // Last clicked event id + wall-clock time (200 ms highlight)
     pub(crate) last_clicked: Option<(u64, Instant)>,
     /// Canvas geometry painted last frame (tests can address note blocks precisely).
@@ -152,6 +160,10 @@ impl NotefyViewState {
             tab_height: theme::TAB_PANEL_HEIGHT,
             tab_variant: 0,
             tab_cache: tab::TabCache::new(),
+            instrument_entries: notefy_dsp::tab::InstrumentLibrary::builtin_entries(),
+            active_instrument_id: notefy_dsp::tab::BUILTIN_GUITAR_6_ID.to_owned(),
+            instrument_editor_open: false,
+            instrument_editor: tab::editor::StringEditorState::default(),
             last_clicked: None,
             #[cfg(test)]
             last_canvas_rect: egui::Rect::NOTHING,
@@ -351,6 +363,18 @@ impl NotefyUi {
 
     pub fn tab_variant(&self) -> usize {
         self.state.tab_variant
+    }
+
+    /// Synchronize the instrument library and active working profile from the host.
+    pub fn set_instrument_state(
+        &mut self,
+        entries: Vec<notefy_dsp::tab::InstrumentEntry>,
+        active_id: String,
+        working_profile: notefy_dsp::tab::InstrumentProfile,
+    ) {
+        self.state.instrument_entries = entries;
+        self.state.active_instrument_id = active_id;
+        self.state.tab_cache.set_profile(working_profile);
     }
 }
 
