@@ -1,7 +1,7 @@
 # Design: Settings Panel UX (`ui-settings-panel-ux`)
 
 ## Overview
-All changes are confined to `crates/notefy-plugin/src/settings.rs` and `crates/notefy-plugin/src/editor.rs`. No new parameters or DSP changes are introduced.
+All behavior changes are confined to `crates/notefy-plugin/src/settings.rs` and `crates/notefy-plugin/src/editor.rs`, plus plugin categorisation in `crates/notefy-plugin/src/lib.rs`. No new parameters or DSP changes are introduced.
 
 ## Decisions
 
@@ -32,6 +32,11 @@ All changes are confined to `crates/notefy-plugin/src/settings.rs` and `crates/n
   - When `is_open` is `false`:
     - `.resizable(false)` (egui auto-sizes the panel to the collapsed header height).
 - Inside `settings::show`, wrap the `egui::Grid` inside `egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| { ... })` so shrinking the expanded panel below the grid's natural height scrolls cleanly.
+
+### 5. FL Studio `Misc` categorisation
+- In `crates/notefy-plugin/src/lib.rs`, set `VST3_SUBCATEGORIES` to `[Fx, Tools, Analyzer]` (joined as `Fx|Tools|Analyzer`) and add `ClapFeature::Utility` to `CLAP_FEATURES`.
+- Rationale: FL Studio's `Misc` bucket holds utility/tuner tools (Tuner, Edison, Spectroman); Steinberg maps `Tools` to "Volume, Mixer, Tuner" while bare `Analyzer` alone is documented as not selectable as insert and lands outside `Misc`. `Tools` precedes `Analyzer` so folder-picking hosts prefer `Misc`/`Tools`.
+- Unit test `lib::tests::plugin_categories_map_to_fl_studio_misc` asserts both category sets.
 
 ## Testing Strategy
 - Unit tests in `crates/notefy-plugin/src/settings.rs` using `egui::Context` headless `run`:

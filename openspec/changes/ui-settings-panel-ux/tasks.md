@@ -16,6 +16,10 @@
 - [x] 3.1 `[AGENT]` Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `scripts/check-isolation.ps1`.
 - [ ] 3.2 `[USER]` Open standalone or FL Studio VST3: expand Settings, verify `"Show Guitar Tab"` is gone, verify `"Silence Auto-Stop"` is dimmed/disabled when `Follow Host` is on and enabled when off, verify hovering header/checkbox shows finger cursor, and verify dragging the top edge resizes Settings only when expanded.
 
+## 4. FL Studio Category (`crates/notefy-plugin/src/lib.rs`)
+
+- [x] 4.1 Set `VST3_SUBCATEGORIES` to `[Fx, Tools, Analyzer]` and add `ClapFeature::Utility` so the plugin appears under FL Studio `Misc`; add unit test `lib::tests::plugin_categories_map_to_fl_studio_misc` and verify `cargo test -p notefy-plugin` passes.
+
 ## Definition of Done
 
 All checkboxes above are ticked and every root `AGENTS.md` check passes:
