@@ -120,6 +120,21 @@ fn variant_tooltip_omits_avg() {
 }
 
 #[test]
+fn badge_tooltip_omits_string_position() {
+    let note = TabNote {
+        event_id: 1,
+        midi: 64,
+        string_idx: 2,
+        fret: 5,
+        start_sec: 1.25,
+    };
+    assert_eq!(
+        badge_tooltip_text(&note, notefy_dsp::AccidentalStyle::Sharps),
+        "E4 · Fret 5 · 1.25s"
+    );
+}
+
+#[test]
 fn hovering_variant_button_sets_pointing_hand() {
     let ctx = egui::Context::default();
     let mut ui = ui();

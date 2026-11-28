@@ -112,6 +112,15 @@ fn variant_tooltip(min: u8, max: u8) -> String {
     format!("Frets {min}–{max}")
 }
 
+fn badge_tooltip_text(note: &TabNote, accidental_style: notefy_dsp::AccidentalStyle) -> String {
+    format!(
+        "{} · Fret {} · {:.2}s",
+        midi_to_label(note.midi, accidental_style),
+        note.fret,
+        note.start_sec
+    )
+}
+
 pub(crate) fn show(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
@@ -303,7 +312,6 @@ pub(crate) fn show(
                     &mut state.last_clicked,
                     actions,
                     note,
-                    profile,
                     canvas_rect,
                     staff_rect,
                     string_count,
@@ -336,7 +344,6 @@ fn paint_badge(
     last_clicked: &mut Option<(u64, Instant)>,
     actions: &mut UiActions,
     note: &TabNote,
-    profile: &InstrumentProfile,
     canvas_rect: Rect,
     staff_rect: Rect,
     string_count: usize,
@@ -415,17 +422,7 @@ fn paint_badge(
         );
     }
 
-    let tooltip = format!(
-        "{} · String {} ({}) · Fret {} · {:.2}s",
-        midi_to_label(note.midi, snapshot.accidental_style),
-        note.string_idx + 1,
-        profile
-            .string_labels
-            .get(note.string_idx)
-            .map_or("?", String::as_str),
-        note.fret,
-        note.start_sec
-    );
+    let tooltip = badge_tooltip_text(note, snapshot.accidental_style);
     let resp = ui
         .interact(
             clipped,
