@@ -14,9 +14,9 @@
 
 ---
 
-### Requirement: Accurate MIDI-to-Fret Mapping and Out-of-Range Omission
+### Requirement: Accurate MIDI-to-Fret Mapping and Unplayable Note Omission
 
-For every placed `TabNote`, the solver SHALL guarantee `profile.strings[string_idx] + fret == midi` with `fret <= profile.max_fret`. Any input `NoteEvent` with `midi` outside the profile's playable range (`< min_midi` or `> max_midi`) SHALL be omitted from all variants and counted in `TabArrangement::omitted_count`.
+For every placed `TabNote`, the solver SHALL guarantee `profile.strings[string_idx] + fret == midi` with `fret <= profile.max_fret`. Any input `NoteEvent` with a finite `start_sec` for which `profile.positions_for_midi(midi)` is empty SHALL be omitted from all variants and counted in `TabArrangement::omitted_count` (even on gapped custom tunings where `midi` falls inside `playable_midi_range()`).
 
 #### Scenario: Standard guitar out-of-range notes omitted and counted
 - **WHEN** `generate_tab_variants` receives 3 notes: MIDI `36` (C2, below E2), MIDI `64` (E4, playable), and MIDI `90` (F#6, above E6) on the standard 6-string guitar profile
@@ -46,9 +46,9 @@ Playable notes starting within `30 ms` (`0.030 s`) of a chord group's earliest o
 
 ---
 
-### Requirement: Position-Clustered Ergonomic Optimization
+### Requirement: Position-Clustered Ergonomic Optimization and Live-Note Invariance
 
-The solver SHALL prefer clustering sequential notes within a `<= 5` fret span (`MAX_CLUSTER_FRETS = 5`) while permitting jumps `> 5` frets when required. Fast transitions (`< 0.25 s` at `2.0x`, `< 0.50 s` at `1.5x`) SHALL penalize fret jumps more heavily than slow transitions (`>= 0.50 s` at `1.0x`), and overlapping sequential notes (`> 0.015 s` overlap) SHALL penalize same-string reuse.
+The solver SHALL cluster sequential notes within `<= 5` frets (`MAX_CLUSTER_FRETS = 5`) while permitting jumps `> 5` frets when needed, pruning voicings per zone (`MAX_ZONE_CANDIDATES = 12`). Fast transitions (`< 0.25 s` at `2.0x`, `< 0.50 s` at `1.5x`) SHALL penalize jumps more than slow ones (`>= 0.50 s` at `1.0x`), and previous-group overlaps (`> 0.015 s`) SHALL penalize same-string reuse. Active notes (`is_active == true`) SHALL be normalised (`end_sec = +inf`, `confidence = 1.0`).
 
 #### Scenario: Scalar passage stays clustered within 5 frets
 - **WHEN** `generate_tab_variants` receives an ascending A minor pentatonic run (MIDI `57, 60, 62, 64, 67, 69` spaced `0.15 s` apart)
@@ -58,15 +58,23 @@ The solver SHALL prefer clustering sequential notes within a `<= 5` fret span (`
 - **WHEN** `generate_tab_variants` receives MIDI `40` (E2, fret 0 only) followed `0.5 s` later by MIDI `88` (E6, fret 24 only)
 - **THEN** both notes are placed (`omitted_count == 0`) on string index `5` fret `0` and string index `0` fret `24` respectively
 
+#### Scenario: Sustaining active note produces invariant output
+- **WHEN** `generate_tab_variants` is called twice on the same events where the active note's `end_sec` and `confidence` change while `is_active == true`
+- **THEN** both calls return equal `TabArrangement` values
+
+#### Scenario: Golden riff ergonomic fingering and 10k-note performance
+- **WHEN** `generate_tab_variants` is called on a golden open-position C major / G major riff, or on `10,000` polyphonic `NoteEvent`s
+- **THEN** the golden riff's Variant 1 matches the expected open-position fret assignments, and the `10,000`-note run completes without panicking within `50 ms` (in release mode)
+
 ---
 
-### Requirement: Up to 3 Deduplicated Variations Ordered Headstock-to-Body
+### Requirement: Up to 3 Distinct Deduplicated Variations Ordered Headstock-to-Body
 
-When at least 1 playable note exists, `generate_tab_variants` SHALL return `1..=3` (`MAX_TAB_VARIANTS = 3`) deduplicated variations deterministically ordered ascending by `mean_fret` (tie-break: `median_fret` asc, then first-note fret asc), progressing from headstock (top of neck) to guitar body.
+When at least 1 playable note exists, `generate_tab_variants` SHALL return `1..=3` (`MAX_TAB_VARIANTS = 3`) deduplicated variations deterministically ordered ascending by `mean_fret` (tie-break: `median_fret` asc, then first-note fret asc), progressing from headstock (top of neck) to guitar body, dropping any subsequent variant whose `mean_fret` is within `< 2.0` (`MIN_VARIANT_MEAN_GAP = 2.0`) of the last kept variant.
 
 #### Scenario: Mid-range melody produces multiple distinct headstock-to-body variations
 - **WHEN** `generate_tab_variants` receives a mid-register melody playable across open, mid, and upper neck positions (MIDI `64, 67, 69, 71, 72` spaced `0.25 s` apart)
-- **THEN** it returns `2` or `3` distinct variants, and for every `i < j`, `variants[i].mean_fret <= variants[j].mean_fret` with no two variants having identical `(event_id, string_idx, fret)` sequences
+- **THEN** it returns `2` or `3` distinct variants, and for every `i < j`, `variants[j].mean_fret - variants[i].mean_fret >= 2.0` with no two variants having identical `(event_id, string_idx, fret)` sequences
 
 #### Scenario: Single-position note deduplicates to 1 variant
 - **WHEN** `generate_tab_variants` receives only MIDI `40` (E2, playable only at string index `5` fret `0`)

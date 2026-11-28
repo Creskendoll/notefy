@@ -11,8 +11,8 @@ Notefy already detects monophonic and polyphonic MIDI notes (`NoteEvent`) in rea
   - Add a deterministic, pure-Rust tab arrangement solver (`generate_tab_variants`) that maps `&[NoteEvent]` to up to 3 playable variations clustered within a 5-fret hand span (allowing jumps >5 frets when required, with stronger clustering penalty on fast note transitions), ordered from the top of the fretboard (headstock / low frets) to the bottom (guitar body / high frets).
   - Omit notes outside the instrument's playable range (MIDI 40–88 for standard 6-string guitar) or exceeding simultaneous string capacity (>6 voices), returning an explicit `omitted_count` for UI feedback.
 - **Time-aligned collapsible tab panel (`notefy-ui`)**:
-  - Add a `Tab` toggle button to the top menu bar (hidden by default) and a bottom tab panel directly beneath the piano roll sharing the exact horizontal time axis (`view_start_sec`, `view_span_sec`), gutter width (`48 px`), playhead, zoom/pan, and scrollbar.
-  - Render a tab header bar with a variation selector (`1` / `2` / `3` for available variants) and a subtle out-of-range counter badge when `omitted_count > 0`.
+  - Add a `Tab` toggle button to the top menu bar (hidden by default) and a bottom tab panel below the piano-roll scrollbar sharing the exact horizontal time axis (`view_start_sec`, `view_span_sec`), gutter width (`48 px`), and playhead (zoom, pan, and seek remain on the piano roll, ruler, and scrollbar).
+  - Render a tab header bar with a variation selector (`1` / `2` / `3` for available variants) and a subtle `"{n} omitted"` counter badge when `omitted_count > 0`.
   - Render 6 horizontal string lines (`e`, `B`, `G`, `D`, `A`, `E`) with fret-number badges styled in Notefy's dark theme and pitch-class palette, supporting active-note playhead highlighting, hover tooltips (note name, string, fret, time), and left-click note auditioning.
   - Extend `examples/preview.rs` with a `T` toggle shortcut and `--tab` CLI flag for visual verification.
 - **DAW parameter persistence and editor wiring (`notefy-plugin`)**:
@@ -35,7 +35,7 @@ Notefy already detects monophonic and polyphonic MIDI notes (`NoteEvent`) in rea
 
 - **Owned crates and files**:
   - `crates/notefy-dsp`: `src/lib.rs`, `src/tab.rs`, `src/tab/solver.rs`, `tests/tab_solver.rs`
-  - `crates/notefy-ui`: `src/lib.rs`, `src/theme.rs`, `src/tab.rs`, `src/tests.rs`, `examples/preview.rs`
+  - `crates/notefy-ui`: `src/lib.rs`, `src/theme.rs`, `src/tab.rs`, `src/tests.rs`, `src/timeline.rs` (`CLICK_HIGHLIGHT` visibility), `examples/preview.rs`
   - `crates/notefy-plugin`: `src/params.rs`, `src/settings.rs`, `src/editor.rs`
 - **Dependencies**: Zero new crate dependencies. Preserves all crate isolation invariants (`notefy-dsp` has no `nih_plug`/`egui`/`baseview`; `notefy-ui` has no `nih_plug`; single `egui 0.31` version).
 - **Audio thread impact**: None. Tab generation runs exclusively on the UI thread (cached by event fingerprint) and never touches `process()`.

@@ -3,9 +3,9 @@ schema: spec-driven
 context: |
   Project: Notefy — a cross-platform VST3/CLAP audio analysis plugin (plus standalone) written in Rust.
   Purpose: Real-time and playback visualization of musical notes played on monophonic and polyphonic instrument tracks (piano, guitar, voice, bass, synths).
-  Scope (Iteration 1):
-    - Note detection and visualization ONLY. Required range A0 (27.5 Hz) to C7 (2093 Hz). Monophonic (MPM) and polyphonic (multi-F0) detection with 1–8 voices (max_voices 1..=8).
-    - Guitar tab / fretboard mapping is explicitly OUT OF SCOPE for Iteration 1 (future iteration).
+  Scope:
+    - Real-time and playback note detection and visualization. Required range A0 (27.5 Hz) to C7 (2093 Hz). Monophonic (MPM) and polyphonic (multi-F0) detection with 1–8 voices (max_voices 1..=8).
+    - Collapsible time-aligned guitar tablature panel (6-string standard 24-fret guitar in v1, extensible InstrumentProfile).
   Target Platform:
     - Development machine: Windows. FL Studio acceptance testing runs on this Windows machine; Linux has no FL Studio build and is kept only for CI/other hosts. macOS is not currently supported.
     - Architecture MUST remain DAW-agnostic (standard VST3/CLAP via nih-plug, plus standalone binary) — no DAW-specific coupling.
@@ -20,7 +20,7 @@ context: |
 
 rules:
   proposal:
-    - Explicitly state dependencies, owned crates/files, and what is out of scope (including guitar tabs in v1).
+    - Explicitly state dependencies, owned crates/files, and what is out of scope.
   design:
     - Pin exact function signatures, numeric defaults and algorithm parameters. Never leave an interface choice open ("A or B") — decide.
   specs:
