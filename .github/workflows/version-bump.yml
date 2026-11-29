@@ -1,0 +1,116 @@
+name: Manual Version Bump
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version increment to apply
+        type: choice
+        required: true
+        options:
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Calculate and update version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          path = Path("Cargo.toml")
+          text = path.read_text()
+          old_version = tomllib.loads(text)["workspace"]["package"]["version"]
+          match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", old_version)
+          if not match:
+              raise SystemExit(f"::error::Workspace version is not SemVer X.Y.Z: {old_version}")
+
+          major, minor, patch = map(int, match.groups())
+          bump = os.environ["BUMP"]
+          if bump == "patch":
+              patch += 1
+          elif bump == "minor":
+              minor += 1
+              patch = 0
+          elif bump == "major":
+              major += 1
+              minor = patch = 0
+          else:
+              raise SystemExit(f"::error::Unsupported version bump: {bump}")
+
+          new_version = f"{major}.{minor}.{patch}"
+          header = re.search(r"(?m)^\[workspace\.package\][ \t]*$", text)
+          if not header:
+              raise SystemExit("::error::Missing [workspace.package] in Cargo.toml")
+          next_table = re.search(r"(?m)^\[", text[header.end():])
+          end = header.end() + next_table.start() if next_table else len(text)
+          section = text[header.end():end]
+          updated, count = re.subn(
+              r'(?m)^([ \t]*version[ \t]*=[ \t]*)["\'][^"\']+["\']',
+              rf'\g<1>"{new_version}"',
+              section,
+          )
+          if count != 1:
+              raise SystemExit("::error::Expected one version assignment in [workspace.package]")
+
+          path.write_text(text[:header.end()] + updated + text[end:])
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"OLD_VERSION={old_version}\nNEW_VERSION={new_version}\n")
+          PY
+
+      - name: Check for existing branch
+        run: |
+          branch="chore/bump-version-v${NEW_VERSION}"
+          if ! remote_branch="$(git ls-remote --heads origin "$branch")"; then
+            echo "::error::Unable to check whether branch $branch exists on origin."
+            exit 1
+          fi
+          if [ -n "$remote_branch" ]; then
+            echo "::error::Branch $branch already exists on origin."
+            exit 1
+          fi
+
+      - name: Sync lockfile
+        run: |
+          rustup show
+          cargo update --workspace
+
+      - name: Commit and push version bump
+        run: |
+          branch="chore/bump-version-v${NEW_VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore(release): bump version to ${NEW_VERSION}"
+          git push origin "$branch"
+
+      - name: Open pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.bump }}
+        run: |
+          branch="chore/bump-version-v${NEW_VERSION}"
+          gh pr create \
+            --base main \
+            --head "$branch" \
+            --title "chore(release): bump version to ${NEW_VERSION}" \
+            --body "Automated ${BUMP} version bump from ${OLD_VERSION} to ${NEW_VERSION}."
