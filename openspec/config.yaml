@@ -7,7 +7,7 @@ context: |
     - Real-time and playback note detection and visualization. Required range A0 (27.5 Hz) to C7 (2093 Hz). Monophonic (MPM) and polyphonic (multi-F0) detection with 1–8 voices (max_voices 1..=8).
     - Collapsible time-aligned guitar tablature panel (6-string standard 24-fret guitar in v1, extensible InstrumentProfile).
   Target Platform:
-    - Development machine: Windows. FL Studio acceptance testing runs on this Windows machine; Linux has no FL Studio build and is kept only for CI/other hosts. macOS is not currently supported.
+    - Development machine: Windows. FL Studio acceptance testing runs on this Windows machine; Linux has no FL Studio build and is kept only for CI/other hosts. macOS Apple Silicon (`aarch64-apple-darwin`) CI/release builds are supported — built on `main` and the release workflows (`macos-14` runners, unsigned/ad-hoc only) — while primary development and FL Studio testing remain on Windows.
     - Architecture MUST remain DAW-agnostic (standard VST3/CLAP via nih-plug, plus standalone binary) — no DAW-specific coupling.
   Technical Stack:
     - Language: Rust, Cargo workspace under crates/ (notefy-dsp, notefy-ui, notefy-plugin) + xtask. Toolchain pinned to 1.100.0 by rust-toolchain.toml.
