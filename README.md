@@ -1,14 +1,15 @@
 <p align="center">
-  <img src="assets/logos/app-logo.svg" alt="Notefy logo" width="72" height="72" />
+  <img src="assets/logos/app-logo.svg" alt="Notefy logo" width="150" height="150" />
 </p>
 
 # Notefy
 
 Free, open-source utility for musicians to convert audio samples and live audio into MIDI and guitar tabs. Runs as a VST3/CLAP plugin in your DAW or as a standalone desktop app.
 
-![Notefy guitar tab preview](docs/preview.png)
-
-![Notefy polyphonic guitar tab preview](docs/preview-poly.png)
+<div>
+  <img src="docs/preview.png" alt="Notefy guitar tab preview" width="450" height="270" />
+  <img src="docs/preview-poly.png" alt="Notefy polyphonic guitar tab preview" width="450" height="270" />
+</div>
 
 ## Features
 
