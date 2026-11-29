@@ -1,6 +1,6 @@
-//! SMF Format 0 export tests.
+//! SMF Format 0 export tests and Format 0/1 import tests.
 
-use notefy_dsp::midi::{events_to_midi_bytes, PPQN};
+use notefy_dsp::midi::{events_to_midi_bytes, midi_bytes_to_events, PPQN};
 use notefy_dsp::NoteEvent;
 
 fn note(midi: u8, start_sec: f64, end_sec: f64) -> NoteEvent {
@@ -198,4 +198,141 @@ fn active_event_gets_a_quarter_second_length() {
     ev.is_active = true;
     let (msgs, _) = parse(&events_to_midi_bytes(&[ev], 120.0));
     assert_eq!(msgs, vec![(960, 0x90, 72), (1200, 0x80, 72)]);
+}
+
+/// Wrap raw track bodies in an SMF header, the way a sequencer writes them.
+fn smf(format: u16, division: u16, tracks: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"MThd");
+    out.extend_from_slice(&6u32.to_be_bytes());
+    out.extend_from_slice(&format.to_be_bytes());
+    out.extend_from_slice(&(tracks.len() as u16).to_be_bytes());
+    out.extend_from_slice(&division.to_be_bytes());
+    for track in tracks {
+        out.extend_from_slice(b"MTrk");
+        out.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        out.extend_from_slice(track);
+    }
+    out
+}
+
+#[test]
+fn format0_export_round_trips_through_import() {
+    let wanted = [note(60, 0.0, 0.5), note(64, 0.25, 0.75), note(67, 1.0, 1.5)];
+    let parsed = midi_bytes_to_events(&events_to_midi_bytes(&wanted, 120.0)).unwrap();
+    assert_eq!(parsed.len(), wanted.len());
+    for (want, got) in wanted.iter().zip(&parsed) {
+        assert_eq!(got.midi, want.midi);
+        assert!(
+            (got.start_sec - want.start_sec).abs() <= 0.002,
+            "start {} vs {}",
+            got.start_sec,
+            want.start_sec
+        );
+        assert!(
+            (got.end_sec - want.end_sec).abs() <= 0.002,
+            "end {} vs {}",
+            got.end_sec,
+            want.end_sec
+        );
+        assert_eq!(got.avg_cents, 0.0);
+        assert_eq!(got.confidence, 1.0);
+        assert!(!got.is_active);
+    }
+    assert_eq!(parsed.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 3]);
+}
+
+#[test]
+fn format1_multi_track_honours_mid_song_tempo_change() {
+    // Track 0 (conductor): 120 BPM at tick 0, 240 BPM at tick 480.
+    let conductor = [
+        0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20, // 500_000 µs
+        0x83, 0x60, 0xFF, 0x51, 0x03, 0x03, 0xD0, 0x90, // 250_000 µs
+        0x00, 0xFF, 0x2F, 0x00,
+    ];
+    // Track 1: note 60 covers ticks 0-480 (0.5 s), note 62 covers 480-960 (0.25 s).
+    let notes = [
+        0x00, 0x90, 60, 100, // tick 0: on
+        0x83, 0x60, 0x80, 60, 0, // tick 480: off
+        0x00, 0x90, 62, 100, // tick 480: on
+        0x83, 0x60, 0x80, 62, 0, // tick 960: off
+        0x00, 0xFF, 0x2F, 0x00,
+    ];
+    let parsed = midi_bytes_to_events(&smf(1, 480, &[&conductor, &notes])).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].midi, 60);
+    assert!((parsed[0].start_sec - 0.0).abs() < 1e-9);
+    assert!((parsed[0].end_sec - 0.5).abs() < 1e-9);
+    assert_eq!(parsed[1].midi, 62);
+    assert!((parsed[1].start_sec - 0.5).abs() < 1e-9);
+    assert!(
+        (parsed[1].end_sec - 0.75).abs() < 1e-9,
+        "240 BPM halves the second quarter note, got {}",
+        parsed[1].end_sec
+    );
+}
+
+#[test]
+fn running_status_and_velocity_zero_closes_notes() {
+    // NoteOff is encoded as running-status NoteOn with velocity 0.
+    let track = [
+        0x00, 0x90, 60, 100, // tick 0: on, then running status
+        0x83, 0x60, 60, 0, // tick 480: note off
+        0x00, 62, 100, // tick 480: on
+        0x83, 0x60, 62, 0, // tick 960: note off
+        0x00, 0xFF, 0x2F, 0x00,
+    ];
+    let parsed = midi_bytes_to_events(&smf(0, 480, &[&track])).unwrap();
+    let got: Vec<(u8, f64, f64)> = parsed
+        .iter()
+        .map(|e| (e.midi, e.start_sec, e.end_sec))
+        .collect();
+    assert_eq!(got.len(), 2);
+    for (got, (midi, start, end)) in got.iter().zip([(60, 0.0, 0.5), (62, 0.5, 1.0)]) {
+        assert_eq!(got.0, midi);
+        assert!((got.1 - start).abs() < 1e-9, "start {} vs {start}", got.1);
+        assert!((got.2 - end).abs() < 1e-9, "end {} vs {end}", got.2);
+    }
+}
+
+#[test]
+fn unclosed_note_ends_at_its_own_track_end() {
+    // Conductor runs to tick 960; the open note's track ends at tick 100.
+    let conductor = [
+        0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20, // 120 BPM
+        0x87, 0x40, 0xFF, 0x2F, 0x00, // EndOfTrack @ 960
+    ];
+    let open = [0x00, 0x90, 60, 100, 0x64, 0xFF, 0x2F, 0x00]; // EndOfTrack @ 100
+    let parsed = midi_bytes_to_events(&smf(1, 480, &[&conductor, &open])).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].midi, 60);
+    assert_eq!(parsed[0].start_sec, 0.0);
+    assert!(
+        (parsed[0].end_sec * 960.0 - 100.0).abs() < 1e-6,
+        "unclosed note should end at track tick 100, got {}",
+        parsed[0].end_sec
+    );
+}
+
+#[test]
+fn rejects_corrupt_smpte_and_format2_files() {
+    assert!(midi_bytes_to_events(&[]).is_err(), "empty input");
+    assert!(
+        midi_bytes_to_events(b"not a midi file").is_err(),
+        "bad header"
+    );
+
+    let smpte = smf(0, 0xE250, &[]); // high bit set = SMPTE
+    let err = midi_bytes_to_events(&smpte).unwrap_err();
+    assert!(err.contains("SMPTE"), "unexpected error: {err}");
+
+    assert!(midi_bytes_to_events(&smf(2, 480, &[])).is_err(), "format 2");
+    assert!(midi_bytes_to_events(&smf(0, 0, &[])).is_err(), "zero PPQN");
+
+    let mut truncated = smf(0, 480, &[&[0x00, 0x90, 60, 100]]);
+    truncated.truncate(truncated.len() - 2);
+    assert!(
+        midi_bytes_to_events(&truncated).is_err(),
+        "short track data"
+    );
 }
