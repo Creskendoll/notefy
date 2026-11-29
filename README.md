@@ -8,8 +8,6 @@ Follow every note with a live pitch-and-cents HUD, explore timing in an interact
 
 ![Notefy polyphonic guitar tab preview](docs/preview-poly.png)
 
-![Notefy standalone preview](docs/preview-standalone.png)
-
 ## Download
 
 Download pre-built archives from [GitHub Releases](https://github.com/Creskendoll/notefy/releases). Each release provides 6 archives — `Notefy-v{version}-{windows-x64,macos-arm64,linux-x64}-{plugins,standalone}.{zip,tar.gz}` — VST3/CLAP plugin bundles and standalone executables per platform. Pick the archive matching your OS, unzip it, and install per the paths below. macOS builds are Apple Silicon (`aarch64-apple-darwin`) and unsigned/ad-hoc; macOS Intel and universal builds are not provided.
@@ -24,9 +22,9 @@ Download pre-built archives from [GitHub Releases](https://github.com/Creskendol
 - **Standalone mode**: run without a DAW with no live recording — file open/drag-and-drop + note auditioning only; DAW/recording-specific controls (`Follow Host`, `Silence Auto-Stop` in Settings) hidden.
 - **Zero-latency passthrough**: analyze audio without delaying it; use the seek bar to navigate and punch in from any point.
 - **Piano-roll navigation & editing**:
-  - **Left-click** a note block to audition it; **right-click** or **right-drag** over notes to delete them.
-  - **Ctrl + Right-Click**: zoom to fit; **Double-click**: restore auto-framing.
-  - **Ctrl + Wheel** / **Alt + Wheel**: horizontal / vertical zoom; **Shift + Wheel** / **Middle-drag**: pan.
+    - **Left-click** a note block to audition it; **right-click** or **right-drag** over notes to delete them.
+    - **Ctrl + Right-Click**: zoom to fit; **Double-click**: restore auto-framing.
+    - **Ctrl + Wheel** / **Alt + Wheel**: horizontal / vertical zoom; **Shift + Wheel** / **Middle-drag**: pan.
 
 ## Quickstart
 
@@ -110,8 +108,8 @@ cargo run -p notefy-plugin -- --backend auto
 
 Supported `--backend` values:
 
-- **Windows** *(verified)*: `auto` (default), `wasapi`, `jack`, `dummy` (opens the window without audio). Pass `--input-device ""` to list available input devices.
-- **Linux** *(from `crates/notefy-plugin/src/main.rs`; not verified on Windows)*: `auto` (default), `alsa`, `jack`, `dummy`.
+- **Windows** _(verified)_: `auto` (default), `wasapi`, `jack`, `dummy` (opens the window without audio). Pass `--input-device ""` to list available input devices.
+- **Linux** _(from `crates/notefy-plugin/src/main.rs`; not verified on Windows)_: `auto` (default), `alsa`, `jack`, `dummy`.
 
 ## Building Plugin Bundles
 
@@ -175,18 +173,18 @@ bash scripts/check-isolation.sh
 
 Copy `target/bundled/Notefy.vst3` (the entire `.vst3` folder) to your system VST3 directory:
 
-| OS | VST3 Path |
-| :--- | :--- |
-| **Windows** | `C:\Program Files\Common Files\VST3\` |
-| **macOS Apple Silicon** | `~/Library/Audio/Plug-Ins/VST3/` |
-| **Linux** *(other hosts; FL Studio has no Linux build)* | `~/.vst3/` |
+| OS                                                      | VST3 Path                             |
+| :------------------------------------------------------ | :------------------------------------ |
+| **Windows**                                             | `C:\Program Files\Common Files\VST3\` |
+| **macOS Apple Silicon**                                 | `~/Library/Audio/Plug-Ins/VST3/`      |
+| **Linux** _(other hosts; FL Studio has no Linux build)_ | `~/.vst3/`                            |
 
 On macOS, after copying, run `xattr -cr Notefy.vst3` (and `xattr -cr Notefy.clap` for CLAP) to remove the quarantine attribute; otherwise Gatekeeper blocks the unsigned plugin.
 
-**Scanning and loading in FL Studio** *(menu names vary by FL Studio version; manual step)*:
+**Scanning and loading in FL Studio** _(menu names vary by FL Studio version; manual step)_:
 
-1. Open *Options → Manage plugins* (Plugin Manager).
-2. Ensure your VST3 folder is in the plugin search paths, then click **Find installed plugins** / *Start scan*.
+1. Open _Options → Manage plugins_ (Plugin Manager).
+2. Ensure your VST3 folder is in the plugin search paths, then click **Find installed plugins** / _Start scan_.
 3. Confirm **Notefy** is listed as a **VST3** **Effect** (`Fx|Tools|Analyzer`).
 4. Load Notefy in a **Mixer track insert slot**. Notefy is an effect/analyzer and will not appear as a generator in the Channel rack.
 
@@ -234,7 +232,7 @@ Two manual GitHub Actions workflows (`.github/workflows/`) automate versioning a
 1. Go to **Actions → Manual Version Bump → Run workflow**.
 2. Choose bump type: `patch`, `minor`, or `major`.
 3. The workflow bumps `[workspace.package].version` in `Cargo.toml` from `main`, syncs `Cargo.lock` (`cargo update --workspace`), commits `chore(release): bump version to ${NEW_VERSION}`, pushes branch `chore/bump-version-v${NEW_VERSION}`, and opens a PR against `main` via `gh pr create`.
-4. Review and merge the PR. Repository setting required: *Settings → Actions → General → Workflow permissions → Allow GitHub Actions to create and approve pull requests*.
+4. Review and merge the PR. Repository setting required: _Settings → Actions → General → Workflow permissions → Allow GitHub Actions to create and approve pull requests_.
 
 ### Release (`release.yml`)
 
