@@ -561,8 +561,8 @@ impl Editor for EditorWithStandalone {
         parent: ParentWindowHandle,
         context: Arc<dyn GuiContext>,
     ) -> Box<dyn std::any::Any + Send> {
-        self.shared
-            .set_standalone(context.plugin_api() == PluginApi::Standalone);
+        let is_standalone = context.plugin_api() == PluginApi::Standalone;
+        self.shared.set_standalone(is_standalone);
         #[cfg(target_os = "windows")]
         let hwnd = match &parent {
             ParentWindowHandle::Win32Hwnd(hwnd) => Some(*hwnd),
@@ -573,6 +573,12 @@ impl Editor for EditorWithStandalone {
         // The baseview window is created synchronously by `spawn`.
         if let Some(hwnd) = hwnd {
             unsafe { win_drop::install(hwnd, self.drops.clone()) };
+            // DAW hosts own the parent window, so only the standalone (which creates its
+            // own top-level window) takes the launcher icon. baseview registers its class
+            // with a NULL hIcon, so the exe icon alone never reaches the title bar/taskbar.
+            if is_standalone {
+                unsafe { win_icon::install(hwnd) };
+            }
         }
         handle
     }
@@ -760,6 +766,49 @@ mod win_drop {
             subclasses().lock().remove(&(hwnd as isize));
         }
         unsafe { CallWindowProcW(old_proc, hwnd, msg, wparam, lparam) }
+    }
+}
+
+/// Direct Win32 FFI for the standalone window icon; no extra crate needed.
+#[cfg(target_os = "windows")]
+mod win_icon {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    type Hwnd = *mut c_void;
+    type HIcon = *mut c_void;
+
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    // `winresource` requires exactly one icon and stores it as group ID 1 (`LoadIconW`
+    // resolves the best size). The HICON is owned by the OS for resource icons, so the
+    // handle is intentionally never passed to `DestroyIcon`.
+    const APP_ICON_RESOURCE_ID: usize = 1;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadIconW(hinstance: *mut c_void, id: *const u16) -> HIcon;
+        fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+    }
+
+    /// Points the top-level window at the embedded exe icon. Called once from `spawn()`
+    /// after the baseview window exists; failures only keep the default icon.
+    pub(super) unsafe fn install(hwnd: Hwnd) {
+        if hwnd.is_null() {
+            return;
+        }
+        let hmod = unsafe { GetModuleHandleW(ptr::null()) };
+        let icon = unsafe { LoadIconW(hmod, APP_ICON_RESOURCE_ID as *const u16) };
+        if icon.is_null() {
+            nih_plug::nih_log!("Notefy: could not load app icon; launcher icon disabled");
+            return;
+        }
+        unsafe {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon as isize);
+        }
     }
 }
 
