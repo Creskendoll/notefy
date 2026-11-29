@@ -13,6 +13,14 @@ pub(crate) struct StringEditorState {
     pub(crate) error: Option<String>,
 }
 
+fn primary_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(text).fill(theme::BTN_PRIMARY_BG)
+}
+
+fn destructive_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(text).fill(theme::BTN_DESTRUCTIVE_BG)
+}
+
 fn with_hand_cursor(ui: &egui::Ui, resp: egui::Response) -> egui::Response {
     if resp.enabled() && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -36,7 +44,7 @@ pub(crate) fn show(
     actions: &mut UiActions,
 ) {
     let mut open = state.instrument_editor_open;
-    egui::Window::new(RichText::new("Strings").size(12.0))
+    egui::Window::new(RichText::new(state.tab_cache.profile().name.to_owned()).size(14.0))
         .id(egui::Id::new("tab_instrument_editor"))
         .collapsible(false)
         .resizable(false)
@@ -101,8 +109,8 @@ fn draw_strings(
                         strings[index] = midi + 1;
                         changed = true;
                     }
-                    let del =
-                        ui.add_enabled(profile.strings.len() > MIN_STRINGS, egui::Button::new("×"));
+                    let del = ui
+                        .add_enabled(profile.strings.len() > MIN_STRINGS, destructive_button("×"));
                     let del = with_hand_cursor(ui, del);
                     if del.clicked() {
                         remove = Some(index);
@@ -130,26 +138,28 @@ fn draw_actions(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mut Ui
 
     ui.horizontal_wrapped(|ui| match active_entry {
         Some(entry) if entry.is_builtin => {
-            let save_as = ui.button("Save As...");
+            let save_as = ui.add(primary_button("Save As..."));
             let save_as = with_hand_cursor(ui, save_as);
             if save_as.clicked() {
                 state.instrument_editor.prompt =
                     NamePrompt::SaveAs(format!("{} Custom", entry.profile.name));
                 state.instrument_editor.error = None;
             }
-            let reset = ui.add_enabled(dirty, egui::Button::new("Reset"));
+            let reset = ui.add_visible(dirty, destructive_button("Reset"));
             let reset = with_hand_cursor(ui, reset);
             if reset.clicked() {
                 select_entry(&entry, state, actions);
             }
         }
         Some(entry) => {
-            let save = ui.add_enabled(dirty, egui::Button::new("Save"));
+            let save = ui.add_enabled(dirty, primary_button("Save"));
             let save = with_hand_cursor(ui, save);
             if save.clicked() {
-                actions.instrument_action = Some(update_custom_action(&entry, &profile));
+                if let Some(action) = save_custom_action(&entry, &profile, dirty) {
+                    actions.instrument_action = Some(action);
+                }
             }
-            let save_as = ui.button("Save As...");
+            let save_as = ui.add(primary_button("Save As..."));
             let save_as = with_hand_cursor(ui, save_as);
             if save_as.clicked() {
                 state.instrument_editor.prompt =
@@ -162,7 +172,7 @@ fn draw_actions(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mut Ui
                 state.instrument_editor.prompt = NamePrompt::Rename(entry.profile.name.clone());
                 state.instrument_editor.error = None;
             }
-            let delete = ui.button("Delete");
+            let delete = ui.add(destructive_button("Delete"));
             let delete = with_hand_cursor(ui, delete);
             if delete.clicked() {
                 actions.instrument_action = Some(delete_custom_action(&entry));
@@ -182,13 +192,18 @@ fn draw_name_prompt(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mu
     let response = ui.add(
         egui::TextEdit::singleline(name)
             .id(egui::Id::new("tab_instrument_name"))
-            .desired_width(150.0)
+            .desired_width(f32::INFINITY)
             .char_limit(MAX_INSTRUMENT_NAME_LEN),
     );
-    let confirm = ui.button("Confirm");
-    let confirm_clicked = with_hand_cursor(ui, confirm).clicked();
-    let cancel = ui.button("Cancel");
-    let cancel_clicked = with_hand_cursor(ui, cancel).clicked();
+    let (mut confirm_clicked, mut cancel_clicked) = (false, false);
+    ui.horizontal(|ui| {
+        let cancel = ui.button("Cancel");
+        let cancel = with_hand_cursor(ui, cancel);
+        cancel_clicked = cancel.clicked();
+        let confirm = ui.add(primary_button("Confirm"));
+        let confirm = with_hand_cursor(ui, confirm);
+        confirm_clicked = confirm.clicked();
+    });
     let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     let escape = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
     if cancel_clicked || escape {
@@ -339,6 +354,14 @@ fn validate_name(
         return Err(InstrumentError::DuplicateName(name.to_owned()));
     }
     Ok(())
+}
+
+pub(super) fn save_custom_action(
+    entry: &InstrumentEntry,
+    profile: &InstrumentProfile,
+    dirty: bool,
+) -> Option<InstrumentAction> {
+    dirty.then(|| update_custom_action(entry, profile))
 }
 
 pub(super) fn update_custom_action(

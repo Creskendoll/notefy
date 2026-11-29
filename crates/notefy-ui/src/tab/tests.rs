@@ -488,6 +488,15 @@ fn string_editor_save_as_rename_delete_actions() {
             max_fret: profile.max_fret,
         }
     );
+    assert_eq!(editor::save_custom_action(&custom, &profile, false), None);
+    assert_eq!(
+        editor::save_custom_action(&custom, &profile, true),
+        Some(crate::InstrumentAction::UpdateCustom {
+            id: custom.id.clone(),
+            strings: profile.strings.clone(),
+            max_fret: profile.max_fret,
+        })
+    );
     assert_eq!(
         editor::delete_custom_action(&custom),
         crate::InstrumentAction::DeleteCustom { id: custom.id }
