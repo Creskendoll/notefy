@@ -12,7 +12,8 @@
 //!
 //! `--screenshot <path>` renders a few seconds, saves a PNG of the window, and exits.
 //! `--poly` starts in the polyphonic chord demo.
-//! `--tab` starts with the guitar tab panel visible (combinable with `--poly` and `--screenshot`).
+//! `--tab` starts with the guitar tab panel visible.
+//! `--standalone` hides DAW-specific controls (combinable with other flags).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -246,7 +247,7 @@ struct PreviewApp {
 }
 
 impl PreviewApp {
-    fn new(screenshot: Option<PathBuf>, poly: bool, tab: bool) -> Self {
+    fn new(screenshot: Option<PathBuf>, poly: bool, tab: bool, standalone: bool) -> Self {
         let now = Instant::now();
         let instruments = InstrumentLibrary::new();
         let working_profile = instruments.active_entry().profile;
@@ -282,6 +283,7 @@ impl PreviewApp {
                 // Screenshot runs show the meter so the capture includes it.
                 ui.set_show_confidence_meter(screenshot.is_some());
                 ui.set_show_tab(tab);
+                ui.set_standalone(standalone);
                 ui
             },
             instruments,
@@ -766,17 +768,20 @@ fn main() -> eframe::Result {
     let mut screenshot = None;
     let mut poly = false;
     let mut tab = false;
+    let mut standalone = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
             screenshot = Some(PathBuf::from(args.next().unwrap_or_else(|| {
-                eprintln!("usage: preview [--poly] [--tab] [--screenshot <path>]");
+                eprintln!("usage: preview [--poly] [--tab] [--standalone] [--screenshot <path>]");
                 std::process::exit(2);
             })));
         } else if arg == "--poly" {
             poly = true;
         } else if arg == "--tab" {
             tab = true;
+        } else if arg == "--standalone" {
+            standalone = true;
         }
     }
 
@@ -792,7 +797,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             notefy_ui::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(PreviewApp::new(screenshot, poly, tab)))
+            Ok(Box::new(PreviewApp::new(screenshot, poly, tab, standalone)))
         }),
     )
 }
