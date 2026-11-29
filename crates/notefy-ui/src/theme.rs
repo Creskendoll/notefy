@@ -17,6 +17,9 @@ pub const ACTIVE_NOTE: Color32 = Color32::from_rgb(0xFF, 0xB7, 0x4D);
 pub const TUNE_GREEN: Color32 = Color32::from_rgb(0x4C, 0xCF, 0x70);
 pub const TUNE_AMBER: Color32 = Color32::from_rgb(0xFF, 0xB7, 0x4D);
 pub const TUNE_RED: Color32 = Color32::from_rgb(0xEF, 0x53, 0x50);
+/// Button fills: `ACCENT` / `TUNE_RED` blended (35%) into the inactive button bg.
+pub const BTN_PRIMARY_BG: Color32 = Color32::from_rgb(0x32, 0x5E, 0x76);
+pub const BTN_DESTRUCTIVE_BG: Color32 = Color32::from_rgb(0x6A, 0x36, 0x3B);
 /// Translucent drop-zone overlay tint (premultiplied accent @ 16% alpha).
 pub const DROP_OVERLAY: Color32 = Color32::from_rgba_premultiplied(0x0C, 0x1E, 0x27, 0x28);
 
