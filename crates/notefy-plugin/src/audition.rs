@@ -30,8 +30,8 @@ impl AuditionPlayer {
         Self::default()
     }
 
-    /// Queue a note: slice the loaded clip when present, otherwise synthesize a
-    /// reference tone at the note's (cents-corrected) pitch.
+    /// Queue an isolated reference tone at the note's (cents-corrected) pitch.
+    /// The clip supplies a fallback sample rate only.
     pub fn trigger(
         &mut self,
         event: NoteEvent,
@@ -47,10 +47,7 @@ impl AuditionPlayer {
 
         self.pending.clear();
         self.cursor = 0;
-        match clip {
-            Some(clip) => self.render_clip(&event, clip, host_rate),
-            None => self.render_tone(&event, host_rate, a4_hz),
-        }
+        self.render_tone(&event, host_rate, a4_hz);
     }
 
     /// Stream as much of the pending buffer as the ring can take; leftovers
@@ -67,42 +64,6 @@ impl AuditionPlayer {
 
     pub fn is_playing(&self) -> bool {
         self.cursor < self.pending.len()
-    }
-
-    fn render_clip(&mut self, event: &NoteEvent, clip: &LoadedClip, host_rate: f32) {
-        if clip.samples.is_empty() || !clip.sample_rate.is_finite() || clip.sample_rate <= 0.0 {
-            return;
-        }
-        let start_sec = event.start_sec.max(0.0);
-        let end_sec = event.end_sec.max(start_sec);
-        let duration = end_sec - start_sec;
-        if !duration.is_finite() || duration <= 0.0 {
-            return;
-        }
-
-        let clip_rate = f64::from(clip.sample_rate);
-        let src_start = start_sec * clip_rate;
-        if src_start >= clip.samples.len() as f64 {
-            return;
-        }
-        let last = clip.samples.len() - 1;
-        let src_end = (end_sec * clip_rate).min(last as f64);
-        let out_len = (duration * f64::from(host_rate)).round() as usize;
-        if out_len == 0 {
-            return;
-        }
-
-        // Linear interpolation: one source step per host sample, scaled by the rate ratio.
-        let step = clip_rate / f64::from(host_rate);
-        self.pending.reserve(out_len);
-        for i in 0..out_len {
-            let pos = (src_start + i as f64 * step).min(src_end);
-            let idx = pos.floor() as usize;
-            let next = (idx + 1).min(last);
-            let frac = (pos - idx as f64) as f32;
-            let sample = clip.samples[idx] + (clip.samples[next] - clip.samples[idx]) * frac;
-            self.pending.push(sample * fade(i, out_len, host_rate));
-        }
     }
 
     fn render_tone(&mut self, event: &NoteEvent, host_rate: f32, a4_hz: f32) {
@@ -194,7 +155,8 @@ mod tests {
     }
 
     #[test]
-    fn audition_clip_slice_matches_duration_and_fades_edges() {
+    fn audition_synth_is_isolated_from_loaded_clip() {
+        // A constant clip makes any leaked clip slice easy to distinguish from the tone.
         let clip = make_clip(SR, 48_000);
         let mut player = AuditionPlayer::new();
         player.trigger(note(0.1, 0.6), Some(&clip), SR, 440.0);
@@ -204,14 +166,20 @@ mod tests {
         assert!(player
             .pending
             .iter()
-            .all(|s| s.is_finite() && s.abs() <= 1.0));
+            .all(|s| s.is_finite() && s.abs() <= TONE_GAIN + 1e-6));
+        assert!(player.pending.iter().any(|s| *s < -0.05));
+        assert!(player.pending.iter().any(|s| *s > 0.05));
 
         let first = player.pending[0].abs();
         let last = player.pending.last().unwrap().abs();
         assert!(first < 1e-3, "missing fade-in: {first}");
         assert!(last < 1e-3, "missing fade-out: {last}");
 
-        // A 24 kHz clip on a 48 kHz host is linearly resampled to twice the length.
+        let with_clip = player.pending.clone();
+        player.trigger(note(0.1, 0.6), None, SR, 440.0);
+        assert_eq!(player.pending, with_clip);
+
+        // The clip sample rate does not affect the rendered length.
         let low = make_clip(24_000.0, 24_000);
         player.trigger(note(0.0, 0.5), Some(&low), SR, 440.0);
         assert_near_count(player.pending.len(), 24_000);
@@ -285,10 +253,13 @@ mod tests {
         );
         assert!(player.pending.iter().all(|s| s.is_finite()));
 
-        // Negative start clamps to 0; an end past the clip clamps to its last sample.
+        // Synth duration clamps to the 2 s maximum, even when a clip is loaded.
         let clip = make_clip(SR, 48_000);
         player.trigger(note(-1.0, 1.5), Some(&clip), SR, 440.0);
-        assert_near_count(player.pending.len(), 72_000);
+        assert_near_count(
+            player.pending.len(),
+            (MAX_TONE_SEC * f64::from(SR)) as usize,
+        );
         assert!(player
             .pending
             .iter()

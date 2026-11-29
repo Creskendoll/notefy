@@ -22,6 +22,7 @@ pub struct AudioShared {
     pub dropped_frames: AtomicU32,
     /// Host transport state, written every `process()` call.
     pub host_playing: AtomicBool,
+    is_standalone: AtomicBool,
 }
 
 impl AudioShared {
@@ -31,6 +32,7 @@ impl AudioShared {
             reset_epoch: AtomicU32::new(0),
             dropped_frames: AtomicU32::new(0),
             host_playing: AtomicBool::new(true),
+            is_standalone: AtomicBool::new(false),
         }
     }
 
@@ -65,6 +67,14 @@ impl AudioShared {
 
     pub fn set_host_playing(&self, playing: bool) {
         self.host_playing.store(playing, Ordering::Release);
+    }
+
+    pub fn is_standalone(&self) -> bool {
+        self.is_standalone.load(Ordering::Acquire)
+    }
+
+    pub fn set_standalone(&self, standalone: bool) {
+        self.is_standalone.store(standalone, Ordering::Release);
     }
 }
 
@@ -372,6 +382,24 @@ impl UiPipeline {
             self.history.close_active(end_sec);
         }
         self.loaded_clip = Some(analyzed.clip);
+    }
+
+    /// Replace the board with MIDI-imported notes (UI thread only).
+    pub fn load_midi_events(&mut self, events: Vec<NoteEvent>) {
+        while self.consumer.pop().is_ok() {}
+        self.reset_board();
+        let mut max_end: f64 = 0.0;
+        for ev in events {
+            let end_sec = ev.end_sec;
+            if end_sec.is_finite() {
+                max_end = max_end.max(end_sec.max(0.0));
+            }
+            self.history.begin_event(ev);
+            self.history.close_active(end_sec);
+        }
+        self.loaded_clip = None;
+        self.loading = None;
+        self.playhead_sec = max_end;
     }
 
     /// Move the playhead without erasing notes; the next incoming frame punches in:

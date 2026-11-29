@@ -81,6 +81,9 @@ impl NotefyPlugin {
     /// Analysis step: skips when editor is closed, resets on reopen, and pushes
     /// estimates into the bounded ring without modifying samples.
     fn capture(&mut self, channels: &mut [&mut [f32]], editor_open: bool, host_playing: bool) {
+        if self.shared.is_standalone() {
+            return;
+        }
         if !editor_open {
             self.was_editor_open = false;
             return;
@@ -197,8 +200,10 @@ impl Plugin for NotefyPlugin {
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        _context: &mut impl InitContext<Self>,
+        context: &mut impl InitContext<Self>,
     ) -> bool {
+        self.shared
+            .set_standalone(context.plugin_api() == PluginApi::Standalone);
         self.prepare_detector(buffer_config.sample_rate);
         true
     }
@@ -510,6 +515,40 @@ mod tests {
     }
 
     #[test]
+    fn standalone_skips_live_capture_and_allocates_nothing() {
+        let mut plugin = NotefyPlugin::default();
+        plugin.prepare_detector(48_000.0);
+        plugin.shared.set_standalone(true);
+        let mut consumer = plugin.consumer.take().unwrap();
+        let mut l = vec![0.5f32; 512];
+        let mut r = vec![0.5f32; 512];
+
+        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true, true));
+
+        assert_eq!(plugin.detector.samples_processed(), 0);
+        assert!(consumer.pop().is_err(), "standalone must not emit frames");
+    }
+
+    #[test]
+    fn standalone_still_mixes_audition_alloc_free() {
+        let mut plugin = NotefyPlugin::default();
+        plugin.shared.set_standalone(true);
+        let mut tx = plugin.take_audition_tx().unwrap();
+        let audition = [0.1f32, -0.2, 0.3, -0.4];
+        for sample in audition {
+            tx.push(sample).unwrap();
+        }
+        let mut l = vec![0.0f32; audition.len()];
+        let mut r = vec![0.0f32; audition.len()];
+
+        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true, false));
+
+        assert_eq!(l, audition);
+        assert_eq!(r, audition);
+        assert_eq!(plugin.detector.samples_processed(), 0);
+    }
+
+    #[test]
     fn paused_sync_process_allocates_nothing() {
         let mut plugin = NotefyPlugin {
             params: Arc::new(NotefyParams::default().with_sync_transport(true)),
@@ -603,17 +642,16 @@ mod tests {
         );
         assert_eq!(l, r, "audition must be mixed into every channel");
 
-        // Loaded clip: the note's slice of the clip reaches the output.
+        // Loaded clip: the note still plays as an isolated synthesized tone.
         let clip = LoadedClip {
             name: "clip.wav".to_owned(),
             sample_rate: 48_000.0,
             samples: vec![1.0; 48_000],
         };
         let (l, r) = render(event, Some(clip));
-        assert!(
-            l.iter().any(|s| s.abs() > 0.5),
-            "no clip audition audio in output"
-        );
+        assert!(l.iter().any(|s| *s < -0.05));
+        assert!(l.iter().any(|s| *s > 0.05));
+        assert!(l.iter().all(|s| s.abs() <= 0.2 + 1e-6));
         assert_eq!(l, r, "audition must be mixed into every channel");
     }
 

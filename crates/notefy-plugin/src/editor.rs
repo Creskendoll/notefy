@@ -7,9 +7,7 @@ use crate::instruments::InstrumentStore;
 use crate::params::{AccidentalStyleParam, NotefyParams};
 use crate::pipeline::{AudioShared, UiPipeline};
 use crate::settings;
-use nih_plug::prelude::Editor;
-#[cfg(target_os = "windows")]
-use nih_plug::prelude::{GuiContext, ParentWindowHandle};
+use nih_plug::prelude::{Editor, GuiContext, ParentWindowHandle, PluginApi};
 use nih_plug_egui::egui::{self, Vec2};
 use nih_plug_egui::{create_egui_editor, resizable_window::ResizableWindow};
 use notefy_dsp::tab::InstrumentAction;
@@ -32,6 +30,7 @@ type DropQueue = Arc<Mutex<Vec<PathBuf>>>;
 #[derive(Clone, Copy)]
 enum DialogKind {
     OpenAudio,
+    OpenMidi,
     ExportMidi,
 }
 
@@ -66,6 +65,9 @@ fn pick(kind: DialogKind) -> Option<PathBuf> {
     match kind {
         DialogKind::OpenAudio => rfd::FileDialog::new()
             .add_filter("Audio", AUDIO_EXTENSIONS)
+            .pick_file(),
+        DialogKind::OpenMidi => rfd::FileDialog::new()
+            .add_filter("MIDI", &["mid", "midi"])
             .pick_file(),
         DialogKind::ExportMidi => rfd::FileDialog::new()
             .add_filter("MIDI", &["mid"])
@@ -104,7 +106,52 @@ fn apply_instrument_action(
     }
 }
 
-/// Decode + analyze `source` in the background, replacing (and cancelling) any previous job.
+fn is_midi_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mid") || ext.eq_ignore_ascii_case("midi"))
+}
+
+fn load_midi_bytes(
+    state: &EditorUserState,
+    pipeline: &mut UiPipeline,
+    name: String,
+    bytes: Arc<[u8]>,
+    config: TrackerConfig,
+    noise_gate_db: f32,
+    ctx: &egui::Context,
+) {
+    start_clip_job(
+        state,
+        pipeline,
+        name,
+        ClipSource::MidiBytes(bytes),
+        config,
+        noise_gate_db,
+        ctx,
+    );
+}
+
+fn load_midi_path(
+    state: &EditorUserState,
+    pipeline: &mut UiPipeline,
+    path: &Path,
+    config: TrackerConfig,
+    noise_gate_db: f32,
+    ctx: &egui::Context,
+) {
+    start_clip_job(
+        state,
+        pipeline,
+        clip_name(path),
+        ClipSource::MidiPath(path.to_owned()),
+        config,
+        noise_gate_db,
+        ctx,
+    );
+}
+
+/// Decode/analyze audio or parse MIDI in the background, replacing any previous job.
 fn start_clip_job(
     state: &EditorUserState,
     pipeline: &mut UiPipeline,
@@ -144,6 +191,11 @@ fn drain_clip_job(job: &ClipAnalysisJob, pipeline: &mut UiPipeline) -> bool {
             Ok(ClipJobUpdate::Finished(analyzed)) => {
                 latest = None;
                 pipeline.finish_clip_load(analyzed);
+                break false;
+            }
+            Ok(ClipJobUpdate::MidiFinished(events)) => {
+                latest = None;
+                pipeline.load_midi_events(events);
                 break false;
             }
             Ok(ClipJobUpdate::Failed(err)) => {
@@ -199,6 +251,7 @@ pub fn create(
 ) -> Option<Box<dyn Editor>> {
     let egui_state = params.editor_state.clone();
     let drops: DropQueue = Arc::default();
+    let editor_shared = shared.clone();
     let mut pipeline = UiPipeline::new(consumer, &shared);
     pipeline.set_audition_tx(audition_tx);
     let instruments = InstrumentStore::load(
@@ -232,6 +285,8 @@ pub fn create(
                     settings::sync_pipeline(&state.params, &mut pipeline);
                     pipeline.pump(&state.shared);
                     poll_clip_job(state, &mut pipeline, ctx);
+                    let standalone = state.shared.is_standalone();
+                    state.ui.set_standalone(standalone);
 
                     // Reserve bottom strip before NotefyUi consumes remaining height.
                     let panel = egui::TopBottomPanel::bottom("notefy_settings");
@@ -245,7 +300,7 @@ pub fn create(
                         panel.resizable(false)
                     };
                     panel.show_inside(ui, |ui| {
-                        settings::show(ui, &state.params, setter);
+                        settings::show(ui, &state.params, setter, standalone);
                     });
 
                     let actions = {
@@ -288,7 +343,7 @@ pub fn create(
                         settings::sync_pipeline(&state.params, &mut pipeline);
                     }
 
-                    if actions.toggle_follow_host {
+                    if !standalone && actions.toggle_follow_host {
                         let next = !state.params.sync_transport.value();
                         setter.begin_set_parameter(&state.params.sync_transport);
                         setter.set_parameter(&state.params.sync_transport, next);
@@ -356,6 +411,14 @@ pub fn create(
                                 noise_gate_db,
                                 ctx,
                             ),
+                            DialogKind::OpenMidi => load_midi_path(
+                                state,
+                                &mut pipeline,
+                                &path,
+                                config,
+                                noise_gate_db,
+                                ctx,
+                            ),
                             DialogKind::ExportMidi => {
                                 let events = pipeline.snapshot().events.to_vec();
                                 if let Err(err) =
@@ -369,45 +432,83 @@ pub fn create(
 
                     // Multiple dropped files: the last one wins.
                     if let Some(path) = state.drops.lock().drain(..).next_back() {
-                        start_clip_job(
-                            state,
-                            &mut pipeline,
-                            clip_name(&path),
-                            ClipSource::Path(path),
-                            config,
-                            noise_gate_db,
-                            ctx,
-                        );
-                    }
-
-                    if let Some(dropped) = actions.dropped_audio {
-                        match (dropped.path, dropped.bytes) {
-                            (Some(path), _) => start_clip_job(
+                        if is_midi_path(&path) {
+                            load_midi_path(state, &mut pipeline, &path, config, noise_gate_db, ctx);
+                        } else {
+                            start_clip_job(
                                 state,
                                 &mut pipeline,
-                                dropped.name,
+                                clip_name(&path),
                                 ClipSource::Path(path),
                                 config,
                                 noise_gate_db,
                                 ctx,
-                            ),
-                            (None, Some(bytes)) => start_clip_job(
-                                state,
-                                &mut pipeline,
-                                dropped.name,
-                                ClipSource::Bytes(bytes),
-                                config,
-                                noise_gate_db,
-                                ctx,
-                            ),
-                            (None, None) => {
-                                nih_plug::nih_log!("Notefy: dropped audio has no data")
+                            );
+                        }
+                    }
+
+                    if let Some(dropped) = actions.dropped_audio {
+                        let name_path = PathBuf::from(&dropped.name);
+                        let is_midi = dropped
+                            .path
+                            .as_deref()
+                            .map_or_else(|| is_midi_path(&name_path), is_midi_path);
+                        if is_midi {
+                            match (dropped.path, dropped.bytes) {
+                                (Some(path), _) => load_midi_path(
+                                    state,
+                                    &mut pipeline,
+                                    &path,
+                                    config,
+                                    noise_gate_db,
+                                    ctx,
+                                ),
+                                (None, Some(bytes)) => load_midi_bytes(
+                                    state,
+                                    &mut pipeline,
+                                    dropped.name,
+                                    bytes,
+                                    config,
+                                    noise_gate_db,
+                                    ctx,
+                                ),
+                                (None, None) => {
+                                    nih_plug::nih_log!("Notefy: dropped MIDI has no data")
+                                }
+                            }
+                        } else {
+                            match (dropped.path, dropped.bytes) {
+                                (Some(path), _) => start_clip_job(
+                                    state,
+                                    &mut pipeline,
+                                    dropped.name,
+                                    ClipSource::Path(path),
+                                    config,
+                                    noise_gate_db,
+                                    ctx,
+                                ),
+                                (None, Some(bytes)) => start_clip_job(
+                                    state,
+                                    &mut pipeline,
+                                    dropped.name,
+                                    ClipSource::Bytes(bytes),
+                                    config,
+                                    noise_gate_db,
+                                    ctx,
+                                ),
+                                (None, None) => {
+                                    nih_plug::nih_log!("Notefy: dropped audio has no data")
+                                }
                             }
                         }
                     }
 
                     if actions.open_audio {
                         start_dialog(&state.dialogs, DialogKind::OpenAudio, ctx);
+                    }
+
+                    if actions.open_midi {
+                        start_dialog(&state.dialogs, DialogKind::OpenMidi, ctx);
                     }
 
                     if actions.export_midi {
@@ -432,32 +533,43 @@ pub fn create(
     )?;
 
     #[cfg(target_os = "windows")]
-    let editor: Box<dyn Editor> = Box::new(WithFileDrops { inner, drops });
+    let editor: Box<dyn Editor> = Box::new(EditorWithStandalone {
+        inner,
+        drops,
+        shared: editor_shared,
+    });
     #[cfg(not(target_os = "windows"))]
-    let editor: Box<dyn Editor> = inner;
+    let editor: Box<dyn Editor> = Box::new(EditorWithStandalone {
+        inner,
+        shared: editor_shared,
+    });
     Some(editor)
 }
 
 /// egui-baseview never forwards baseview's OLE drop events, so the baseview child
 /// window is subclassed to accept legacy `WM_DROPFILES` drops instead.
-#[cfg(target_os = "windows")]
-struct WithFileDrops {
+struct EditorWithStandalone {
     inner: Box<dyn Editor>,
+    #[cfg(target_os = "windows")]
     drops: DropQueue,
+    shared: Arc<AudioShared>,
 }
 
-#[cfg(target_os = "windows")]
-impl Editor for WithFileDrops {
+impl Editor for EditorWithStandalone {
     fn spawn(
         &self,
         parent: ParentWindowHandle,
         context: Arc<dyn GuiContext>,
     ) -> Box<dyn std::any::Any + Send> {
+        self.shared
+            .set_standalone(context.plugin_api() == PluginApi::Standalone);
+        #[cfg(target_os = "windows")]
         let hwnd = match &parent {
             ParentWindowHandle::Win32Hwnd(hwnd) => Some(*hwnd),
             _ => None,
         };
         let handle = self.inner.spawn(parent, context);
+        #[cfg(target_os = "windows")]
         // The baseview window is created synchronously by `spawn`.
         if let Some(hwnd) = hwnd {
             unsafe { win_drop::install(hwnd, self.drops.clone()) };
@@ -726,6 +838,16 @@ mod tests {
         assert_eq!(tab_variant_idx_to_param(3), 3);
         assert_eq!(tab_variant_idx_to_param(99), 3);
         assert_eq!(tab_variant_idx_to_param(usize::MAX), 3);
+    }
+
+    #[test]
+    fn midi_path_detection_accepts_mid_extensions_case_insensitively() {
+        assert!(is_midi_path(Path::new("song.mid")));
+        assert!(is_midi_path(Path::new("song.midi")));
+        assert!(is_midi_path(Path::new("song.MID")));
+        assert!(is_midi_path(Path::new("song.MiDi")));
+        assert!(!is_midi_path(Path::new("song.wav")));
+        assert!(!is_midi_path(Path::new("song")));
     }
 
     #[test]

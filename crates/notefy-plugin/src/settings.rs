@@ -85,8 +85,14 @@ pub fn sync_pipeline(params: &NotefyParams, pipeline: &mut UiPipeline) {
 }
 
 /// Collapsible Settings drawer rendered inside the editor window.
-pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter) {
+pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter, standalone: bool) {
     let follow_host = params.sync_transport.value();
+    ui.ctx().data_mut(|d| {
+        let mut probe = d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
+        probe.silence_rect = egui::Rect::NOTHING;
+        probe.silence_enabled = false;
+        d.insert_temp(probe_id(), probe);
+    });
     let collapsing = egui::CollapsingHeader::new("Settings")
         .default_open(false)
         .show(ui, |ui| {
@@ -114,27 +120,37 @@ pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter) {
                             ui.add(ParamSlider::for_param(&params.min_note_ms, setter));
                             ui.end_row();
 
-                            ui.add_enabled_ui(!follow_host, |ui| {
-                                ui.label("Silence Auto-Stop")
-                                    .on_hover_text(
-                                        "Seconds of silence before free-play recording stops",
-                                    )
-                                    .on_disabled_hover_text("Disabled while Follow Host is active");
-                            });
-                            ui.add_enabled_ui(!follow_host, |ui| {
-                                let resp = ui
-                                    .add(ParamSlider::for_param(&params.silence_stop_sec, setter))
-                                    .on_disabled_hover_text("Disabled while Follow Host is active");
-                                ui.ctx().data_mut(|d| {
-                                    let mut p =
-                                        d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
-                                    p.silence_rect = resp.rect;
-                                    p.silence_enabled = resp.enabled();
-                                    d.insert_temp(probe_id(), p);
+                            if !standalone {
+                                ui.add_enabled_ui(!follow_host, |ui| {
+                                    ui.label("Silence Auto-Stop")
+                                        .on_hover_text(
+                                            "Seconds of silence before free-play recording stops",
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Disabled while Follow Host is active",
+                                        );
                                 });
-                                let _ = resp;
-                            });
-                            ui.end_row();
+                                ui.add_enabled_ui(!follow_host, |ui| {
+                                    let resp = ui
+                                        .add(ParamSlider::for_param(
+                                            &params.silence_stop_sec,
+                                            setter,
+                                        ))
+                                        .on_disabled_hover_text(
+                                            "Disabled while Follow Host is active",
+                                        );
+                                    ui.ctx().data_mut(|d| {
+                                        let mut p = d
+                                            .get_temp::<SettingsProbe>(probe_id())
+                                            .unwrap_or_default();
+                                        p.silence_rect = resp.rect;
+                                        p.silence_enabled = resp.enabled();
+                                        d.insert_temp(probe_id(), p);
+                                    });
+                                    let _ = resp;
+                                });
+                                ui.end_row();
+                            }
 
                             ui.label("Accidentals").on_hover_text(ACCIDENTALS_TOOLTIP);
                             ui.add(ParamSlider::for_param(&params.accidental_style, setter))
@@ -270,6 +286,18 @@ mod tests {
         events: Vec<egui::Event>,
         time: f64,
     ) -> egui::FullOutput {
+        run_settings_mode(ctx, params, setter, rect, events, time, false)
+    }
+
+    fn run_settings_mode(
+        ctx: &egui::Context,
+        params: &NotefyParams,
+        setter: &ParamSetter,
+        rect: egui::Rect,
+        events: Vec<egui::Event>,
+        time: f64,
+        standalone: bool,
+    ) -> egui::FullOutput {
         let raw = egui::RawInput {
             screen_rect: Some(rect),
             time: Some(time),
@@ -278,7 +306,7 @@ mod tests {
         };
         ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show(ui, params, setter);
+                show(ui, params, setter, standalone);
             });
         })
     }
@@ -393,6 +421,51 @@ mod tests {
         );
         // Param stays for host automation / top-bar button.
         assert!(!params.show_tab.value());
+    }
+
+    #[test]
+    fn standalone_hides_silence_auto_stop_in_settings() {
+        let ctx = egui::Context::default();
+        let params = NotefyParams::default();
+        let mock = CountingContext {
+            sets: Arc::new(AtomicUsize::new(0)),
+        };
+        let setter = ParamSetter::new(&mock);
+        let rect = screen_rect(520.0);
+        let mut time = 0.0;
+        open_drawer(&ctx, &params, &setter, rect, &mut time);
+        let out = run_settings_mode(&ctx, &params, &setter, rect, vec![], time, true);
+        let texts = all_shape_texts(&out);
+        for label in [
+            "Max Voices",
+            "Noise Gate",
+            "Min Confidence",
+            "Min Note Duration",
+            "Accidentals",
+            "Show Confidence Meter",
+            "A4 Reference",
+        ] {
+            assert!(texts.iter().any(|text| text == label), "{label} missing");
+        }
+        assert!(!texts.iter().any(|text| text == "Silence Auto-Stop"));
+        assert_eq!(current_probe(&ctx).silence_rect, egui::Rect::NOTHING);
+    }
+
+    #[test]
+    fn daw_mode_keeps_silence_auto_stop_in_settings() {
+        let ctx = egui::Context::default();
+        let params = NotefyParams::default();
+        let mock = CountingContext {
+            sets: Arc::new(AtomicUsize::new(0)),
+        };
+        let setter = ParamSetter::new(&mock);
+        let rect = screen_rect(520.0);
+        let mut time = 0.0;
+        open_drawer(&ctx, &params, &setter, rect, &mut time);
+        let out = run_settings_mode(&ctx, &params, &setter, rect, vec![], time, false);
+        let texts = all_shape_texts(&out);
+        assert!(texts.iter().any(|text| text == "Silence Auto-Stop"));
+        assert!(current_probe(&ctx).silence_rect.width() > 0.0);
     }
 
     #[test]
@@ -528,7 +601,7 @@ mod tests {
                 } else {
                     egui::TopBottomPanel::bottom("notefy_settings").resizable(false)
                 };
-                let inner = panel.show(ctx, |ui| show(ui, &params, &setter));
+                let inner = panel.show(ctx, |ui| show(ui, &params, &setter, false));
                 height = inner.response.rect.height();
             });
         }
