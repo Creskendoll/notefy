@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Notefy logo — Piano-Roll Eighth Note">
+  <defs>
+    <!-- Base tile surface -->
+    <linearGradient id="bg" x1="16" y1="16" x2="496" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#202530"/>
+      <stop offset="55%" stop-color="#15181F"/>
+      <stop offset="100%" stop-color="#0E1014"/>
+    </linearGradient>
+
+    <!-- Subtle top-left rim highlight -->
+    <linearGradient id="rim" x1="16" y1="16" x2="496" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#454E5E" stop-opacity="0.85"/>
+      <stop offset="45%" stop-color="#2A2F3A" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#1B1F27" stop-opacity="0.9"/>
+    </linearGradient>
+
+    <!-- Ambient glow behind active note -->
+    <radialGradient id="amberGlow" cx="62%" cy="42%" r="48%">
+      <stop offset="0%" stop-color="#FFB74D" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFB74D" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cyanGlow" cx="66%" cy="78%" r="36%">
+      <stop offset="0%" stop-color="#4FC3F7" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#4FC3F7" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Block & note fills -->
+    <linearGradient id="greenGrad" x1="72" y1="72" x2="272" y2="164" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#69DF89"/>
+      <stop offset="100%" stop-color="#38B85C"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="156" y1="48" x2="468" y2="302" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFD080"/>
+      <stop offset="55%" stop-color="#FFB74D"/>
+      <stop offset="100%" stop-color="#F09422"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="240" y1="348" x2="440" y2="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#76D6FF"/>
+      <stop offset="100%" stop-color="#2CA9E3"/>
+    </linearGradient>
+
+    <!-- Soft drop shadow for floating piano-roll blocks -->
+    <filter id="blockShadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#05070A" flood-opacity="0.5"/>
+    </filter>
+
+    <!-- Tile clip path so corner note flag hugs the rounded square cleanly -->
+    <clipPath id="tileClip">
+      <rect x="16" y="16" width="480" height="480" rx="112"/>
+    </clipPath>
+  </defs>
+
+  <!-- Clipped icon interior -->
+  <g clip-path="url(#tileClip)">
+    <!-- Dark studio background -->
+    <rect x="16" y="16" width="480" height="480" fill="url(#bg)"/>
+
+    <!-- Subtle piano-roll lanes aligned to the 3 note rows -->
+    <g opacity="0.55">
+      <rect x="16" y="72" width="480" height="92" fill="#0F1115"/>
+      <rect x="16" y="210" width="480" height="92" fill="#0F1115"/>
+      <rect x="16" y="348" width="480" height="92" fill="#0F1115"/>
+      <g stroke="#262A31" stroke-width="2">
+        <line x1="16" y1="72" x2="496" y2="72"/>
+        <line x1="16" y1="164" x2="496" y2="164"/>
+        <line x1="16" y1="210" x2="496" y2="210"/>
+        <line x1="16" y1="302" x2="496" y2="302"/>
+        <line x1="16" y1="348" x2="496" y2="348"/>
+        <line x1="16" y1="440" x2="496" y2="440"/>
+      </g>
+    </g>
+
+    <!-- Ambient color glows -->
+    <rect x="16" y="16" width="480" height="480" fill="url(#amberGlow)"/>
+    <rect x="16" y="16" width="480" height="480" fill="url(#cyanGlow)"/>
+
+    <!-- Top-left note block (Green) -->
+    <g filter="url(#blockShadow)">
+      <rect x="72" y="72" width="200" height="92" rx="24" fill="url(#greenGrad)"/>
+      <rect x="73.5" y="73.5" width="197" height="89" rx="22.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="3"/>
+    </g>
+
+    <!-- Center active note block + eighth-note stem & corner-hugging flag (Amber) -->
+    <g filter="url(#blockShadow)">
+      <!-- Unified silhouette: middle block (x=156..356, y=210..302) + flush stem (x=300..356) + top-right corner flag -->
+      <path d="M180 210 H300 V50 C300 28 318 16 344 16 H496 V178 C464 166 436 144 422 114 C409 88 386 78 356 84 V278 C356 291.255 345.255 302 332 302 H180 C166.745 302 156 291.255 156 278 V234 C156 220.745 166.745 210 180 210 Z" fill="url(#amberGrad)"/>
+      <!-- Crisp inner sheen along left/top edges of the unified note -->
+      <path d="M180 211.5 H301.5 V50 C301.5 29 318.8 17.5 344 17.5 H494.5 V175.8 C463.8 164 437.1 142.8 423.4 113.4 C410.1 86.8 386.4 76.4 354.5 82.8 V278 C354.5 290.4 344.4 300.5 332 300.5 H180 C167.6 300.5 157.5 290.4 157.5 278 V234 C157.5 221.6 167.6 211.5 180 211.5 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="3"/>
+    </g>
+
+    <!-- Bottom-right note block (Cyan) -->
+    <g filter="url(#blockShadow)">
+      <rect x="240" y="348" width="200" height="92" rx="24" fill="url(#cyanGrad)"/>
+      <rect x="241.5" y="349.5" width="197" height="89" rx="22.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="3"/>
+    </g>
+  </g>
+
+  <!-- Crisp outer border on top -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="none" stroke="url(#rim)" stroke-width="4"/>
+</svg>
