@@ -680,29 +680,43 @@ mod win_drop {
     /// Called once the baseview window exists; accepts file drops via the legacy
     /// `WM_DROPFILES` path and forwards other messages to baseview's window proc.
     pub(super) unsafe fn install(parent: Hwnd, drops: DropQueue) {
+        let parent_is_baseview = class_name(parent).starts_with("Baseview-");
         let child = find_baseview_child(parent);
         if child.is_null() {
-            nih_plug::nih_log!("Notefy: baseview child window not found; file drops disabled");
-            return;
-        }
-        // Subclassing the same HWND twice would lose baseview's window proc.
-        if subclasses().lock().contains_key(&(child as isize)) {
+            if parent_is_baseview {
+                unsafe {
+                    RevokeDragDrop(parent);
+                    DragAcceptFiles(parent, 1);
+                    subclass(parent, drops);
+                }
+            } else {
+                nih_plug::nih_log!("Notefy: baseview child window not found; file drops disabled");
+            }
             return;
         }
         // baseview's OLE drop target swallows Explorer drops and egui-baseview
         // never reads its events; drop it so the shell uses WM_DROPFILES. The
         // standalone's own baseview window sits in the same hit-test chain.
         unsafe { RevokeDragDrop(child) };
-        if class_name(parent).starts_with("Baseview-") {
+        if parent_is_baseview {
             unsafe { RevokeDragDrop(parent) };
+            unsafe { DragAcceptFiles(parent, 1) };
+            unsafe { subclass(parent, drops.clone()) };
         }
         unsafe { DragAcceptFiles(child, 1) };
+        unsafe { subclass(child, drops) };
+    }
+
+    unsafe fn subclass(hwnd: Hwnd, drops: DropQueue) {
+        if subclasses().lock().contains_key(&(hwnd as isize)) {
+            return;
+        }
         let old = unsafe {
-            SetWindowLongPtrW(child, GWLP_WNDPROC, wnd_proc as *const () as usize as isize)
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as *const () as usize as isize)
         };
         if old != 0 {
             subclasses().lock().insert(
-                child as isize,
+                hwnd as isize,
                 Subclass {
                     old_proc: unsafe { std::mem::transmute::<isize, WndProc>(old) },
                     drops,

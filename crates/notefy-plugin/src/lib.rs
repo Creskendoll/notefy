@@ -783,6 +783,20 @@ mod tests {
     }
 
     #[test]
+    fn large_buffer_process_is_allocation_free() {
+        let mut plugin = NotefyPlugin::default();
+        plugin.prepare_detector(48_000.0);
+        let mut l = vec![0.0f32; 4096];
+        let mut r = vec![0.0f32; 4096];
+
+        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true, true));
+
+        assert_eq!(plugin.detector.samples_processed(), 4096);
+        assert!(l.iter().all(|sample| *sample == 0.0));
+        assert!(r.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
     fn initialize_preserves_noise_gate_param() {
         use crate::params::AccidentalStyleParam;
 
