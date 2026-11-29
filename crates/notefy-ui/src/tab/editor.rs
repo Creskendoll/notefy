@@ -145,17 +145,19 @@ fn draw_actions(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mut Ui
                     NamePrompt::SaveAs(format!("{} Custom", entry.profile.name));
                 state.instrument_editor.error = None;
             }
-            let reset = ui.add_visible(dirty, egui::Button::new("Reset"));
+            let reset = ui.add_visible(dirty, destructive_button("Reset"));
             let reset = with_hand_cursor(ui, reset);
             if reset.clicked() {
                 select_entry(&entry, state, actions);
             }
         }
         Some(entry) => {
-            let save = ui.add(primary_button("Save"));
+            let save = ui.add_enabled(dirty, primary_button("Save"));
             let save = with_hand_cursor(ui, save);
             if save.clicked() {
-                actions.instrument_action = Some(update_custom_action(&entry, &profile));
+                if let Some(action) = save_custom_action(&entry, &profile, dirty) {
+                    actions.instrument_action = Some(action);
+                }
             }
             let save_as = ui.add(primary_button("Save As..."));
             let save_as = with_hand_cursor(ui, save_as);
@@ -352,6 +354,14 @@ fn validate_name(
         return Err(InstrumentError::DuplicateName(name.to_owned()));
     }
     Ok(())
+}
+
+pub(super) fn save_custom_action(
+    entry: &InstrumentEntry,
+    profile: &InstrumentProfile,
+    dirty: bool,
+) -> Option<InstrumentAction> {
+    dirty.then(|| update_custom_action(entry, profile))
 }
 
 pub(super) fn update_custom_action(
