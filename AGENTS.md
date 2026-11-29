@@ -9,7 +9,7 @@ Notefy is a real-time monophonic (MPM) and polyphonic (multi-F0, up to 8 voices)
   - `crates/notefy-dsp`: pure Rust (`std` + `realfft` only) — NO `nih_plug`, NO `egui`, NO `baseview`.
   - `crates/notefy-ui`: `egui 0.31` + `notefy-dsp` (`eframe 0.31` dev-dep for preview only) — NO `nih_plug`.
   - `crates/notefy-plugin`: `nih_plug` + `nih_plug_egui` (pinned git rev, never crates.io) + `notefy-dsp` + `notefy-ui`.
-- **Platform split:** Development and automated checks run on Windows; FL Studio acceptance tests run on this Windows machine. Linux is kept for CI/other hosts only and is not a dev priority. macOS is not currently supported. Label manual checks `[AGENT]` or `[USER]` accordingly, and never promise cross-compilation between OSes.
+- **Platform split:** Development and automated checks run on Windows; FL Studio acceptance tests run on this Windows machine. Linux is kept for CI/other hosts only and is not a dev priority. macOS Apple Silicon (`aarch64-apple-darwin`) CI/release builds are supported — built on `main` and the release workflows (`macos-14` runners, unsigned/ad-hoc only) — while primary development and FL Studio testing remain on Windows. Label manual checks `[AGENT]` or `[USER]` accordingly, and never promise cross-compilation between OSes.
 
 ## 2. Verification & Definition of Done
 
