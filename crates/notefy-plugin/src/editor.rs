@@ -561,8 +561,8 @@ impl Editor for EditorWithStandalone {
         parent: ParentWindowHandle,
         context: Arc<dyn GuiContext>,
     ) -> Box<dyn std::any::Any + Send> {
-        self.shared
-            .set_standalone(context.plugin_api() == PluginApi::Standalone);
+        let is_standalone = context.plugin_api() == PluginApi::Standalone;
+        self.shared.set_standalone(is_standalone);
         #[cfg(target_os = "windows")]
         let hwnd = match &parent {
             ParentWindowHandle::Win32Hwnd(hwnd) => Some(*hwnd),
@@ -573,6 +573,12 @@ impl Editor for EditorWithStandalone {
         // The baseview window is created synchronously by `spawn`.
         if let Some(hwnd) = hwnd {
             unsafe { win_drop::install(hwnd, self.drops.clone()) };
+            // DAW hosts own the parent window, so only the standalone (which creates its
+            // own top-level window) takes the launcher icon. baseview registers its class
+            // with a NULL hIcon, so the exe icon alone never reaches the title bar/taskbar.
+            if is_standalone {
+                unsafe { win_icon::install(hwnd) };
+            }
         }
         handle
     }
@@ -763,6 +769,80 @@ mod win_drop {
     }
 }
 
+/// Direct Win32 FFI for the standalone window icon; no extra crate needed.
+#[cfg(target_os = "windows")]
+mod win_icon {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    type Hwnd = *mut c_void;
+    type HIcon = *mut c_void;
+
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleFileNameW(module: *mut c_void, buf: *mut u16, size: u32) -> u32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ExtractIconExW(
+            file: *const u16,
+            index: i32,
+            big: *mut HIcon,
+            small: *mut HIcon,
+            count: u32,
+        ) -> u32;
+    }
+
+    /// Best big/small icons from the running exe (standalone only, so the exe is ours).
+    /// `ExtractIconExW` returns 16px for `small` and 32px for `big` from the PNG ICO;
+    /// `LoadIconW`/`LoadImageW` cannot select sizes for PNG icons. Handles are
+    /// intentionally never passed to `DestroyIcon`: the window keeps them for the
+    /// process lifetime.
+    pub(super) fn load() -> (HIcon, HIcon) {
+        // Zero-initialized, so the path stays NUL-terminated when it fits.
+        let mut path = [0u16; 1024];
+        let len = unsafe { GetModuleFileNameW(ptr::null_mut(), path.as_mut_ptr(), 1024) };
+        if len == 0 || len >= 1024 {
+            return (ptr::null_mut(), ptr::null_mut());
+        }
+        let mut big: HIcon = ptr::null_mut();
+        let mut small: HIcon = ptr::null_mut();
+        let got = unsafe { ExtractIconExW(path.as_ptr(), 0, &mut big, &mut small, 1) };
+        if got == 0 {
+            (ptr::null_mut(), ptr::null_mut())
+        } else {
+            (small, big)
+        }
+    }
+
+    /// Points the top-level window at the embedded exe icon. Called once from `spawn()`
+    /// after the baseview window exists; failures only keep the default icon.
+    pub(super) unsafe fn install(hwnd: Hwnd) {
+        if hwnd.is_null() {
+            return;
+        }
+        let (small, big) = load();
+        if small.is_null() || big.is_null() {
+            nih_plug::nih_log!("Notefy: could not extract app icon; launcher icon disabled");
+            return;
+        }
+        unsafe {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, big as isize);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,6 +878,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(weak.strong_count(), 0, "worker did not finish");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn embedded_icon_has_small_and_big() {
+        // Proves the resource reached this binary and sized extraction (16/32) works.
+        let (small, big) = win_icon::load();
+        assert!(
+            !small.is_null() && !big.is_null(),
+            "embedded exe icon missing from test binary"
+        );
     }
 
     #[test]
