@@ -416,6 +416,16 @@ fn host_playing_defaults_true_and_roundtrips() {
 }
 
 #[test]
+fn standalone_defaults_false_and_roundtrips() {
+    let shared = AudioShared::new(SR);
+    assert!(!shared.is_standalone());
+    shared.set_standalone(true);
+    assert!(shared.is_standalone());
+    shared.set_standalone(false);
+    assert!(!shared.is_standalone());
+}
+
+#[test]
 fn stall_closes_active_note_after_250ms() {
     let (mut prod, shared, mut pipe) = make_pipeline();
     let t0 = Instant::now();
@@ -610,6 +620,44 @@ fn load_analyzed_clip_clears_previous_notes() {
     });
     assert!(pipe.loaded_clip().is_none());
     assert!(pipe.snapshot().events.is_empty());
+}
+
+#[test]
+fn load_midi_events_replaces_board_and_clears_clip() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.load_analyzed_clip(analyzed_a4_clip());
+    assert!(pipe.loaded_clip().is_some());
+    push_note(&mut prod, 57, 21, 20);
+
+    let ev = |id, midi, start_sec, end_sec| NoteEvent {
+        id,
+        midi,
+        start_sec,
+        end_sec,
+        avg_cents: 0.0,
+        confidence: 1.0,
+        is_active: false,
+    };
+    pipe.load_midi_events(vec![ev(1, 60, 0.0, 0.5), ev(2, 64, 1.0, 2.5)]);
+
+    assert!(pipe.loaded_clip().is_none());
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 2);
+    assert_eq!(snap.events[0].midi, 60);
+    assert_eq!(snap.events[1].midi, 64);
+    assert!(snap.events.iter().all(|event| !event.is_active));
+    assert_eq!(snap.now_sec, 2.5);
+
+    pipe.pump_at(&shared, Instant::now());
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 2);
+    assert_eq!(snap.now_sec, 2.5);
+
+    pipe.load_midi_events(Vec::new());
+    let snap = pipe.snapshot();
+    assert!(snap.events.is_empty());
+    assert_eq!(snap.now_sec, 0.0);
+    assert!(pipe.loaded_clip().is_none());
 }
 
 #[test]

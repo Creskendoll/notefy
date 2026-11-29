@@ -140,6 +140,8 @@ const PROGRESS_EMIT_CHUNKS: usize = 16;
 pub enum ClipSource {
     Path(PathBuf),
     Bytes(Arc<[u8]>),
+    MidiPath(PathBuf),
+    MidiBytes(Arc<[u8]>),
 }
 
 /// Incremental status sent from the background analyzer thread to the UI thread.
@@ -157,6 +159,8 @@ pub enum ClipJobUpdate {
     },
     /// Analysis completed; all notes closed (`tracker.finish`).
     Finished(AnalyzedClip),
+    /// MIDI parsing completed on the worker thread.
+    MidiFinished(Vec<NoteEvent>),
     /// Decoding failed with a human-readable error.
     Failed(String),
 }
@@ -233,6 +237,40 @@ fn run_job(
     }
 
     let clip = match source {
+        ClipSource::MidiPath(path) => {
+            // Parsing is not interruptible mid-file; cancellation drops its result.
+            let events = std::fs::read(path)
+                .map_err(|err| err.to_string())
+                .and_then(|bytes| notefy_dsp::midi::midi_bytes_to_events(&bytes));
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            match events {
+                Ok(events) => {
+                    send(ClipJobUpdate::MidiFinished(events));
+                }
+                Err(err) => {
+                    send(ClipJobUpdate::Failed(err));
+                }
+            }
+            return;
+        }
+        ClipSource::MidiBytes(bytes) => {
+            // Parsing is not interruptible mid-file; cancellation drops its result.
+            let events = notefy_dsp::midi::midi_bytes_to_events(&bytes);
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            match events {
+                Ok(events) => {
+                    send(ClipJobUpdate::MidiFinished(events));
+                }
+                Err(err) => {
+                    send(ClipJobUpdate::Failed(err));
+                }
+            }
+            return;
+        }
         ClipSource::Path(path) => decode_audio(name, Some(&path), None),
         ClipSource::Bytes(bytes) => decode_audio(name, None, Some(&bytes)),
     };
@@ -496,7 +534,9 @@ mod tests {
                 Ok(update) => {
                     let last = matches!(
                         update,
-                        ClipJobUpdate::Finished(_) | ClipJobUpdate::Failed(_)
+                        ClipJobUpdate::Finished(_)
+                            | ClipJobUpdate::MidiFinished(_)
+                            | ClipJobUpdate::Failed(_)
                     );
                     updates.push(update);
                     if last {
@@ -519,6 +559,35 @@ mod tests {
         assert_eq!(analyzed.events.len(), 1, "{:?}", analyzed.events);
         assert_eq!(analyzed.events[0].midi, 69);
         assert!(!analyzed.events[0].is_active);
+    }
+
+    #[test]
+    fn midi_bytes_are_parsed_by_clip_worker() {
+        let event = NoteEvent {
+            id: 1,
+            midi: 69,
+            start_sec: 0.0,
+            end_sec: 0.5,
+            avg_cents: 0.0,
+            confidence: 1.0,
+            is_active: false,
+        };
+        let bytes = notefy_dsp::midi::events_to_midi_bytes(&[event], 120.0);
+        let job = ClipAnalysisJob::spawn(
+            "test.mid".to_owned(),
+            ClipSource::MidiBytes(bytes.into()),
+            TrackerConfig::default(),
+            -50.0,
+            Box::new(|| {}),
+        );
+        let updates = drain_updates(&job);
+        let Some(ClipJobUpdate::MidiFinished(events)) = updates.last() else {
+            panic!("MIDI worker did not finish: {:?}", updates.len());
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].midi, 69);
+        assert_eq!(events[0].start_sec, 0.0);
+        assert!((events[0].end_sec - 0.5).abs() < 0.001);
     }
 
     #[test]
@@ -774,6 +843,7 @@ mod tests {
             Some(ClipJobUpdate::Decoding) => "Decoding",
             Some(ClipJobUpdate::Progress { .. }) => "Progress",
             Some(ClipJobUpdate::Finished(_)) => "Finished",
+            Some(ClipJobUpdate::MidiFinished(_)) => "MidiFinished",
             Some(ClipJobUpdate::Failed(_)) => "Failed",
             None => "no update",
         }
