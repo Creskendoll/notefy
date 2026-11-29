@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Notefy logo — Pitch-Tuner Note Badge">
+  <defs>
+    <linearGradient id="bg4" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1D212A"/>
+      <stop offset="100%" stop-color="#101216"/>
+    </linearGradient>
+    <linearGradient id="note4" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F2F4F7"/>
+      <stop offset="100%" stop-color="#C8CED8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- App icon base -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg4)" stroke="#2A2F3A" stroke-width="4"/>
+
+  <!-- Circular pitch-tuner gauge arcs (radius 172 around 256,256) -->
+  <!-- Left flat arc (cyan) -->
+  <path d="M134 378 A172 172 0 0 1 170 107" fill="none" stroke="#4FC3F7" stroke-width="28" stroke-linecap="round"/>
+  <!-- Top center in-tune sweet spot (green) -->
+  <path d="M214 89 A172 172 0 0 1 298 89" fill="none" stroke="#4CCF70" stroke-width="32" stroke-linecap="round"/>
+  <!-- Right sharp arc (amber) -->
+  <path d="M342 107 A172 172 0 0 1 378 378" fill="none" stroke="#FFB74D" stroke-width="28" stroke-linecap="round"/>
+
+  <!-- Center pitch lock tick -->
+  <rect x="246" y="48" width="20" height="36" rx="10" fill="#4CCF70"/>
+
+  <!-- Center bold musical note -->
+  <path d="M256 322 V168 C256 158 264 150 274 150 H280 C318 150 352 176 352 218 C352 234 346 248 336 258 C329 265 318 260 321 250 C324 236 322 222 314 211 C305 200 294 195 286 194 V322 Z" fill="#4FC3F7"/>
+  <ellipse cx="234" cy="330" rx="54" ry="39" transform="rotate(-20 234 330)" fill="url(#note4)"/>
+</svg>
