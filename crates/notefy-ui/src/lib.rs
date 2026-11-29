@@ -7,6 +7,8 @@ use std::time::Instant;
 
 pub use notefy_dsp::tab::InstrumentAction;
 
+const COPY_MIDI_TOOLTIP: &str = "Copy notes as Standard MIDI File (in FL Studio: Piano Roll menu -> File -> Paste from MIDI clipboard / Shift+Ctrl+V)";
+
 pub mod hud;
 pub(crate) mod tab;
 pub mod theme;
@@ -75,6 +77,7 @@ pub struct UiActions {
     /// Copy the board's notes to the clipboard as MIDI (host writes a temp `.mid`).
     pub copy_midi: bool,
     pub open_audio: bool,
+    pub open_midi: bool,
     pub dropped_audio: Option<DroppedAudio>,
     /// Note block clicked on the timeline; the host auditions it.
     pub audition_note: Option<NoteEvent>,
@@ -109,6 +112,7 @@ pub(crate) struct NotefyViewState {
     pub(crate) dragging_ruler: bool,
     /// Top-bar Auto-Focus camera toggle (default `true`).
     pub(crate) auto_focus: bool,
+    pub(crate) standalone: bool,
     pub(crate) show_tab: bool,
     /// User-dragged Guitar Tab height; clamped on render.
     pub(crate) tab_height: f32,
@@ -156,6 +160,7 @@ impl NotefyViewState {
             last_playhead_moved_at: None,
             dragging_ruler: false,
             auto_focus: true,
+            standalone: false,
             show_tab: false,
             tab_height: theme::TAB_PANEL_HEIGHT,
             tab_variant: 0,
@@ -194,6 +199,7 @@ impl NotefyViewState {
 struct MenuRects {
     file: egui::Rect,
     open: egui::Rect,
+    open_midi: egui::Rect,
     export: egui::Rect,
     copy_midi: egui::Rect,
     auto_focus: egui::Rect,
@@ -208,6 +214,7 @@ impl MenuRects {
     const EMPTY: Self = Self {
         file: egui::Rect::NOTHING,
         open: egui::Rect::NOTHING,
+        open_midi: egui::Rect::NOTHING,
         export: egui::Rect::NOTHING,
         copy_midi: egui::Rect::NOTHING,
         auto_focus: egui::Rect::NOTHING,
@@ -340,6 +347,15 @@ impl NotefyUi {
         self.state.show_confidence_meter = show;
     }
 
+    /// Hide DAW-specific controls when running standalone.
+    pub fn set_standalone(&mut self, standalone: bool) {
+        self.state.standalone = standalone;
+    }
+
+    pub fn is_standalone(&self) -> bool {
+        self.state.standalone
+    }
+
     pub fn show_confidence_meter(&self) -> bool {
         self.state.show_confidence_meter
     }
@@ -442,6 +458,13 @@ fn draw_menu_bar(
                         actions.open_audio = true;
                         ui.close_menu();
                     }
+                    let open_midi = ui.button("Open MIDI...");
+                    let open_midi = with_hand_cursor(ui, open_midi);
+                    rects.open_midi = open_midi.rect;
+                    if open_midi.clicked() {
+                        actions.open_midi = true;
+                        ui.close_menu();
+                    }
                     let export = ui.add_enabled(
                         !snapshot.events.is_empty(),
                         egui::Button::new("Export MIDI..."),
@@ -452,10 +475,13 @@ fn draw_menu_bar(
                         actions.export_midi = true;
                         ui.close_menu();
                     }
-                    let copy = ui.add_enabled(
-                        !snapshot.events.is_empty(),
-                        egui::Button::new("Copy MIDI"),
-                    );
+                    let copy = ui
+                        .add_enabled(
+                            !snapshot.events.is_empty(),
+                            egui::Button::new("Copy MIDI"),
+                        )
+                        .on_hover_text(COPY_MIDI_TOOLTIP)
+                        .on_disabled_hover_text(COPY_MIDI_TOOLTIP);
                     let copy = with_hand_cursor(ui, copy);
                     rects.copy_midi = copy.rect;
                     if copy.clicked() {
@@ -465,16 +491,18 @@ fn draw_menu_bar(
                 });
                 rects.file = with_hand_cursor(ui, file.response).rect;
 
-                ui.separator();
-                let fh = ui
-                    .selectable_label(snapshot.follow_host, "Follow Host")
-                    .on_hover_text(
-                        "Sync recording with DAW transport; when off, auto-records on note input and stops after the configured silence timeout",
-                    );
-                let fh = with_hand_cursor(ui, fh);
-                rects.follow_host = fh.rect;
-                if fh.clicked() {
-                    actions.toggle_follow_host = true;
+                if !state.standalone {
+                    ui.separator();
+                    let fh = ui
+                        .selectable_label(snapshot.follow_host, "Follow Host")
+                        .on_hover_text(
+                            "Sync recording with DAW transport; when off, auto-records on note input and stops after the configured silence timeout",
+                        );
+                    let fh = with_hand_cursor(ui, fh);
+                    rects.follow_host = fh.rect;
+                    if fh.clicked() {
+                        actions.toggle_follow_host = true;
+                    }
                 }
 
                 ui.separator();

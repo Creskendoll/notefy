@@ -481,6 +481,33 @@ fn follow_host_button_emits_one_frame_toggle_pulse() {
 }
 
 #[test]
+fn standalone_hides_follow_host_button() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui_state = NotefyUi::new();
+    ui_state.set_standalone(true);
+    assert!(ui_state.is_standalone());
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let actions = run_frame(&ctx, &mut ui_state, &base_snapshot(5.0), rect, vec![]);
+
+    assert_eq!(ui_state.last_menu_rects.follow_host, egui::Rect::NOTHING);
+    assert!(!actions.toggle_follow_host);
+}
+
+#[test]
+fn daw_mode_shows_follow_host_button() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui_state = NotefyUi::new();
+    assert!(!ui_state.is_standalone());
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+    let _ = run_frame(&ctx, &mut ui_state, &base_snapshot(5.0), rect, vec![]);
+
+    assert!(ui_state.last_menu_rects.follow_host.width() > 0.0);
+}
+
+#[test]
 fn loading_indicator_renders_determinate_bar_and_clamps_hostile_values() {
     let ctx = egui::Context::default();
     apply_theme(&ctx);
@@ -577,6 +604,26 @@ fn file_menu_open_audio_emits_action() {
     // One-frame pulse.
     let next = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
     assert!(!next.open_audio);
+}
+
+#[test]
+fn file_menu_open_midi_emits_action() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui_state = NotefyUi::new();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let snap = base_snapshot(5.0);
+
+    let menu = open_file_menu(&ctx, &mut ui_state, &snap, rect);
+    assert!(menu.open_midi.width() > 0.0, "Open MIDI... item must exist");
+    assert!(menu.open_midi.top() >= menu.open.bottom());
+
+    let actions = click_at(&ctx, &mut ui_state, &snap, rect, menu.open_midi.center());
+    assert!(actions.open_midi);
+    assert!(!actions.open_audio);
+
+    let next = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
+    assert!(!next.open_midi, "open_midi is a one-frame pulse");
 }
 
 #[test]
