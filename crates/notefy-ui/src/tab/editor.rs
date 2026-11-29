@@ -36,7 +36,7 @@ pub(crate) fn show(
     actions: &mut UiActions,
 ) {
     let mut open = state.instrument_editor_open;
-    egui::Window::new(RichText::new("Strings").size(12.0))
+    egui::Window::new(RichText::new("Strings").size(14.0))
         .id(egui::Id::new("tab_instrument_editor"))
         .collapsible(false)
         .resizable(false)
@@ -182,13 +182,18 @@ fn draw_name_prompt(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mu
     let response = ui.add(
         egui::TextEdit::singleline(name)
             .id(egui::Id::new("tab_instrument_name"))
-            .desired_width(150.0)
+            .desired_width(f32::INFINITY)
             .char_limit(MAX_INSTRUMENT_NAME_LEN),
     );
-    let confirm = ui.button("Confirm");
-    let confirm_clicked = with_hand_cursor(ui, confirm).clicked();
-    let cancel = ui.button("Cancel");
-    let cancel_clicked = with_hand_cursor(ui, cancel).clicked();
+    let (mut confirm_clicked, mut cancel_clicked) = (false, false);
+    ui.horizontal(|ui| {
+        let cancel = ui.button("Cancel");
+        let cancel = with_hand_cursor(ui, cancel);
+        cancel_clicked = cancel.clicked();
+        let confirm = ui.button("Confirm");
+        let confirm = with_hand_cursor(ui, confirm);
+        confirm_clicked = confirm.clicked();
+    });
     let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     let escape = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
     if cancel_clicked || escape {
