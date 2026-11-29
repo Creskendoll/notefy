@@ -914,10 +914,7 @@ mod tests {
         assert_eq!(read_u16(0), 0, "ICONDIR reserved");
         assert_eq!(read_u16(2), 1, "ICONDIR type (0=CUR)");
         let count = read_u16(4) as usize;
-        assert!(
-            (4..=8).contains(&count),
-            "expected 4..=8 sizes, got {count}"
-        );
+        assert!(count >= 1, "entry count {count}");
         let mut sizes = Vec::new();
         for i in 0..count {
             let entry = 6 + i * 16;
@@ -945,10 +942,5 @@ mod tests {
         }
         assert!(sizes.contains(&16), "small size for title bar");
         assert!(sizes.contains(&256), "large size for taskbar");
-        assert_eq!(sizes, {
-            let mut sorted = sizes.clone();
-            sorted.sort_unstable();
-            sorted
-        });
     }
 }

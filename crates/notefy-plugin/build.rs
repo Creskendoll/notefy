@@ -10,8 +10,12 @@ fn main() {
     if std::env::var("CARGO_CFG_WINDOWS").is_err() {
         return;
     }
+    // Pin the group ID our runtime/icon tests rely on; never a crate-internal default.
     winresource::WindowsResource::new()
-        .set_icon("../../assets/logos/app-logo.ico")
+        .set("FileDescription", "Notefy")
+        .set("ProductName", "Notefy")
+        .set("CompanyName", "Notefy")
+        .set_icon_with_id("../../assets/logos/app-logo.ico", "1")
         .compile()
         .expect("embed app icon from assets/logos/app-logo.ico");
 }

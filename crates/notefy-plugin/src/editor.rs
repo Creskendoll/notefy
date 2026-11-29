@@ -781,16 +781,48 @@ mod win_icon {
     const WM_SETICON: u32 = 0x0080;
     const ICON_SMALL: usize = 0;
     const ICON_BIG: usize = 1;
-    // `winresource` requires exactly one icon and stores it as group ID 1 (`LoadIconW`
-    // resolves the best size). The HICON is owned by the OS for resource icons, so the
-    // handle is intentionally never passed to `DestroyIcon`.
-    const APP_ICON_RESOURCE_ID: usize = 1;
 
     #[link(name = "user32")]
     extern "system" {
-        fn LoadIconW(hinstance: *mut c_void, id: *const u16) -> HIcon;
         fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
-        fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleFileNameW(module: *mut c_void, buf: *mut u16, size: u32) -> u32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ExtractIconExW(
+            file: *const u16,
+            index: i32,
+            big: *mut HIcon,
+            small: *mut HIcon,
+            count: u32,
+        ) -> u32;
+    }
+
+    /// Best big/small icons from the running exe (standalone only, so the exe is ours).
+    /// `ExtractIconExW` returns 16px for `small` and 32px for `big` from the PNG ICO;
+    /// `LoadIconW`/`LoadImageW` cannot select sizes for PNG icons. Handles are
+    /// intentionally never passed to `DestroyIcon`: the window keeps them for the
+    /// process lifetime.
+    pub(super) fn load() -> (HIcon, HIcon) {
+        // Zero-initialized, so the path stays NUL-terminated when it fits.
+        let mut path = [0u16; 1024];
+        let len = unsafe { GetModuleFileNameW(ptr::null_mut(), path.as_mut_ptr(), 1024) };
+        if len == 0 || len >= 1024 {
+            return (ptr::null_mut(), ptr::null_mut());
+        }
+        let mut big: HIcon = ptr::null_mut();
+        let mut small: HIcon = ptr::null_mut();
+        let got = unsafe { ExtractIconExW(path.as_ptr(), 0, &mut big, &mut small, 1) };
+        if got == 0 {
+            (ptr::null_mut(), ptr::null_mut())
+        } else {
+            (small, big)
+        }
     }
 
     /// Points the top-level window at the embedded exe icon. Called once from `spawn()`
@@ -799,15 +831,14 @@ mod win_icon {
         if hwnd.is_null() {
             return;
         }
-        let hmod = unsafe { GetModuleHandleW(ptr::null()) };
-        let icon = unsafe { LoadIconW(hmod, APP_ICON_RESOURCE_ID as *const u16) };
-        if icon.is_null() {
-            nih_plug::nih_log!("Notefy: could not load app icon; launcher icon disabled");
+        let (small, big) = load();
+        if small.is_null() || big.is_null() {
+            nih_plug::nih_log!("Notefy: could not extract app icon; launcher icon disabled");
             return;
         }
         unsafe {
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon as isize);
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, big as isize);
         }
     }
 }
@@ -847,6 +878,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(weak.strong_count(), 0, "worker did not finish");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn embedded_icon_has_small_and_big() {
+        // Proves the resource reached this binary and sized extraction (16/32) works.
+        let (small, big) = win_icon::load();
+        assert!(
+            !small.is_null() && !big.is_null(),
+            "embedded exe icon missing from test binary"
+        );
     }
 
     #[test]

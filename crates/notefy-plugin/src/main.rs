@@ -51,27 +51,6 @@ mod tests {
     use super::with_wasapi_safe_period_size;
 
     #[test]
-    fn embedded_icon_group_loads() {
-        // build.rs embeds assets/logos/app-logo.ico as group ID 1; editor.rs `win_icon`
-        // loads that same ID for WM_SETICON. Proves the resource made it into the binary.
-        use std::ffi::c_void;
-        #[link(name = "user32")]
-        extern "system" {
-            fn LoadIconW(hinstance: *mut c_void, id: *const u16) -> *mut c_void;
-            fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
-        }
-        unsafe {
-            // `winresource` stores the icon as group ID 1; editor.rs loads the same ID.
-            const ICON_GROUP_ID: usize = 1;
-            let icon = LoadIconW(
-                GetModuleHandleW(std::ptr::null()),
-                ICON_GROUP_ID as *const u16,
-            );
-            assert!(!icon.is_null(), "embedded icon group ID 1 not found");
-        }
-    }
-
-    #[test]
     fn defaults_wasapi_period_to_4096_and_preserves_explicit_values() {
         let args = with_wasapi_safe_period_size(vec![
             "notefy".to_owned(),

@@ -61,6 +61,9 @@ jobs:
       - name: Bundle VST3 and CLAP plugins
         run: cargo xtask bundle notefy-plugin --release
 
+      - name: Test on Windows (icon resource regression)
+        run: cargo test -p notefy-plugin
+
       - name: Upload plugin bundles
         uses: actions/upload-artifact@v4
         with:
