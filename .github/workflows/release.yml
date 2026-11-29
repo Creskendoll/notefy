@@ -1,0 +1,205 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Commit SHA to build and release
+        type: string
+        required: true
+      draft:
+        description: Create as draft release
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: release-${{ inputs.commit_sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - name: Checkout requested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha }}
+          fetch-depth: 0
+
+      - name: Validate commit and read workspace version
+        id: version
+        env:
+          INPUT_SHA: ${{ inputs.commit_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          SHA=$(git rev-parse --verify "${INPUT_SHA}^{commit}")
+          VERSION=$(python3 - <<'PY'
+          import tomllib
+
+          with open("Cargo.toml", "rb") as f:
+              print(tomllib.load(f)["workspace"]["package"]["version"])
+          PY
+          )
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid workspace version '$VERSION' (expected MAJOR.MINOR.PATCH)"
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "::error::Tag ${TAG} already exists"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.target_id }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target_id: windows-x64
+          - os: macos-14
+            target_id: macos-arm64
+          - os: ubuntu-latest
+            target_id: linux-x64
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: bash scripts/linux-deps.sh
+
+      - name: Bundle VST3 and CLAP plugins
+        run: cargo xtask bundle notefy-plugin --release
+
+      - name: Build standalone
+        run: cargo build --release -p notefy-plugin --bin notefy
+
+      - name: Package plugins (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/bundled/Notefy.vst3, target/bundled/Notefy.clap -DestinationPath "dist/Notefy-$env:TAG-windows-x64-plugins.zip"
+
+      - name: Package standalone (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          Compress-Archive -Path target/release/notefy.exe -DestinationPath "dist/Notefy-$env:TAG-windows-x64-standalone.zip"
+
+      - name: Package plugins (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir -p dist
+          (cd target/bundled && zip -r "../../dist/Notefy-${TAG}-macos-arm64-plugins.zip" Notefy.vst3 Notefy.clap)
+
+      - name: Package standalone (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          zip -j "dist/Notefy-${TAG}-macos-arm64-standalone.zip" target/release/notefy
+
+      - name: Package plugins (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir -p dist
+          tar -czf "dist/Notefy-${TAG}-linux-x64-plugins.tar.gz" -C target/bundled Notefy.vst3 Notefy.clap
+
+      - name: Package standalone (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          tar -czf "dist/Notefy-${TAG}-linux-x64-standalone.tar.gz" -C target/release notefy
+
+      - name: Upload release archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_id }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify archive count
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=$(find dist -maxdepth 1 -type f | wc -l)
+          if [ "$count" -ne 6 ]; then
+            echo "::error::Expected 6 release archives, found $count"
+            find dist -maxdepth 1 -type f
+            exit 1
+          fi
+          ls -l dist
+
+      - name: Create release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          args=( "$TAG" dist/* --target "$SHA" --title "Notefy $TAG" --generate-notes )
+          if [ "$DRAFT" = "true" ]; then
+            args+=( --draft )
+          fi
+          gh release create "${args[@]}"
