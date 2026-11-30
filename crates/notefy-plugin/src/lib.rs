@@ -897,4 +897,50 @@ mod tests {
             "expected continuous voiced estimates, got {voiced}"
         );
     }
+
+    #[test]
+    fn app_icon_is_valid_multi_size_ico() {
+        // Committed derived icon for assets/logos/app-logo.svg; guards against a stale
+        // or truncated binary being embedded by build.rs.
+        const ICON: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/logos/app-logo.ico"
+        ));
+        assert!(ICON.len() > 6);
+        let read_u16 = |off: usize| u16::from_le_bytes([ICON[off], ICON[off + 1]]);
+        let read_u32 = |off: usize| {
+            u32::from_le_bytes([ICON[off], ICON[off + 1], ICON[off + 2], ICON[off + 3]])
+        };
+        assert_eq!(read_u16(0), 0, "ICONDIR reserved");
+        assert_eq!(read_u16(2), 1, "ICONDIR type (0=CUR)");
+        let count = read_u16(4) as usize;
+        assert!(count >= 1, "entry count {count}");
+        let mut sizes = Vec::new();
+        for i in 0..count {
+            let entry = 6 + i * 16;
+            assert!(ICON.len() >= entry + 16);
+            let width = if ICON[entry] == 0 {
+                256
+            } else {
+                ICON[entry] as usize
+            };
+            let height = if ICON[entry + 1] == 0 {
+                256
+            } else {
+                ICON[entry + 1] as usize
+            };
+            assert_eq!(width, height);
+            // ICONDIRENTRY: 0=w,1=h,2=colors,3=reserved,4=planes,6=bits,8=size,12=off.
+            assert_eq!(read_u16(entry + 6), 32, "32bpp RGBA");
+            let size = read_u32(entry + 8) as usize;
+            let offset = read_u32(entry + 12) as usize;
+            assert!(size > 0 && offset >= 6 + count * 16);
+            assert!(offset + size <= ICON.len(), "entry {i} out of bounds");
+            // PNG-compressed entries (Vista+) start with the PNG signature.
+            assert_eq!(&ICON[offset..offset + 4], b"\x89PNG");
+            sizes.push(width);
+        }
+        assert!(sizes.contains(&16), "small size for title bar");
+        assert!(sizes.contains(&256), "large size for taskbar");
+    }
 }
