@@ -6,7 +6,9 @@
 #   build-essential pkg-config libasound2-dev libjack-dev libgl1-mesa-dev
 #   libx11-xcb-dev libxcb1-dev libxcb-icccm4-dev libxcb-dri2-0-dev
 #   libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
-#   libxcursor-dev python3
+#   libxcursor-dev libwayland-dev python3
+# `libwayland-dev` provides `wayland-client.pc`, required by `wayland-sys`
+# (pulled in by `rfd` via `ashpd` and by `eframe`/`winit` on Linux).
 #
 # Usage: sudo bash scripts/linux-deps.sh
 set -euo pipefail
@@ -21,4 +23,4 @@ sudo apt-get install -y \
     build-essential pkg-config libasound2-dev libjack-dev libgl1-mesa-dev \
     libx11-xcb-dev libxcb1-dev libxcb-icccm4-dev libxcb-dri2-0-dev \
     libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
-    libxcursor-dev python3
+    libxcursor-dev libwayland-dev python3
