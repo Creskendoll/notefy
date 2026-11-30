@@ -76,7 +76,7 @@ jobs:
         include:
           - os: windows-latest
             target_id: windows-x64
-          - os: macos-15
+          - os: macos-latest
             target_id: macos-arm64
           - os: ubuntu-latest
             target_id: linux-x64

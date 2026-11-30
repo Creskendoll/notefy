@@ -71,7 +71,7 @@ jobs:
   bundle-macos:
     name: Bundle (macOS)
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -104,7 +104,7 @@ jobs:
           - os: windows-latest
             name: Windows
             bin: target/release/notefy.exe
-          - os: macos-15
+          - os: macos-latest
             name: macOS
             bin: target/release/notefy
           - os: ubuntu-latest
