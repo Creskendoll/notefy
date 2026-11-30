@@ -239,7 +239,7 @@ Two manual GitHub Actions workflows (`.github/workflows/`) automate versioning a
 1. Pick the commit SHA to ship (normally the merged version-bump commit on `main`).
 2. Go to **Actions → Release → Run workflow**, enter `commit_sha` (required), and optionally set `draft: true` to create a draft release.
 3. The `prepare` job checks out that SHA, validates the commit, reads `[workspace.package].version` from `Cargo.toml`, validates `^\d+\.\d+\.\d+$`, fails if `v${version}` already exists, and outputs `version`, `tag`, `sha`.
-4. The `build` matrix (`windows-latest`, `macos-14`, `ubuntu-latest`) builds `cargo xtask bundle notefy-plugin --release` plus the standalone binary at that SHA and uploads 6 archives: `Notefy-v{version}-{windows-x64,macos-arm64,linux-x64}-{plugins,standalone}.{zip,tar.gz}`.
+4. The `build` matrix (`windows-latest`, `macos-15`, `ubuntu-latest`) builds `cargo xtask bundle notefy-plugin --release` plus the standalone binary at that SHA and uploads 6 archives: `Notefy-v{version}-{windows-x64,macos-arm64,linux-x64}-{plugins,standalone}.{zip,tar.gz}`.
 5. The `release` job verifies exactly 6 archives and runs `gh release create "$TAG" dist/* --target "$SHA" --title "Notefy $TAG" --generate-notes` (adding `--draft` when requested).
 
 ## License
