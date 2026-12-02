@@ -107,14 +107,10 @@ impl AuditionPlayer {
     ) -> bool {
         let end_sec = events
             .iter()
+            .filter(|ev| playable_event(ev))
             .map(|ev| ev.end_sec)
-            .filter(|end| end.is_finite())
             .fold(f64::NEG_INFINITY, f64::max);
-        if events.is_empty()
-            || !sample_rate.is_finite()
-            || sample_rate <= 0.0
-            || !end_sec.is_finite()
-        {
+        if !sample_rate.is_finite() || sample_rate <= 0.0 || !end_sec.is_finite() {
             return false;
         }
 
@@ -130,7 +126,9 @@ impl AuditionPlayer {
         self.pending.clear();
         self.cursor = 0;
         self.sequence.events.clear();
-        self.sequence.events.extend_from_slice(events);
+        self.sequence
+            .events
+            .extend(events.iter().filter(|ev| playable_event(ev)).copied());
         self.sequence.sample_rate = sample_rate;
         self.sequence.a4_hz = if a4_hz.is_finite() && a4_hz > 0.0 {
             a4_hz
@@ -297,6 +295,12 @@ impl AuditionPlayer {
                 .push((step * i as f64).sin() as f32 * gain * env);
         }
     }
+}
+
+/// Sequence events are synthesizable only with finite, increasing bounds;
+/// anything else would turn the phase math into NaN.
+fn playable_event(ev: &NoteEvent) -> bool {
+    ev.start_sec.is_finite() && ev.end_sec.is_finite() && ev.end_sec > ev.start_sec
 }
 
 /// Raised-cosine taper over `min(5 ms, duration / 4)` at both ends of a note.
@@ -589,6 +593,50 @@ mod tests {
             assert!(!buf.is_empty());
             assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
             assert!(peak(&buf) > 0.05, "silent chord at {rate} Hz");
+        }
+    }
+
+    #[test]
+    fn sequence_skips_non_finite_event_bounds() {
+        let invalid = [
+            NoteEvent {
+                start_sec: f64::NEG_INFINITY,
+                end_sec: 1.0,
+                ..note(0.0, 1.0)
+            },
+            NoteEvent {
+                start_sec: 0.0,
+                end_sec: f64::INFINITY,
+                ..note(0.0, 1.0)
+            },
+            NoteEvent {
+                start_sec: f64::NAN,
+                end_sec: 1.0,
+                ..note(0.0, 1.0)
+            },
+            NoteEvent {
+                start_sec: 0.0,
+                end_sec: f64::NAN,
+                ..note(0.0, 1.0)
+            },
+            NoteEvent {
+                start_sec: 0.5,
+                end_sec: 0.5,
+                ..note(0.0, 1.0)
+            },
+        ];
+
+        for rate in RATES {
+            // Only invalid events: there is nothing to play.
+            let mut player = AuditionPlayer::new();
+            assert!(!player.start_sequence(&invalid, 0.0, rate, 440.0));
+
+            // Mixed with a valid note: every queued sample stays finite.
+            let mut events = invalid.to_vec();
+            events.push(note(0.0, 0.5));
+            let (buf, _) = render_sequence(&events, 0.0, rate);
+            assert!(!buf.is_empty());
+            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         }
     }
 
