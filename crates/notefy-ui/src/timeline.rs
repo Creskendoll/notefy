@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 mod viewport;
 pub(crate) use viewport::*;
 
-use crate::{theme, NotefyViewState, VisualizerSnapshot};
+use crate::{theme, NoteEditAction, NotefyViewState, VisualizerSnapshot};
 
 /// Apply the timeline's mouse gestures to any canvas sharing its viewport.
 #[allow(clippy::too_many_arguments)]
@@ -102,6 +102,62 @@ pub(crate) fn handle_canvas_gestures(
 
 /// How long the clicked note block keeps its highlight border.
 pub(crate) const CLICK_HIGHLIGHT: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum PianoDragKind {
+    Create {
+        anchor_sec: f64,
+        midi: u8,
+    },
+    Move {
+        id: u64,
+        orig_midi: u8,
+        orig_start: f64,
+        orig_end: f64,
+        grab_offset_sec: f64,
+    },
+    ResizeLeft {
+        id: u64,
+        midi: u8,
+        orig_end: f64,
+    },
+    ResizeRight {
+        id: u64,
+        midi: u8,
+        orig_start: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PianoDragState {
+    pub(crate) kind: PianoDragKind,
+    pub(crate) current_midi: u8,
+    pub(crate) current_start: f64,
+    pub(crate) current_end: f64,
+    pub(crate) origin_pos: Pos2,
+    pub(crate) moved: bool,
+}
+
+fn get_piano_drag(ctx: &egui::Context) -> Option<PianoDragState> {
+    ctx.data_mut(|d| d.get_temp::<Option<PianoDragState>>(Id::new("notefy_piano_drag")))
+        .flatten()
+}
+
+fn set_piano_drag(ctx: &egui::Context, drag: Option<PianoDragState>) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("notefy_piano_drag"), drag));
+}
+
+fn synthetic_note(id: u64, midi: u8, start_sec: f64, end_sec: f64) -> NoteEvent {
+    NoteEvent {
+        id,
+        midi,
+        start_sec,
+        end_sec,
+        avg_cents: 0.0,
+        confidence: 1.0,
+        is_active: false,
+    }
+}
 const PLAYHEAD_MOVING_GRACE_SEC: f64 = 0.2;
 
 /// Fill and edge colors for an active semitone row: seek-bar accent wash.
@@ -357,7 +413,11 @@ pub(crate) fn show(
     let view_end_sec = view_start_sec + span as f64;
 
     // --- vertical framing ---
-    if response.double_clicked() {
+    if response.double_clicked()
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|p| gutter_rect.contains(p))
+    {
         state.manual_view = false;
     }
     let (lo, hi) = {
@@ -565,20 +625,214 @@ pub(crate) fn show(
     } else {
         None
     };
-    if hovered_note.is_some() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    let hover_zone = match (hover_pos, hovered_note) {
+        (Some(pos), Some(ev)) => event_rect(&ev, view_end_sec, span, lo, hi, canvas_rect)
+            .and_then(|r| hit_test_note_zone(pos, r)),
+        _ => None,
+    };
+    match hover_zone {
+        Some(NoteHitZone::LeftEdge) | Some(NoteHitZone::RightEdge) => {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        Some(_) => ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand),
+        None => {}
     }
-    let clicked_note = response
-        .clicked_by(PointerButton::Primary)
-        .then(|| response.interact_pointer_pos())
-        .flatten()
-        .and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect));
-    if let Some(ev) = clicked_note {
-        state.last_clicked = Some((ev.id, Instant::now()));
-        actions.audition_note = Some(ev);
+
+    // Piano-roll note editing: create / move / resize via primary drag.
+    let pointer_pos = ui.input(|i| {
+        i.pointer
+            .interact_pos()
+            .or_else(|| i.pointer.latest_pos())
+            .or_else(|| i.pointer.hover_pos())
+    });
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    let mut drag = get_piano_drag(ui.ctx());
+    let mut drag_finished = false;
+    if drag.is_none() && response.drag_started_by(PointerButton::Primary) {
+        let start_pos = ui.input(|i| i.pointer.press_origin()).or(pointer_pos);
+        if let Some(pos) = start_pos {
+            if canvas_rect.contains(pos) {
+                let t = x_to_time(pos.x, view_start_sec, span, canvas_rect);
+                if let Some(idx) = hit_test(vis, pos, view_end_sec, span, lo, hi, canvas_rect) {
+                    let ev = vis[idx];
+                    if !ev.is_active {
+                        let zone = event_rect(&ev, view_end_sec, span, lo, hi, canvas_rect)
+                            .and_then(|r| hit_test_note_zone(pos, r))
+                            .unwrap_or(NoteHitZone::Body);
+                        let kind = match zone {
+                            NoteHitZone::LeftEdge => PianoDragKind::ResizeLeft {
+                                id: ev.id,
+                                midi: ev.midi,
+                                orig_end: ev.end_sec,
+                            },
+                            NoteHitZone::RightEdge => PianoDragKind::ResizeRight {
+                                id: ev.id,
+                                midi: ev.midi,
+                                orig_start: ev.start_sec,
+                            },
+                            NoteHitZone::Body => PianoDragKind::Move {
+                                id: ev.id,
+                                orig_midi: ev.midi,
+                                orig_start: ev.start_sec,
+                                orig_end: ev.end_sec,
+                                grab_offset_sec: t - ev.start_sec,
+                            },
+                        };
+                        drag = Some(PianoDragState {
+                            kind,
+                            current_midi: ev.midi,
+                            current_start: ev.start_sec,
+                            current_end: ev.end_sec,
+                            origin_pos: pos,
+                            moved: false,
+                        });
+                    }
+                } else {
+                    let midi = y_to_midi(pos.y, canvas_rect, lo, hi);
+                    drag = Some(PianoDragState {
+                        kind: PianoDragKind::Create {
+                            anchor_sec: t,
+                            midi,
+                        },
+                        current_midi: midi,
+                        current_start: t,
+                        current_end: t + DEFAULT_NEW_NOTE_SEC,
+                        origin_pos: pos,
+                        moved: false,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(mut d) = drag {
+        if let Some(pos) = pointer_pos {
+            if pos.distance(d.origin_pos) >= DRAG_THRESHOLD_PX {
+                d.moved = true;
+            }
+            let t = x_to_time(pos.x, view_start_sec, span, canvas_rect);
+            match d.kind {
+                PianoDragKind::Create { anchor_sec, .. } => {
+                    let raw_start = anchor_sec.min(t);
+                    let raw_end = anchor_sec.max(t);
+                    let dur = (raw_end - raw_start).max(DEFAULT_NEW_NOTE_SEC);
+                    d.current_start = raw_start.max(0.0);
+                    d.current_end = d.current_start + dur;
+                    d.current_midi = y_to_midi(pos.y, canvas_rect, lo, hi);
+                }
+                PianoDragKind::Move {
+                    orig_start,
+                    orig_end,
+                    grab_offset_sec,
+                    ..
+                } => {
+                    let orig_dur = (orig_end - orig_start).max(MIN_EDIT_NOTE_SEC);
+                    let s = (t - grab_offset_sec).max(0.0);
+                    d.current_start = s;
+                    d.current_end = s + orig_dur;
+                    d.current_midi = y_to_midi(pos.y, canvas_rect, lo, hi);
+                }
+                PianoDragKind::ResizeLeft { orig_end, .. } => {
+                    d.current_start = t.clamp(0.0, orig_end - MIN_EDIT_NOTE_SEC);
+                    d.current_end = orig_end;
+                }
+                PianoDragKind::ResizeRight { orig_start, .. } => {
+                    d.current_start = orig_start;
+                    d.current_end = t.max(orig_start + MIN_EDIT_NOTE_SEC);
+                }
+            }
+        }
+        let released = !primary_down || response.drag_stopped_by(PointerButton::Primary);
+        if released {
+            drag_finished = true;
+            match d.kind {
+                PianoDragKind::Create { .. } => {
+                    actions.note_edit = Some(NoteEditAction::Create {
+                        midi: d.current_midi,
+                        start_sec: d.current_start,
+                        end_sec: d.current_end,
+                    });
+                    actions.audition_note = Some(synthetic_note(
+                        0,
+                        d.current_midi,
+                        d.current_start,
+                        d.current_end,
+                    ));
+                }
+                PianoDragKind::Move { id, .. }
+                | PianoDragKind::ResizeLeft { id, .. }
+                | PianoDragKind::ResizeRight { id, .. } => {
+                    if d.moved {
+                        actions.note_edit = Some(NoteEditAction::Update {
+                            id,
+                            midi: d.current_midi,
+                            start_sec: d.current_start,
+                            end_sec: d.current_end,
+                        });
+                        actions.audition_note = Some(synthetic_note(
+                            id,
+                            d.current_midi,
+                            d.current_start,
+                            d.current_end,
+                        ));
+                        state.last_clicked = Some((id, Instant::now()));
+                    } else if let Some(ev) = snapshot.events.iter().find(|e| e.id == id) {
+                        state.last_clicked = Some((id, Instant::now()));
+                        actions.audition_note = Some(*ev);
+                    }
+                }
+            }
+            drag = None;
+        } else {
+            if matches!(
+                d.kind,
+                PianoDragKind::ResizeLeft { .. } | PianoDragKind::ResizeRight { .. }
+            ) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            drag = Some(d);
+        }
+    }
+    set_piano_drag(ui.ctx(), drag);
+    let active_drag = drag;
+
+    if !drag_finished {
+        let clicked_note = response
+            .clicked_by(PointerButton::Primary)
+            .then(|| response.interact_pointer_pos())
+            .flatten()
+            .and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect));
+        if let Some(ev) = clicked_note {
+            state.last_clicked = Some((ev.id, Instant::now()));
+            actions.audition_note = Some(ev);
+        } else if response.clicked_by(PointerButton::Primary) {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if canvas_rect.contains(pos) {
+                    let t = x_to_time(pos.x, view_start_sec, span, canvas_rect);
+                    let midi = y_to_midi(pos.y, canvas_rect, lo, hi);
+                    actions.note_edit = Some(NoteEditAction::Create {
+                        midi,
+                        start_sec: t,
+                        end_sec: t + DEFAULT_NEW_NOTE_SEC,
+                    });
+                    actions.audition_note =
+                        Some(synthetic_note(0, midi, t, t + DEFAULT_NEW_NOTE_SEC));
+                }
+            }
+        }
     }
 
     for ev in vis {
+        if let Some(d) = active_drag {
+            let drag_id = match d.kind {
+                PianoDragKind::Move { id, .. }
+                | PianoDragKind::ResizeLeft { id, .. }
+                | PianoDragKind::ResizeRight { id, .. } => Some(id),
+                PianoDragKind::Create { .. } => None,
+            };
+            if drag_id == Some(ev.id) {
+                continue;
+            }
+        }
         let Some(block) = event_rect(ev, view_end_sec, span, lo, hi, canvas_rect) else {
             continue;
         };
@@ -615,6 +869,33 @@ pub(crate) fn show(
                 theme::BLOCK_LABEL_TEXT,
             );
         }
+    }
+
+    if let Some(d) = active_drag {
+        let x0 = time_to_x(d.current_start, view_end_sec, span, canvas_rect)
+            .clamp(canvas_rect.left(), canvas_rect.right());
+        let mut x1 = time_to_x(d.current_end, view_end_sec, span, canvas_rect)
+            .clamp(canvas_rect.left(), canvas_rect.right());
+        if x1 - x0 < theme::MIN_BLOCK_WIDTH {
+            x1 = (x0 + theme::MIN_BLOCK_WIDTH).min(canvas_rect.right());
+        }
+        let y_center = midi_to_y(d.current_midi as f32, lo, hi, canvas_rect);
+        let half_h = (0.5 * row_h * theme::BLOCK_HEIGHT_FRAC).max(1.0);
+        let preview = Rect::from_min_max(
+            Pos2::new(x0, y_center - half_h),
+            Pos2::new(x1, y_center + half_h),
+        );
+        painter.rect_filled(
+            preview,
+            block_rounding,
+            theme::pitch_class_color(d.current_midi),
+        );
+        painter.rect_stroke(
+            preview,
+            block_rounding,
+            Stroke::new(1.5_f32, theme::ACCENT),
+            StrokeKind::Inside,
+        );
     }
 
     // Vertical playhead at the actual audio time (not the right edge).
