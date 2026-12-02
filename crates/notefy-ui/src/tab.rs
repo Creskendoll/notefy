@@ -4,13 +4,82 @@ use std::time::Instant;
 
 use egui::{Align2, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind};
 use notefy_dsp::tab::{
-    generate_tab_variants, InstrumentEntry, InstrumentProfile, TabArrangement, TabNote,
+    generate_tab_variants, InstrumentEntry, InstrumentProfile, TabArrangement, TabNote, TabVariant,
 };
 use notefy_dsp::{midi_to_label, NoteEvent};
 
-use crate::{theme, timeline, NotefyViewState, UiActions, VisualizerSnapshot};
+use crate::{theme, timeline, NoteEditAction, NotefyViewState, UiActions, VisualizerSnapshot};
 
 pub(crate) mod editor;
+
+const NOTE_EDGE_GRAB_PX: f32 = 6.0;
+const NOTE_MIN_RESIZE_WIDTH_PX: f32 = 14.0;
+const DEFAULT_NEW_NOTE_SEC: f64 = 0.25;
+const MIN_EDIT_NOTE_SEC: f64 = 0.020;
+
+#[derive(Clone, Default)]
+struct TabEditState {
+    selected_note_id: Option<u64>,
+    drag: Option<TabDragState>,
+    pending_created: Option<(u8, f64, f64)>,
+}
+
+#[derive(Clone, Copy)]
+struct TabDragState {
+    kind: TabDragKind,
+    current_string_idx: usize,
+    current_start: f64,
+    current_end: f64,
+}
+
+#[derive(Clone, Copy)]
+enum TabDragKind {
+    Move {
+        id: u64,
+        orig_fret: u8,
+        orig_start: f64,
+        orig_end: f64,
+        grab_offset_sec: f64,
+    },
+    ResizeLeft {
+        id: u64,
+        string_idx: usize,
+        midi: u8,
+        orig_end: f64,
+    },
+    ResizeRight {
+        id: u64,
+        string_idx: usize,
+        midi: u8,
+        orig_start: f64,
+    },
+}
+
+impl TabDragState {
+    fn note_id(&self) -> u64 {
+        match self.kind {
+            TabDragKind::Move { id, .. }
+            | TabDragKind::ResizeLeft { id, .. }
+            | TabDragKind::ResizeRight { id, .. } => id,
+        }
+    }
+
+    fn midi_and_string(&self, profile: &InstrumentProfile) -> (u8, usize) {
+        match self.kind {
+            TabDragKind::Move { orig_fret, .. } => {
+                let midi = (profile.strings[self.current_string_idx] as u16 + orig_fret as u16)
+                    .min(127) as u8;
+                (midi, self.current_string_idx)
+            }
+            TabDragKind::ResizeLeft {
+                string_idx, midi, ..
+            }
+            | TabDragKind::ResizeRight {
+                string_idx, midi, ..
+            } => (midi, string_idx),
+        }
+    }
+}
 
 pub(crate) type SolverFn = fn(&[NoteEvent], &InstrumentProfile) -> TabArrangement;
 
@@ -97,6 +166,20 @@ pub(crate) fn string_y(string_idx: usize, string_count: usize, staff_rect: Rect)
         return staff_rect.top();
     }
     staff_rect.top() + (string_idx as f32 + 0.5) * staff_rect.height() / string_count as f32
+}
+
+pub(crate) fn y_to_string_idx(y: f32, string_count: usize, staff_rect: Rect) -> usize {
+    if string_count == 0
+        || !y.is_finite()
+        || !staff_rect.top().is_finite()
+        || !staff_rect.height().is_finite()
+        || staff_rect.height() <= 0.0
+    {
+        return 0;
+    }
+    (((y - staff_rect.top()) / staff_rect.height()) * string_count as f32)
+        .floor()
+        .clamp(0.0, (string_count - 1) as f32) as usize
 }
 
 fn select_instrument(
@@ -293,6 +376,22 @@ pub(crate) fn show(
     let profile = &state.tab_cache.profile;
     let omitted_count = arrangement.omitted_count;
     let string_count = profile.strings.len();
+    let edit_id = Id::new("notefy_tab_edit");
+    let mut edit_state = ui
+        .ctx()
+        .data(|data| data.get_temp::<TabEditState>(edit_id))
+        .unwrap_or_default();
+    if let Some((midi, start, end)) = edit_state.pending_created {
+        if let Some(event) = snapshot.events.iter().find(|event| {
+            !event.is_active
+                && event.midi == midi
+                && (event.start_sec - start).abs() <= 1e-6
+                && (event.end_sec - end).abs() <= 1e-6
+        }) {
+            edit_state.selected_note_id = Some(event.id);
+            edit_state.pending_created = None;
+        }
+    }
 
     // Variant buttons + omitted badge, right-aligned in the header row (same rect as the
     // collapsing header). Explicit rects keep every item on one exact centre line.
@@ -429,13 +528,28 @@ pub(crate) fn show(
         let badge_h = theme::TAB_BADGE_HEIGHT.min(row_h - 1.0).max(4.0);
         if let Some(variant) = variants.get(effective) {
             for note in &variant.notes {
+                let displayed_note = edit_state
+                    .drag
+                    .as_ref()
+                    .filter(|drag| drag.note_id() == note.event_id)
+                    .map_or(*note, |drag| {
+                        let (midi, string_idx) = drag.midi_and_string(profile);
+                        TabNote {
+                            midi,
+                            string_idx,
+                            fret: midi.saturating_sub(profile.strings[string_idx]),
+                            start_sec: drag.current_start,
+                            ..*note
+                        }
+                    });
                 paint_badge(
                     ui,
                     &painter,
                     snapshot,
                     &mut state.last_clicked,
+                    &mut edit_state,
                     actions,
-                    note,
+                    &displayed_note,
                     profile,
                     canvas_rect,
                     staff_rect,
@@ -448,6 +562,31 @@ pub(crate) fn show(
             }
         }
     }
+    handle_canvas_edit(
+        ui,
+        &canvas_resp,
+        snapshot,
+        &mut edit_state,
+        actions,
+        canvas_rect,
+        staff_rect,
+        string_count,
+        profile,
+        view_start_sec,
+        span,
+        &badge_rects,
+    );
+    handle_keyboard_edit(
+        ui.ctx(),
+        snapshot,
+        &mut edit_state,
+        actions,
+        profile,
+        variants,
+        effective,
+    );
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(edit_id, edit_state));
 
     #[cfg(test)]
     {
@@ -467,6 +606,7 @@ fn paint_badge(
     painter: &egui::Painter,
     snapshot: &VisualizerSnapshot<'_>,
     last_clicked: &mut Option<(u64, Instant)>,
+    edit_state: &mut TabEditState,
     actions: &mut UiActions,
     note: &TabNote,
     profile: &InstrumentProfile,
@@ -510,13 +650,14 @@ fn paint_badge(
     let active = event.is_some_and(|e| e.is_active);
     let highlighted = last_clicked
         .is_some_and(|(id, at)| id == note.event_id && at.elapsed() < timeline::CLICK_HIGHLIGHT);
+    let selected = edit_state.selected_note_id == Some(note.event_id);
     let (fill, text_color) = if active {
         (theme::ACTIVE_NOTE, theme::BLOCK_LABEL_TEXT)
     } else {
         (theme::PANEL_BG, theme::TEXT)
     };
     painter.rect_filled(clipped, CornerRadius::same(2), fill);
-    let stroke_color = if highlighted {
+    let stroke_color = if highlighted || selected {
         theme::ACCENT
     } else if active {
         theme::ACTIVE_NOTE
@@ -553,19 +694,259 @@ fn paint_badge(
         .interact(
             clipped,
             Id::new(format!("tab_badge_{}", note.event_id)),
-            Sense::click(),
+            Sense::click_and_drag(),
         )
         .on_hover_text(tooltip);
     if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let pointer = ui.input(|input| input.pointer.hover_pos());
+        let zone = pointer.and_then(|pos| hit_test_badge_zone(pos, rect));
+        ui.ctx().set_cursor_icon(match zone {
+            Some(TabBadgeZone::LeftEdge | TabBadgeZone::RightEdge) => {
+                egui::CursorIcon::ResizeHorizontal
+            }
+            _ => egui::CursorIcon::PointingHand,
+        });
     }
-    if resp.clicked() {
+    if resp.drag_started_by(egui::PointerButton::Primary) && !active {
+        let pointer = ui
+            .input(|input| input.pointer.press_origin())
+            .or_else(|| resp.interact_pointer_pos())
+            .unwrap_or(rect.center());
+        let zone = hit_test_badge_zone(pointer, rect).unwrap_or(TabBadgeZone::Body);
+        let start = timeline::finite_or(event.map_or(note.start_sec, |ev| ev.start_sec), 0.0);
+        let end = timeline::finite_or(event.map_or(end_sec, |ev| ev.end_sec), start)
+            .max(start)
+            .max(start + MIN_EDIT_NOTE_SEC);
+        let kind = match zone {
+            TabBadgeZone::LeftEdge => TabDragKind::ResizeLeft {
+                id: note.event_id,
+                string_idx: note.string_idx,
+                midi: note.midi,
+                orig_end: end,
+            },
+            TabBadgeZone::RightEdge => TabDragKind::ResizeRight {
+                id: note.event_id,
+                string_idx: note.string_idx,
+                midi: note.midi,
+                orig_start: start,
+            },
+            TabBadgeZone::Body => TabDragKind::Move {
+                id: note.event_id,
+                orig_fret: note.fret,
+                orig_start: start,
+                orig_end: end,
+                grab_offset_sec: timeline::x_to_time(pointer.x, view_start_sec, span, canvas_rect)
+                    - start,
+            },
+        };
+        edit_state.selected_note_id = Some(note.event_id);
+        edit_state.pending_created = None;
+        edit_state.drag = Some(TabDragState {
+            kind,
+            current_string_idx: note.string_idx,
+            current_start: start,
+            current_end: end,
+        });
+    }
+    if resp.clicked_by(egui::PointerButton::Secondary) && !active {
+        actions.delete_note_id = Some(note.event_id);
+        edit_state.selected_note_id = None;
+    }
+    if resp.clicked_by(egui::PointerButton::Primary) {
         if let Some(ev) = find_event(snapshot.events, note.event_id) {
             *last_clicked = Some((ev.id, Instant::now()));
             actions.audition_note = Some(*ev);
+            if !active {
+                edit_state.selected_note_id = Some(ev.id);
+            }
         }
     }
     badge_rects.push((note.event_id, clipped));
+}
+
+#[derive(Clone, Copy)]
+enum TabBadgeZone {
+    Body,
+    LeftEdge,
+    RightEdge,
+}
+
+fn hit_test_badge_zone(pos: Pos2, rect: Rect) -> Option<TabBadgeZone> {
+    if !rect.contains(pos) {
+        return None;
+    }
+    if rect.width() <= NOTE_MIN_RESIZE_WIDTH_PX {
+        return Some(TabBadgeZone::Body);
+    }
+    if pos.x - rect.left() <= NOTE_EDGE_GRAB_PX {
+        Some(TabBadgeZone::LeftEdge)
+    } else if rect.right() - pos.x <= NOTE_EDGE_GRAB_PX {
+        Some(TabBadgeZone::RightEdge)
+    } else {
+        Some(TabBadgeZone::Body)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_canvas_edit(
+    ui: &egui::Ui,
+    canvas_resp: &egui::Response,
+    snapshot: &VisualizerSnapshot<'_>,
+    edit_state: &mut TabEditState,
+    actions: &mut UiActions,
+    canvas_rect: Rect,
+    staff_rect: Rect,
+    string_count: usize,
+    profile: &InstrumentProfile,
+    view_start_sec: f64,
+    view_span_sec: f32,
+    badge_rects: &[(u64, Rect)],
+) {
+    let pointer = ui.input(|input| {
+        (
+            input.pointer.hover_pos(),
+            input.pointer.button_released(egui::PointerButton::Primary),
+        )
+    });
+    if let Some(drag) = edit_state.drag.as_mut() {
+        if let Some(pos) = pointer.0 {
+            match drag.kind {
+                TabDragKind::Move {
+                    orig_start,
+                    orig_end,
+                    grab_offset_sec,
+                    ..
+                } => {
+                    drag.current_start =
+                        (timeline::x_to_time(pos.x, view_start_sec, view_span_sec, canvas_rect)
+                            - grab_offset_sec)
+                            .max(0.0);
+                    drag.current_end = drag.current_start + (orig_end - orig_start).max(0.0);
+                    drag.current_string_idx = y_to_string_idx(pos.y, string_count, staff_rect);
+                }
+                TabDragKind::ResizeLeft { orig_end, .. } => {
+                    let start =
+                        timeline::x_to_time(pos.x, view_start_sec, view_span_sec, canvas_rect);
+                    drag.current_start = start.min(orig_end - MIN_EDIT_NOTE_SEC).max(0.0);
+                    drag.current_end = orig_end;
+                }
+                TabDragKind::ResizeRight { orig_start, .. } => {
+                    drag.current_start = orig_start;
+                    drag.current_end =
+                        timeline::x_to_time(pos.x, view_start_sec, view_span_sec, canvas_rect)
+                            .max(orig_start + MIN_EDIT_NOTE_SEC);
+                }
+            }
+        }
+    }
+
+    if canvas_resp.clicked_by(egui::PointerButton::Primary)
+        && edit_state.drag.is_none()
+        && string_count > 0
+    {
+        if let Some(pos) = canvas_resp.interact_pointer_pos() {
+            if !badge_rects.iter().any(|(_, rect)| rect.contains(pos)) {
+                let string_idx = y_to_string_idx(pos.y, string_count, staff_rect);
+                let start_sec =
+                    timeline::x_to_time(pos.x, view_start_sec, view_span_sec, canvas_rect).max(0.0);
+                let end_sec = start_sec + DEFAULT_NEW_NOTE_SEC;
+                let midi = profile.strings[string_idx];
+                actions.note_edit = Some(NoteEditAction::Create {
+                    midi,
+                    start_sec,
+                    end_sec,
+                });
+                actions.audition_note = Some(NoteEvent {
+                    id: 0,
+                    midi,
+                    start_sec,
+                    end_sec,
+                    avg_cents: 0.0,
+                    confidence: 1.0,
+                    is_active: false,
+                });
+                edit_state.selected_note_id = None;
+                edit_state.pending_created = Some((midi, start_sec, end_sec));
+            }
+        }
+    }
+
+    if pointer.1 {
+        if let Some(drag) = edit_state.drag.take() {
+            let (midi, _) = drag.midi_and_string(profile);
+            if let Some(event) = find_event(snapshot.events, drag.note_id()) {
+                if !event.is_active
+                    && (event.midi != midi
+                        || (event.start_sec - drag.current_start).abs() > f64::EPSILON
+                        || (event.end_sec - drag.current_end).abs() > f64::EPSILON)
+                {
+                    actions.note_edit = Some(NoteEditAction::Update {
+                        id: event.id,
+                        midi,
+                        start_sec: drag.current_start,
+                        end_sec: drag.current_end,
+                    });
+                    actions.audition_note = Some(NoteEvent {
+                        midi,
+                        start_sec: drag.current_start,
+                        end_sec: drag.current_end,
+                        ..*event
+                    });
+                    edit_state.selected_note_id = Some(event.id);
+                }
+            }
+        }
+    }
+}
+
+fn handle_keyboard_edit(
+    ctx: &egui::Context,
+    snapshot: &VisualizerSnapshot<'_>,
+    edit_state: &mut TabEditState,
+    actions: &mut UiActions,
+    profile: &InstrumentProfile,
+    variants: &[TabVariant],
+    effective: usize,
+) {
+    if ctx.wants_keyboard_input() {
+        return;
+    }
+    let Some(id) = edit_state.selected_note_id else {
+        return;
+    };
+    let Some(event) = find_event(snapshot.events, id).filter(|event| !event.is_active) else {
+        return;
+    };
+    let Some(note) = variants
+        .get(effective)
+        .and_then(|variant| variant.notes.iter().find(|note| note.event_id == id))
+    else {
+        return;
+    };
+    let (up, down) = ctx.input(|input| {
+        (
+            input.key_pressed(egui::Key::ArrowUp)
+                || input.key_pressed(egui::Key::Plus)
+                || input.key_pressed(egui::Key::Equals),
+            input.key_pressed(egui::Key::ArrowDown) || input.key_pressed(egui::Key::Minus),
+        )
+    });
+    if !up && !down {
+        return;
+    }
+    let fret = if up {
+        note.fret.saturating_add(1).min(profile.max_fret)
+    } else {
+        note.fret.saturating_sub(1)
+    };
+    let midi = (profile.strings[note.string_idx] as u16 + fret as u16).min(127) as u8;
+    actions.note_edit = Some(NoteEditAction::Update {
+        id,
+        midi,
+        start_sec: event.start_sec,
+        end_sec: event.end_sec,
+    });
+    actions.audition_note = Some(NoteEvent { midi, ..*event });
 }
 
 #[cfg(test)]
