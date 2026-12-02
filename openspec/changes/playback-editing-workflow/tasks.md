@@ -105,6 +105,9 @@
   - Handle `actions.toggle_playback`, `actions.note_edit`, `actions.confirm_reanalysis`, `actions.dismiss_reanalysis`, and `SettingsFeedback` (with `250 ms` drag throttle + immediate on release).
   - Track `last_detection_settings`, `reanalysis_due_at` (`150 ms` debounce), and `reanalysis_pending_confirm`; spawn `ClipAnalysisJob` with `ClipSource::Decoded(clip)` when debounce elapses or user confirms; request continuous repaints while `pipeline.is_playing()` or `reanalysis_due_at.is_some()`.
   - Add integration tests `editor_settings_change_debounces_and_reanalyzes_clip`, `editor_manual_edit_triggers_confirmation_banner_before_reanalysis`, and `editor_settings_preview_throttles_drag_and_plays_on_release`. Verify with `cargo test -p notefy-plugin`.
+- [ ] 8.4 Update project documentation and screenshots to reflect the new features:
+  - Update `README.md` (and `docs/development.md` if applicable) to document note playback (`Space` / toolbar `Play`/`Stop`), manual note editing (add/move/resize/delete in Piano Roll and Guitar Tab, plus Guitar Tab fret adjustment), keyboard shortcuts (`Ctrl/Cmd+S`, `Ctrl/Cmd+O`), settings audio previews (`Min Note Duration`, `Noise Gate`), standalone file drag-and-drop (Windows & macOS), and automatic debounced re-analysis with manual-edit confirmation.
+  - Refresh `docs/preview.png` and `docs/preview-poly.png` so they reflect the updated UI (including the toolbar `Play`/`Stop` button). Verify links and rendered markdown in `README.md` reference existing image files.
 
 ---
 
