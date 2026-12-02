@@ -708,6 +708,7 @@ fn tab_horizontal_drag_and_edge_resize() {
         egui::Modifiers::NONE,
     );
     let badge = ui.state.last_tab_badge_rects[0].1;
+    let original_width = badge.width();
     let start = badge.center();
     let end = start + egui::vec2(40.0, 0.0);
     let _ = frame(
@@ -734,6 +735,17 @@ fn tab_horizontal_drag_and_edge_resize() {
         vec![egui::Event::PointerMoved(end)],
         egui::Modifiers::NONE,
     );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let preview = ui.state.last_tab_badge_rects[0].1;
+    assert!(preview.left() > badge.left());
+    assert!((preview.width() - original_width).abs() < 1.0);
     let (_, moved) = frame_actions(
         &ctx,
         &mut ui,
@@ -811,6 +823,73 @@ fn tab_horizontal_drag_and_edge_resize() {
             end_sec,
             ..
         }) if start_sec < 2.0 && (end_sec - 4.0).abs() < 0.02 && end_sec - start_sec >= 0.020
+    ));
+
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let badge = ui.state.last_tab_badge_rects[0].1;
+    let start = Pos2::new(badge.right() - 2.0, badge.center().y);
+    let end = start + egui::vec2(30.0, 0.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(start),
+            pointer_button(
+                start,
+                egui::PointerButton::Primary,
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![egui::Event::PointerMoved(end)],
+        egui::Modifiers::NONE,
+    );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let preview = ui.state.last_tab_badge_rects[0].1;
+    assert!(preview.width() > badge.width());
+    let (_, resized_right) = frame_actions(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![pointer_button(
+            end,
+            egui::PointerButton::Primary,
+            false,
+            egui::Modifiers::NONE,
+        )],
+        egui::Modifiers::NONE,
+    );
+    assert!(matches!(
+        resized_right.note_edit,
+        Some(crate::NoteEditAction::Update {
+            start_sec,
+            end_sec,
+            ..
+        }) if (start_sec - 2.0).abs() < 0.02 && end_sec > 4.0
     ));
 }
 

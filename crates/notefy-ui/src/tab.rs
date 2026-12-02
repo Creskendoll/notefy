@@ -526,22 +526,32 @@ pub(crate) fn show(
     if string_count > 0 {
         let row_h = staff_rect.height() / string_count as f32;
         let badge_h = theme::TAB_BADGE_HEIGHT.min(row_h - 1.0).max(4.0);
+        update_drag_preview(
+            ui.ctx(),
+            &mut edit_state,
+            canvas_rect,
+            staff_rect,
+            string_count,
+            view_start_sec,
+            span,
+        );
         if let Some(variant) = variants.get(effective) {
             for note in &variant.notes {
-                let displayed_note = edit_state
+                let active_drag = edit_state
                     .drag
                     .as_ref()
-                    .filter(|drag| drag.note_id() == note.event_id)
-                    .map_or(*note, |drag| {
-                        let (midi, string_idx) = drag.midi_and_string(profile);
-                        TabNote {
-                            midi,
-                            string_idx,
-                            fret: midi.saturating_sub(profile.strings[string_idx]),
-                            start_sec: drag.current_start,
-                            ..*note
-                        }
-                    });
+                    .filter(|drag| drag.note_id() == note.event_id);
+                let preview_end_sec = active_drag.map(|drag| drag.current_end);
+                let displayed_note = active_drag.map_or(*note, |drag| {
+                    let (midi, string_idx) = drag.midi_and_string(profile);
+                    TabNote {
+                        midi,
+                        string_idx,
+                        fret: midi.saturating_sub(profile.strings[string_idx]),
+                        start_sec: drag.current_start,
+                        ..*note
+                    }
+                });
                 paint_badge(
                     ui,
                     &painter,
@@ -550,6 +560,7 @@ pub(crate) fn show(
                     &mut edit_state,
                     actions,
                     &displayed_note,
+                    preview_end_sec,
                     profile,
                     canvas_rect,
                     staff_rect,
@@ -609,6 +620,7 @@ fn paint_badge(
     edit_state: &mut TabEditState,
     actions: &mut UiActions,
     note: &TabNote,
+    preview_end_sec: Option<f64>,
     profile: &InstrumentProfile,
     canvas_rect: Rect,
     staff_rect: Rect,
@@ -623,14 +635,16 @@ fn paint_badge(
     }
     let view_end_sec = view_start_sec + span as f64;
     let event = find_event(snapshot.events, note.event_id);
-    let end_sec = match event {
-        Some(event) if event.is_active && snapshot.now_sec.is_finite() => {
-            snapshot.now_sec.max(note.start_sec)
-        }
-        Some(event) if event.is_active => note.start_sec,
-        Some(event) if event.end_sec.is_finite() => event.end_sec.max(note.start_sec),
-        _ => note.start_sec,
-    };
+    let end_sec = preview_end_sec
+        .filter(|end_sec| end_sec.is_finite())
+        .unwrap_or_else(|| match event {
+            Some(event) if event.is_active && snapshot.now_sec.is_finite() => {
+                snapshot.now_sec.max(note.start_sec)
+            }
+            Some(event) if event.is_active => note.start_sec,
+            Some(event) if event.end_sec.is_finite() => event.end_sec.max(note.start_sec),
+            _ => note.start_sec,
+        });
     let x0 = timeline::time_to_x(note.start_sec, view_end_sec, span, canvas_rect);
     let x1 = timeline::time_to_x(end_sec, view_end_sec, span, canvas_rect);
     let w = (x1 - x0).max(theme::TAB_BADGE_MIN_WIDTH);
@@ -802,44 +816,6 @@ fn handle_canvas_edit(
     view_span_sec: f32,
     badge_rects: &[(u64, Rect)],
 ) {
-    let pointer = ui.input(|input| {
-        (
-            input.pointer.hover_pos(),
-            input.pointer.button_released(egui::PointerButton::Primary),
-        )
-    });
-    if let Some(drag) = edit_state.drag.as_mut() {
-        if let Some(pos) = pointer.0 {
-            match drag.kind {
-                TabDragKind::Move {
-                    orig_start,
-                    orig_end,
-                    grab_offset_sec,
-                    ..
-                } => {
-                    drag.current_start =
-                        (timeline::x_to_time(pos.x, view_start_sec, view_span_sec, canvas_rect)
-                            - grab_offset_sec)
-                            .max(0.0);
-                    drag.current_end = drag.current_start + (orig_end - orig_start).max(0.0);
-                    drag.current_string_idx = y_to_string_idx(pos.y, string_count, staff_rect);
-                }
-                TabDragKind::ResizeLeft { orig_end, .. } => {
-                    let start =
-                        timeline::x_to_time(pos.x, view_start_sec, view_span_sec, canvas_rect);
-                    drag.current_start = start.min(orig_end - MIN_EDIT_NOTE_SEC).max(0.0);
-                    drag.current_end = orig_end;
-                }
-                TabDragKind::ResizeRight { orig_start, .. } => {
-                    drag.current_start = orig_start;
-                    drag.current_end =
-                        timeline::x_to_time(pos.x, view_start_sec, view_span_sec, canvas_rect)
-                            .max(orig_start + MIN_EDIT_NOTE_SEC);
-                }
-            }
-        }
-    }
-
     if canvas_resp.clicked_by(egui::PointerButton::Primary)
         && edit_state.drag.is_none()
         && string_count > 0
@@ -871,7 +847,7 @@ fn handle_canvas_edit(
         }
     }
 
-    if pointer.1 {
+    if ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary)) {
         if let Some(drag) = edit_state.drag.take() {
             let (midi, _) = drag.midi_and_string(profile);
             if let Some(event) = find_event(snapshot.events, drag.note_id()) {
@@ -895,6 +871,50 @@ fn handle_canvas_edit(
                     edit_state.selected_note_id = Some(event.id);
                 }
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_drag_preview(
+    ctx: &egui::Context,
+    edit_state: &mut TabEditState,
+    canvas_rect: Rect,
+    staff_rect: Rect,
+    string_count: usize,
+    view_start_sec: f64,
+    view_span_sec: f32,
+) {
+    let Some(pos) = ctx.input(|input| input.pointer.hover_pos()) else {
+        return;
+    };
+    let Some(drag) = edit_state.drag.as_mut() else {
+        return;
+    };
+    match drag.kind {
+        TabDragKind::Move {
+            orig_start,
+            orig_end,
+            grab_offset_sec,
+            ..
+        } => {
+            drag.current_start =
+                (timeline::x_to_time(pos.x, view_start_sec, view_span_sec, canvas_rect)
+                    - grab_offset_sec)
+                    .max(0.0);
+            drag.current_end = drag.current_start + (orig_end - orig_start).max(0.0);
+            drag.current_string_idx = y_to_string_idx(pos.y, string_count, staff_rect);
+        }
+        TabDragKind::ResizeLeft { orig_end, .. } => {
+            let start = timeline::x_to_time(pos.x, view_start_sec, view_span_sec, canvas_rect);
+            drag.current_start = start.min(orig_end - MIN_EDIT_NOTE_SEC).max(0.0);
+            drag.current_end = orig_end;
+        }
+        TabDragKind::ResizeRight { orig_start, .. } => {
+            drag.current_start = orig_start;
+            drag.current_end =
+                timeline::x_to_time(pos.x, view_start_sec, view_span_sec, canvas_rect)
+                    .max(orig_start + MIN_EDIT_NOTE_SEC);
         }
     }
 }
