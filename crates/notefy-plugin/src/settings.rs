@@ -4,7 +4,7 @@
 //! depend on `nih_plug`.
 
 use crate::params::NotefyParams;
-use crate::pipeline::UiPipeline;
+use crate::pipeline::{AudioShared, UiPipeline};
 use nih_plug::prelude::ParamSetter;
 use nih_plug_egui::egui;
 use nih_plug_egui::widgets::ParamSlider;
@@ -111,12 +111,12 @@ pub fn tracker_config(params: &NotefyParams) -> TrackerConfig {
 }
 
 /// Apply current UI-thread parameters into `UiPipeline` (only calls `set_config` on change).
-pub fn sync_pipeline(params: &NotefyParams, pipeline: &mut UiPipeline) {
+pub fn sync_pipeline(params: &NotefyParams, pipeline: &mut UiPipeline, shared: &AudioShared) {
     let cfg = tracker_config(params);
     if cfg != pipeline.config() {
         pipeline.set_config(cfg);
     }
-    pipeline.set_follow_host(params.sync_transport.value());
+    pipeline.set_follow_host(params.sync_transport.value(), shared);
     pipeline.set_silence_stop_sec(params.silence_stop_sec.value() as f64);
 }
 
@@ -284,7 +284,7 @@ mod tests {
             .with_silence_stop(1.5);
 
         assert_eq!(pipeline.silence_stop_sec(), 3.0);
-        sync_pipeline(&params, &mut pipeline);
+        sync_pipeline(&params, &mut pipeline, &shared);
 
         assert!(!pipeline.follow_host());
         assert!((pipeline.silence_stop_sec() - 1.5).abs() < 1e-4);

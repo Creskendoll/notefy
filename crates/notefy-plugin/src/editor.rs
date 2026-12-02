@@ -6,6 +6,7 @@ use crate::clip::{
 use crate::instruments::InstrumentStore;
 use crate::params::{AccidentalStyleParam, NotefyParams};
 use crate::pipeline::{AudioShared, UiPipeline};
+use crate::platform_drop::DropState;
 use crate::settings;
 use nih_plug::prelude::{Editor, GuiContext, ParentWindowHandle, PluginApi};
 use nih_plug_egui::egui::{self, Vec2};
@@ -19,13 +20,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Tempo assumed when exporting the board; Notefy has no tempo parameter.
 const EXPORT_TEMPO_BPM: f64 = 120.0;
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg"];
-
-/// Paths dropped through `WM_DROPFILES` on Windows, drained from `update()`.
-type DropQueue = Arc<Mutex<Vec<PathBuf>>>;
 
 #[derive(Clone, Copy)]
 enum DialogKind {
@@ -171,14 +170,141 @@ fn start_clip_job(
     );
     // Dropping the previous job cancels it via `Drop`.
     *state.clip_job.lock() = Some(job);
+    *state.reanalysis_job.lock() = false;
+    pipeline.stop_playback(&state.shared);
     pipeline.begin_clip_load(name);
     ctx.request_repaint();
+}
+
+fn start_reanalysis_job(
+    params: &NotefyParams,
+    clip_job: &Mutex<Option<ClipAnalysisJob>>,
+    reanalysis_job: &Mutex<bool>,
+    pipeline: &UiPipeline,
+    ctx: &egui::Context,
+) {
+    let Some(clip) = pipeline.reanalysis_source() else {
+        return;
+    };
+    let detection = settings::detection_settings(params);
+    let config = settings::tracker_config(params);
+    let wakeup_ctx = ctx.clone();
+    let job = ClipAnalysisJob::spawn(
+        clip.name.clone(),
+        ClipSource::Decoded(clip),
+        config,
+        detection.noise_gate_db,
+        Box::new(move || wakeup_ctx.request_repaint()),
+    );
+    *clip_job.lock() = Some(job);
+    *reanalysis_job.lock() = true;
+    ctx.request_repaint();
+}
+
+fn start_reanalysis_if_due(
+    due_at: &mut Option<Instant>,
+    params: &NotefyParams,
+    clip_job: &Mutex<Option<ClipAnalysisJob>>,
+    reanalysis_job: &Mutex<bool>,
+    pipeline: &UiPipeline,
+    now: Instant,
+    ctx: &egui::Context,
+) -> bool {
+    if !due_at.is_some_and(|due| now >= due) {
+        return false;
+    }
+    *due_at = None;
+    start_reanalysis_job(params, clip_job, reanalysis_job, pipeline, ctx);
+    true
+}
+
+fn update_reanalysis_schedule(
+    last_detection_settings: &mut settings::DetectionSettings,
+    reanalysis_due_at: &mut Option<Instant>,
+    reanalysis_pending_confirm: &mut bool,
+    shared: &AudioShared,
+    pipeline: &UiPipeline,
+    current: settings::DetectionSettings,
+    now: Instant,
+) {
+    if current == *last_detection_settings {
+        return;
+    }
+    *last_detection_settings = current;
+    if !pipeline.has_reanalysis_audio() || pipeline.is_actively_recording(shared) {
+        return;
+    }
+    if pipeline.has_manual_edits() {
+        *reanalysis_pending_confirm = true;
+        *reanalysis_due_at = None;
+    } else {
+        *reanalysis_due_at = Some(now + Duration::from_millis(150));
+    }
+}
+
+fn handle_settings_feedback(
+    params: &NotefyParams,
+    shared: &AudioShared,
+    last_preview_at: &mut Option<Instant>,
+    last_preview_value: &mut Option<(u8, i32)>,
+    pipeline: &mut UiPipeline,
+    feedback: settings::SettingsFeedback,
+    now: Instant,
+) -> bool {
+    let preview = feedback
+        .preview_duration_ms
+        .map(|ms| (0, (ms * 100.0).round() as i32))
+        .or_else(|| {
+            feedback
+                .preview_gate_db
+                .map(|db| (1, (db * 10.0).round() as i32))
+        });
+    let Some((kind, value)) = preview else {
+        return false;
+    };
+    let changed = *last_preview_value != Some((kind, value));
+    let throttled = last_preview_at
+        .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(250));
+    if !feedback.immediate && !(changed && throttled) {
+        return false;
+    }
+    if kind == 0 {
+        pipeline.trigger_duration_preview(
+            shared,
+            feedback.preview_duration_ms.unwrap(),
+            params.a4_hz.value(),
+        );
+    } else {
+        pipeline.trigger_gate_preview(
+            shared,
+            feedback.preview_gate_db.unwrap(),
+            params.a4_hz.value(),
+        );
+    }
+    *last_preview_at = Some(now);
+    *last_preview_value = Some((kind, value));
+    true
+}
+
+fn confirm_reanalysis(
+    pending_confirm: &mut bool,
+    due_at: &mut Option<Instant>,
+    params: &NotefyParams,
+    clip_job: &Mutex<Option<ClipAnalysisJob>>,
+    reanalysis_job: &Mutex<bool>,
+    pipeline: &mut UiPipeline,
+    ctx: &egui::Context,
+) {
+    *pending_confirm = false;
+    *due_at = None;
+    pipeline.clear_manual_edits();
+    start_reanalysis_job(params, clip_job, reanalysis_job, pipeline, ctx);
 }
 
 /// Drain this frame's `ClipJobUpdate`s; only the latest `Progress` is applied, and it is
 /// dropped when `Finished`/`Failed`/disconnect arrived in the same drain. Returns whether
 /// the job is still running.
-fn drain_clip_job(job: &ClipAnalysisJob, pipeline: &mut UiPipeline) -> bool {
+fn drain_clip_job(job: &ClipAnalysisJob, pipeline: &mut UiPipeline, reanalysis: bool) -> bool {
     let mut latest = None;
     let running = loop {
         match job.try_recv() {
@@ -190,7 +316,12 @@ fn drain_clip_job(job: &ClipAnalysisJob, pipeline: &mut UiPipeline) -> bool {
             }) => latest = Some((progress, events, analyzed_sec)),
             Ok(ClipJobUpdate::Finished(analyzed)) => {
                 latest = None;
-                pipeline.finish_clip_load(analyzed);
+                if reanalysis {
+                    let keep_live_audio = pipeline.loaded_clip().is_none();
+                    pipeline.finish_reanalysis_clip(analyzed, keep_live_audio);
+                } else {
+                    pipeline.finish_clip_load(analyzed);
+                }
                 break false;
             }
             Ok(ClipJobUpdate::MidiFinished(events)) => {
@@ -212,8 +343,10 @@ fn drain_clip_job(job: &ClipAnalysisJob, pipeline: &mut UiPipeline) -> bool {
             }
         }
     };
-    if let Some((progress, events, analyzed_sec)) = latest {
-        pipeline.apply_clip_progress(progress, events, analyzed_sec);
+    if !reanalysis {
+        if let Some((progress, events, analyzed_sec)) = latest {
+            pipeline.apply_clip_progress(progress, events, analyzed_sec);
+        }
     }
     running
 }
@@ -223,10 +356,13 @@ fn poll_clip_job(state: &EditorUserState, pipeline: &mut UiPipeline, ctx: &egui:
     let Some(job) = state.clip_job.lock().take() else {
         return;
     };
-    if drain_clip_job(&job, pipeline) {
+    let reanalysis = *state.reanalysis_job.lock();
+    if drain_clip_job(&job, pipeline, reanalysis) {
         *state.clip_job.lock() = Some(job);
         // Keeps the top-bar spinner and progress bar animating.
         ctx.request_repaint();
+    } else {
+        *state.reanalysis_job.lock() = false;
     }
 }
 
@@ -236,11 +372,17 @@ struct EditorUserState {
     shared: Arc<AudioShared>,
     params: Arc<NotefyParams>,
     dialogs: Arc<Dialogs>,
-    drops: DropQueue,
+    drop_state: Arc<DropState>,
     /// In-flight background clip analysis; replacing or dropping it cancels it.
     clip_job: Mutex<Option<ClipAnalysisJob>>,
     instruments: InstrumentStore,
     last_instrument_rev: u64,
+    last_detection_settings: settings::DetectionSettings,
+    reanalysis_due_at: Option<Instant>,
+    reanalysis_pending_confirm: bool,
+    reanalysis_job: Mutex<bool>,
+    last_preview_at: Option<Instant>,
+    last_preview_value: Option<(u8, i32)>,
 }
 
 pub fn create(
@@ -248,26 +390,35 @@ pub fn create(
     shared: Arc<AudioShared>,
     consumer: rtrb::Consumer<PitchFrame>,
     audition_tx: rtrb::Producer<f32>,
+    audio_capture_rx: rtrb::Consumer<f32>,
 ) -> Option<Box<dyn Editor>> {
     let egui_state = params.editor_state.clone();
-    let drops: DropQueue = Arc::default();
+    let drop_state = Arc::new(DropState::default());
     let editor_shared = shared.clone();
     let mut pipeline = UiPipeline::new(consumer, &shared);
     pipeline.set_audition_tx(audition_tx);
+    pipeline.set_audio_capture_rx(audio_capture_rx);
     let instruments = InstrumentStore::load(
         crate::instruments::default_config_path(),
         &params.tab_instrument.read(),
     );
+    let last_detection_settings = settings::detection_settings(&params);
     let user_state = EditorUserState {
         ui: NotefyUi::new(),
         pipeline: Mutex::new(pipeline),
         shared,
         params,
         dialogs: Arc::new(Dialogs::default()),
-        drops: drops.clone(),
+        drop_state: drop_state.clone(),
         clip_job: Mutex::new(None),
         instruments,
         last_instrument_rev: 0,
+        last_detection_settings,
+        reanalysis_due_at: None,
+        reanalysis_pending_confirm: false,
+        reanalysis_job: Mutex::new(false),
+        last_preview_at: None,
+        last_preview_value: None,
     };
 
     let inner = create_egui_editor(
@@ -281,12 +432,22 @@ pub fn create(
             ResizableWindow::new("notefy")
                 .min_size(Vec2::new(480.0, 300.0))
                 .show(ctx, &egui_state, |ui| {
+                    state.drop_state.set_ctx(ctx.clone());
                     let mut pipeline = state.pipeline.lock();
-                    settings::sync_pipeline(&state.params, &mut pipeline);
+                    settings::sync_pipeline(&state.params, &mut pipeline, &state.shared);
                     pipeline.pump(&state.shared);
                     poll_clip_job(state, &mut pipeline, ctx);
                     let standalone = state.shared.is_standalone();
                     state.ui.set_standalone(standalone);
+                    update_reanalysis_schedule(
+                        &mut state.last_detection_settings,
+                        &mut state.reanalysis_due_at,
+                        &mut state.reanalysis_pending_confirm,
+                        &state.shared,
+                        &pipeline,
+                        settings::detection_settings(&state.params),
+                        Instant::now(),
+                    );
 
                     // Reserve bottom strip before NotefyUi consumes remaining height.
                     let panel = egui::TopBottomPanel::bottom("notefy_settings");
@@ -299,12 +460,15 @@ pub fn create(
                     } else {
                         panel.resizable(false)
                     };
+                    let mut settings_feedback = settings::SettingsFeedback::default();
                     panel.show_inside(ui, |ui| {
-                        settings::show(ui, &state.params, setter, standalone);
+                        settings_feedback = settings::show(ui, &state.params, setter, standalone);
                     });
 
                     let actions = {
-                        let snapshot = pipeline.snapshot();
+                        let mut snapshot = pipeline.snapshot();
+                        snapshot.reanalysis_pending_confirm = state.reanalysis_pending_confirm;
+                        snapshot.external_file_hovering = state.drop_state.is_hovering();
                         state
                             .ui
                             .set_show_confidence_meter(state.params.show_confidence_meter.value());
@@ -340,7 +504,7 @@ pub fn create(
                         setter.begin_set_parameter(&state.params.accidental_style);
                         setter.set_parameter(&state.params.accidental_style, next);
                         setter.end_set_parameter(&state.params.accidental_style);
-                        settings::sync_pipeline(&state.params, &mut pipeline);
+                        settings::sync_pipeline(&state.params, &mut pipeline, &state.shared);
                     }
 
                     if !standalone && actions.toggle_follow_host {
@@ -348,7 +512,7 @@ pub fn create(
                         setter.begin_set_parameter(&state.params.sync_transport);
                         setter.set_parameter(&state.params.sync_transport, next);
                         setter.end_set_parameter(&state.params.sync_transport);
-                        settings::sync_pipeline(&state.params, &mut pipeline);
+                        settings::sync_pipeline(&state.params, &mut pipeline, &state.shared);
                     }
 
                     if actions.toggle_tab {
@@ -371,17 +535,68 @@ pub fn create(
                         if actions.clear_history {
                             // Drop cancels the in-flight clip analysis.
                             *state.clip_job.lock() = None;
+                            *state.reanalysis_job.lock() = false;
+                            state.reanalysis_due_at = None;
+                            state.reanalysis_pending_confirm = false;
                         }
-                        pipeline.apply_actions(UiActions {
-                            clear_history: actions.clear_history,
-                            delete_note_id: actions.delete_note_id,
-                            ..Default::default()
-                        });
+                        pipeline.apply_actions(
+                            UiActions {
+                                clear_history: actions.clear_history,
+                                delete_note_id: actions.delete_note_id,
+                                ..Default::default()
+                            },
+                            &state.shared,
+                        );
                     }
 
                     if let Some(sec) = actions.seek_to_sec {
-                        pipeline.seek_to(sec);
+                        pipeline.seek_to(sec, &state.shared);
                     }
+
+                    if let Some(edit) = actions.note_edit {
+                        if pipeline.is_playing() {
+                            pipeline.stop_playback(&state.shared);
+                        }
+                        pipeline.apply_note_edit(edit);
+                    }
+
+                    if actions.toggle_playback {
+                        pipeline.toggle_playback(&state.shared, state.params.a4_hz.value());
+                    }
+
+                    if actions.confirm_reanalysis {
+                        confirm_reanalysis(
+                            &mut state.reanalysis_pending_confirm,
+                            &mut state.reanalysis_due_at,
+                            &state.params,
+                            &state.clip_job,
+                            &state.reanalysis_job,
+                            &mut pipeline,
+                            ctx,
+                        );
+                    } else if actions.dismiss_reanalysis {
+                        state.reanalysis_pending_confirm = false;
+                        state.reanalysis_due_at = None;
+                    }
+
+                    start_reanalysis_if_due(
+                        &mut state.reanalysis_due_at,
+                        &state.params,
+                        &state.clip_job,
+                        &state.reanalysis_job,
+                        &pipeline,
+                        Instant::now(),
+                        ctx,
+                    );
+                    handle_settings_feedback(
+                        &state.params,
+                        &state.shared,
+                        &mut state.last_preview_at,
+                        &mut state.last_preview_value,
+                        &mut pipeline,
+                        settings_feedback,
+                        Instant::now(),
+                    );
 
                     if actions.copy_midi {
                         let events = pipeline.snapshot().events.to_vec();
@@ -391,9 +606,9 @@ pub fn create(
                     }
 
                     if let Some(ev) = actions.audition_note {
-                        pipeline.trigger_audition(ev);
+                        pipeline.trigger_audition(ev, &state.shared);
                     }
-                    pipeline.pump_audition();
+                    let audition_pending = pipeline.pump_audition(&state.shared);
 
                     let config = pipeline.config();
                     let noise_gate_db = state.params.noise_gate_db.value();
@@ -430,8 +645,8 @@ pub fn create(
                         }
                     }
 
-                    // Multiple dropped files: the last one wins.
-                    if let Some(path) = state.drops.lock().drain(..).next_back() {
+                    // Multiple dropped files: the last supported one wins.
+                    if let Some(path) = state.drop_state.take_paths().pop() {
                         if is_midi_path(&path) {
                             load_midi_path(state, &mut pipeline, &path, config, noise_gate_db, ctx);
                         } else {
@@ -515,6 +730,13 @@ pub fn create(
                         start_dialog(&state.dialogs, DialogKind::ExportMidi, ctx);
                     }
 
+                    if audition_pending
+                        || pipeline.is_playing()
+                        || state.reanalysis_due_at.is_some()
+                    {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+
                     #[cfg(debug_assertions)]
                     {
                         use nih_plug_egui::egui::{Align2, Color32, FontId, Pos2};
@@ -532,26 +754,18 @@ pub fn create(
         },
     )?;
 
-    #[cfg(target_os = "windows")]
     let editor: Box<dyn Editor> = Box::new(EditorWithStandalone {
         inner,
-        drops,
-        shared: editor_shared,
-    });
-    #[cfg(not(target_os = "windows"))]
-    let editor: Box<dyn Editor> = Box::new(EditorWithStandalone {
-        inner,
+        drop_state,
         shared: editor_shared,
     });
     Some(editor)
 }
 
-/// egui-baseview never forwards baseview's OLE drop events, so the baseview child
-/// window is subclassed to accept legacy `WM_DROPFILES` drops instead.
+/// Installs standalone file-drop hooks around the platform editor window.
 struct EditorWithStandalone {
     inner: Box<dyn Editor>,
-    #[cfg(target_os = "windows")]
-    drops: DropQueue,
+    drop_state: Arc<DropState>,
     shared: Arc<AudioShared>,
 }
 
@@ -568,17 +782,38 @@ impl Editor for EditorWithStandalone {
             ParentWindowHandle::Win32Hwnd(hwnd) => Some(*hwnd),
             _ => None,
         };
+        #[cfg(target_os = "macos")]
+        let ns_view = match &parent {
+            ParentWindowHandle::AppKitNsView(ns_view) => Some(*ns_view),
+            _ => None,
+        };
         let handle = self.inner.spawn(parent, context);
         #[cfg(target_os = "windows")]
-        // The baseview window is created synchronously by `spawn`.
         if let Some(hwnd) = hwnd {
-            unsafe { win_drop::install(hwnd, self.drops.clone()) };
+            // The baseview window is created synchronously by `spawn`.
+            unsafe {
+                crate::platform_drop::win_drop::install(
+                    hwnd,
+                    self.drop_state.clone(),
+                    is_standalone,
+                )
+            };
             // DAW hosts own the parent window, so only the standalone (which creates its
             // own top-level window) takes the launcher icon. baseview registers its class
             // with a NULL hIcon, so the exe icon alone never reaches the title bar/taskbar.
             if is_standalone {
                 unsafe { win_icon::install(hwnd) };
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(ns_view) = ns_view {
+            unsafe {
+                crate::platform_drop::mac_drop::install(
+                    ns_view,
+                    self.drop_state.clone(),
+                    is_standalone,
+                )
+            };
         }
         handle
     }
@@ -601,171 +836,6 @@ impl Editor for EditorWithStandalone {
 
     fn param_values_changed(&self) {
         self.inner.param_values_changed()
-    }
-}
-
-/// Direct Win32 FFI for `WM_DROPFILES`; no extra crate needed.
-#[cfg(target_os = "windows")]
-mod win_drop {
-    use super::DropQueue;
-    use parking_lot::Mutex;
-    use std::collections::HashMap;
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use std::path::PathBuf;
-    use std::ptr;
-    use std::sync::OnceLock;
-
-    type Hwnd = *mut core::ffi::c_void;
-    type Hdrop = *mut core::ffi::c_void;
-    type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
-
-    const WM_NCDESTROY: u32 = 0x0082;
-    const WM_DROPFILES: u32 = 0x0233;
-    const GW_CHILD: u32 = 5;
-    const GW_HWNDNEXT: u32 = 2;
-    const GWLP_WNDPROC: i32 = -4;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn CallWindowProcW(
-            prev: WndProc,
-            hwnd: Hwnd,
-            msg: u32,
-            wparam: usize,
-            lparam: isize,
-        ) -> isize;
-        fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
-        fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
-        fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
-        fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
-    }
-
-    #[link(name = "shell32")]
-    extern "system" {
-        fn DragAcceptFiles(hwnd: Hwnd, accept: i32);
-        fn DragFinish(hdrop: Hdrop);
-        fn DragQueryFileW(hdrop: Hdrop, index: u32, buf: *mut u16, max: u32) -> u32;
-    }
-
-    #[link(name = "ole32")]
-    extern "system" {
-        fn RevokeDragDrop(hwnd: Hwnd) -> i32;
-    }
-
-    struct Subclass {
-        old_proc: WndProc,
-        drops: DropQueue,
-    }
-
-    fn subclasses() -> &'static Mutex<HashMap<isize, Subclass>> {
-        static SUBCLASSES: OnceLock<Mutex<HashMap<isize, Subclass>>> = OnceLock::new();
-        SUBCLASSES.get_or_init(Mutex::default)
-    }
-
-    fn class_name(hwnd: Hwnd) -> String {
-        let mut buf = [0u16; 64];
-        let len =
-            unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
-        String::from_utf16_lossy(&buf[..len])
-    }
-
-    /// The baseview window is a direct child of the host's window and is named
-    /// `Baseview-<guid>`.
-    fn find_baseview_child(parent: Hwnd) -> Hwnd {
-        let mut child = unsafe { GetWindow(parent, GW_CHILD) };
-        while !child.is_null() {
-            if class_name(child).starts_with("Baseview-") {
-                return child;
-            }
-            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
-        }
-        ptr::null_mut()
-    }
-
-    /// Called once the baseview window exists; accepts file drops via the legacy
-    /// `WM_DROPFILES` path and forwards other messages to baseview's window proc.
-    pub(super) unsafe fn install(parent: Hwnd, drops: DropQueue) {
-        let parent_is_baseview = class_name(parent).starts_with("Baseview-");
-        let child = find_baseview_child(parent);
-        if child.is_null() {
-            if parent_is_baseview {
-                unsafe {
-                    RevokeDragDrop(parent);
-                    DragAcceptFiles(parent, 1);
-                    subclass(parent, drops);
-                }
-            } else {
-                nih_plug::nih_log!("Notefy: baseview child window not found; file drops disabled");
-            }
-            return;
-        }
-        // baseview's OLE drop target swallows Explorer drops and egui-baseview
-        // never reads its events; drop it so the shell uses WM_DROPFILES. The
-        // standalone's own baseview window sits in the same hit-test chain.
-        unsafe { RevokeDragDrop(child) };
-        if parent_is_baseview {
-            unsafe { RevokeDragDrop(parent) };
-            unsafe { DragAcceptFiles(parent, 1) };
-            unsafe { subclass(parent, drops.clone()) };
-        }
-        unsafe { DragAcceptFiles(child, 1) };
-        unsafe { subclass(child, drops) };
-    }
-
-    unsafe fn subclass(hwnd: Hwnd, drops: DropQueue) {
-        if subclasses().lock().contains_key(&(hwnd as isize)) {
-            return;
-        }
-        let old = unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as *const () as usize as isize)
-        };
-        if old != 0 {
-            subclasses().lock().insert(
-                hwnd as isize,
-                Subclass {
-                    old_proc: unsafe { std::mem::transmute::<isize, WndProc>(old) },
-                    drops,
-                },
-            );
-        }
-    }
-
-    unsafe extern "system" fn wnd_proc(
-        hwnd: Hwnd,
-        msg: u32,
-        wparam: usize,
-        lparam: isize,
-    ) -> isize {
-        let entry = subclasses()
-            .lock()
-            .get(&(hwnd as isize))
-            .map(|entry| (entry.old_proc, entry.drops.clone()));
-        let Some((old_proc, drops)) = entry else {
-            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-        };
-
-        if msg == WM_DROPFILES {
-            let hdrop = wparam as Hdrop;
-            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, ptr::null_mut(), 0) };
-            let mut paths = Vec::with_capacity(count as usize);
-            for index in 0..count {
-                let len = unsafe { DragQueryFileW(hdrop, index, ptr::null_mut(), 0) } as usize;
-                let mut buf = vec![0u16; len + 1];
-                if unsafe { DragQueryFileW(hdrop, index, buf.as_mut_ptr(), buf.len() as u32) } > 0 {
-                    buf.truncate(len);
-                    paths.push(PathBuf::from(OsString::from_wide(&buf)));
-                }
-            }
-            unsafe { DragFinish(hdrop) };
-            drops.lock().extend(paths);
-            return 0;
-        }
-
-        if msg == WM_NCDESTROY {
-            subclasses().lock().remove(&(hwnd as isize));
-        }
-        unsafe { CallWindowProcW(old_proc, hwnd, msg, wparam, lparam) }
     }
 }
 
@@ -846,7 +916,7 @@ mod win_icon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clip::a4_wav_bytes;
+    use crate::clip::{a4_wav_bytes, AnalyzedClip};
     use crate::pipeline::{AudioShared, RING_CAPACITY};
     use std::sync::Weak;
     use std::time::{Duration, Instant};
@@ -854,6 +924,73 @@ mod tests {
     fn make_pipeline() -> UiPipeline {
         let (_prod, cons) = rtrb::RingBuffer::new(RING_CAPACITY);
         UiPipeline::new(cons, &AudioShared::new(48_000.0))
+    }
+
+    fn make_editor_state() -> (EditorUserState, rtrb::Consumer<f32>) {
+        let params = Arc::new(NotefyParams::default());
+        let shared = Arc::new(AudioShared::new(48_000.0));
+        shared.set_standalone(true);
+        let (_pitch_tx, pitch_rx) = rtrb::RingBuffer::new(RING_CAPACITY);
+        let mut pipeline = UiPipeline::new(pitch_rx, &shared);
+        let (audition_tx, audition_rx) =
+            rtrb::RingBuffer::new(crate::audition::AUDITION_RING_CAPACITY);
+        pipeline.set_audition_tx(audition_tx);
+        let samples = (0..48_000)
+            .map(|i| 0.4 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        pipeline.load_analyzed_clip(AnalyzedClip {
+            clip: crate::clip::LoadedClip {
+                name: "recording.wav".to_owned(),
+                sample_rate: 48_000.0,
+                samples,
+            },
+            events: vec![notefy_dsp::NoteEvent {
+                id: 1,
+                midi: 69,
+                start_sec: 0.0,
+                end_sec: 1.0,
+                avg_cents: 0.0,
+                confidence: 1.0,
+                is_active: false,
+            }],
+            duration_sec: 1.0,
+        });
+        let instruments = InstrumentStore::load(None, "");
+        let last_detection_settings = settings::detection_settings(&params);
+        (
+            EditorUserState {
+                ui: NotefyUi::new(),
+                pipeline: Mutex::new(pipeline),
+                shared,
+                params,
+                dialogs: Arc::new(Dialogs::default()),
+                drop_state: Arc::new(DropState::default()),
+                clip_job: Mutex::new(None),
+                instruments,
+                last_instrument_rev: 0,
+                last_detection_settings,
+                reanalysis_due_at: None,
+                reanalysis_pending_confirm: false,
+                reanalysis_job: Mutex::new(false),
+                last_preview_at: None,
+                last_preview_value: None,
+            },
+            audition_rx,
+        )
+    }
+
+    fn wait_for_reanalysis(state: &EditorUserState, pipeline: &mut UiPipeline) {
+        let job = state
+            .clip_job
+            .lock()
+            .take()
+            .expect("re-analysis job started");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while drain_clip_job(&job, pipeline, true) {
+            assert!(Instant::now() < deadline, "re-analysis did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        *state.reanalysis_job.lock() = false;
     }
 
     /// Spawn a job and keep a weak handle to the worker's closure so tests can wait for exit.
@@ -899,7 +1036,7 @@ mod tests {
         // Let the worker queue `Decoding`, `Progress` and `Finished` before the first drain.
         wait_for_worker(&weak);
 
-        assert!(!drain_clip_job(&job, &mut pipeline));
+        assert!(!drain_clip_job(&job, &mut pipeline, false));
         let snap = pipeline.snapshot();
         assert!(snap.loading.is_none());
         // `Finished` restarts the playhead; applying a superseded `Progress` would move it.
@@ -919,7 +1056,7 @@ mod tests {
         let (_weak, job) = spawn_job(b"not audio");
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while drain_clip_job(&job, &mut pipeline) {
+        while drain_clip_job(&job, &mut pipeline, false) {
             assert!(Instant::now() < deadline, "worker never failed");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -980,5 +1117,151 @@ mod tests {
         assert_eq!(snapshot.id, "custom:1");
         assert_eq!(snapshot.name, "Drop D");
         assert_eq!(snapshot.strings, vec![64, 59, 55, 50, 45, 38]);
+    }
+
+    #[test]
+    fn editor_settings_change_debounces_and_reanalyzes_clip() {
+        let (mut state, _audition_rx) = make_editor_state();
+        let mut pipeline = state.pipeline.lock();
+        let loaded_clip = pipeline.loaded_clip().unwrap() as *const _;
+        let now = Instant::now();
+        let changed = settings::DetectionSettings {
+            noise_gate_db: -45.0,
+            ..state.last_detection_settings
+        };
+        update_reanalysis_schedule(
+            &mut state.last_detection_settings,
+            &mut state.reanalysis_due_at,
+            &mut state.reanalysis_pending_confirm,
+            &state.shared,
+            &pipeline,
+            changed,
+            now,
+        );
+        assert_eq!(
+            state.reanalysis_due_at,
+            Some(now + Duration::from_millis(150))
+        );
+        assert!(!start_reanalysis_if_due(
+            &mut state.reanalysis_due_at,
+            &state.params,
+            &state.clip_job,
+            &state.reanalysis_job,
+            &pipeline,
+            now + Duration::from_millis(149),
+            &egui::Context::default(),
+        ));
+        let ctx = egui::Context::default();
+        assert!(start_reanalysis_if_due(
+            &mut state.reanalysis_due_at,
+            &state.params,
+            &state.clip_job,
+            &state.reanalysis_job,
+            &pipeline,
+            now + Duration::from_millis(150),
+            &ctx,
+        ));
+        assert!(*state.reanalysis_job.lock());
+        wait_for_reanalysis(&state, &mut pipeline);
+        assert_eq!(pipeline.loaded_clip().unwrap() as *const _, loaded_clip);
+        assert!(!pipeline.snapshot().events.is_empty());
+    }
+
+    #[test]
+    fn editor_manual_edit_triggers_confirmation_banner_before_reanalysis() {
+        let (mut state, _audition_rx) = make_editor_state();
+        let mut pipeline = state.pipeline.lock();
+        pipeline
+            .apply_note_edit(notefy_ui::NoteEditAction::Create {
+                midi: 60,
+                start_sec: 1.0,
+                end_sec: 1.5,
+            })
+            .unwrap();
+        let changed = settings::DetectionSettings {
+            noise_gate_db: -40.0,
+            ..state.last_detection_settings
+        };
+        update_reanalysis_schedule(
+            &mut state.last_detection_settings,
+            &mut state.reanalysis_due_at,
+            &mut state.reanalysis_pending_confirm,
+            &state.shared,
+            &pipeline,
+            changed,
+            Instant::now(),
+        );
+        assert!(state.reanalysis_pending_confirm);
+        assert!(state.reanalysis_due_at.is_none());
+        assert!(state.clip_job.lock().is_none());
+
+        let ctx = egui::Context::default();
+        confirm_reanalysis(
+            &mut state.reanalysis_pending_confirm,
+            &mut state.reanalysis_due_at,
+            &state.params,
+            &state.clip_job,
+            &state.reanalysis_job,
+            &mut pipeline,
+            &ctx,
+        );
+        assert!(!state.reanalysis_pending_confirm);
+        assert!(!pipeline.has_manual_edits());
+        assert!(state.clip_job.lock().is_some());
+        wait_for_reanalysis(&state, &mut pipeline);
+    }
+
+    #[test]
+    fn editor_settings_preview_throttles_drag_and_plays_on_release() {
+        let (mut state, mut audition_rx) = make_editor_state();
+        let mut pipeline = state.pipeline.lock();
+        let t0 = Instant::now();
+        let feedback = |ms, immediate| settings::SettingsFeedback {
+            preview_duration_ms: Some(ms),
+            immediate,
+            ..Default::default()
+        };
+
+        assert!(handle_settings_feedback(
+            &state.params,
+            &state.shared,
+            &mut state.last_preview_at,
+            &mut state.last_preview_value,
+            &mut pipeline,
+            feedback(20.0, false),
+            t0,
+        ));
+        state
+            .shared
+            .acknowledge_audition_flush(state.shared.audition_flush_epoch());
+        pipeline.pump_audition(&state.shared);
+        assert_eq!(std::iter::from_fn(|| audition_rx.pop().ok()).count(), 960);
+
+        assert!(!handle_settings_feedback(
+            &state.params,
+            &state.shared,
+            &mut state.last_preview_at,
+            &mut state.last_preview_value,
+            &mut pipeline,
+            feedback(40.0, false),
+            t0 + Duration::from_millis(100),
+        ));
+        pipeline.pump_audition(&state.shared);
+        assert!(audition_rx.pop().is_err());
+
+        assert!(handle_settings_feedback(
+            &state.params,
+            &state.shared,
+            &mut state.last_preview_at,
+            &mut state.last_preview_value,
+            &mut pipeline,
+            feedback(40.0, true),
+            t0 + Duration::from_millis(110),
+        ));
+        state
+            .shared
+            .acknowledge_audition_flush(state.shared.audition_flush_epoch());
+        pipeline.pump_audition(&state.shared);
+        assert_eq!(std::iter::from_fn(|| audition_rx.pop().ok()).count(), 1_920);
     }
 }

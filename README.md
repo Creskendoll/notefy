@@ -15,17 +15,25 @@ Free, open-source utility for musicians to convert audio samples and live audio 
 
 - **Pitch & chord detection**: monophonic (1 voice) or polyphonic (1–8 voices) detection with a live note, frequency, cents, and optional confidence HUD.
 - **Piano roll**: time-aligned note timeline with zero-latency audio passthrough and a seek bar.
+- **Note editing**: add, move, resize, and delete notes in Piano Roll and Guitar Tab; adjust selected tab frets with `+` / `-`.
 - **Guitar Tab**: synced tab view with up to three fingering variations, built-in instruments (guitar, bass, and more), and custom tunings you can create, rename, and edit.
 - **Audio & MIDI import**: open or drag-and-drop audio (`.wav`, `.mp3`, `.flac`, `.ogg`) and MIDI (`.mid`, `.midi`) files.
-- **Click-to-audition**: left-click any note block to hear it through the built-in synth.
+- **Note playback**: play detected notes through the built-in synth with `Space` or the toolbar `Play` / `Stop` button.
+- **Click-to-audition**: click any note block to hear it through the built-in synth.
+- **Settings audio previews**: hear `Min Note Duration` and `Noise Gate` changes while adjusting their sliders.
+- **Automatic re-analysis**: detection setting changes re-analyze loaded or recorded audio after a short debounce; manual edits require confirmation before they are discarded.
 - **MIDI export**: save notes as an SMF Format 0 `.mid` file or copy MIDI directly to the clipboard.
-- **Standalone mode**: run without a DAW for file import, tab/piano-roll inspection, note editing, and MIDI export (live recording is disabled in standalone mode).
+- **Standalone mode**: run without a DAW for file import, tab/piano-roll editing, note playback, and MIDI export (live recording is disabled).
+- **Standalone drag-and-drop**: drop audio and MIDI files onto the app on Windows or macOS.
 
 ### Controls
 
-- **Left-click** note: audition note.
-- **Right-click / right-drag** note: delete note.
-- **Ctrl + Right-click**: zoom to fit; **Double-click**: restore auto-framing.
+- **Space** or toolbar **Play / Stop**: play or stop detected notes (disabled while following host transport).
+- **Ctrl/Cmd + O**: open audio; **Ctrl/Cmd + S**: export MIDI.
+- Click note to audition; drag note body to move; drag empty piano-roll space to create.
+- Right-click note to delete; drag note edges to resize. In Guitar Tab, use `+` / `-` to change selected fret.
+- Detection settings re-analyze audio automatically; a confirmation banner protects manual edits.
+- **Ctrl + Right-click**: zoom to fit; double-click piano-key gutter to restore auto-framing.
 - **Ctrl + Wheel / Alt + Wheel**: horizontal / vertical zoom.
 - **Shift + Wheel / Middle-drag**: pan.
 

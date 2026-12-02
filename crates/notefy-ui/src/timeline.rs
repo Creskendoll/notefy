@@ -235,7 +235,10 @@ fn is_black_key(midi: i32) -> bool {
 }
 
 /// Translucent drop-zone shown while a file is dragged over the window.
-fn paint_drop_overlay(painter: &egui::Painter, rect: Rect) {
+fn paint_drop_overlay(painter: &egui::Painter, rect: Rect, hovering_file: bool) {
+    if !hovering_file {
+        return;
+    }
     painter.rect_filled(rect, CornerRadius::same(6), theme::DROP_OVERLAY);
     painter.rect_stroke(
         rect.shrink(2.0),
@@ -1022,9 +1025,9 @@ pub(crate) fn show(
     }
 
     // Drop-zone overlay while files are dragged over the window
-    if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
-        paint_drop_overlay(&painter, canvas_rect);
-    }
+    let hovering_file =
+        snapshot.external_file_hovering || ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    paint_drop_overlay(&painter, canvas_rect, hovering_file);
 
     // Hover tooltip inspection
     if let Some(ev) = &hovered_note {
