@@ -10,6 +10,20 @@ use notefy_dsp::{midi_to_hz, NoteEvent};
 /// Capacity of the plugin's audition ring (≈1.4 s at 48 kHz).
 pub const AUDITION_RING_CAPACITY: usize = 65_536;
 
+/// Sequence playback keeps at most this much audio buffered ahead of the
+/// playhead, so stop/seek stays responsive.
+pub const PLAYBACK_LOOKAHEAD_SEC: f64 = 0.080;
+/// Settings preview tone length for the noise gate.
+pub const GATE_PREVIEW_DURATION_SEC: f64 = 0.200;
+/// Bounds of the linear gain used by the noise-gate preview.
+pub const GATE_PREVIEW_MIN_GAIN: f32 = 0.0001;
+pub const GATE_PREVIEW_MAX_GAIN: f32 = 0.25;
+
+/// Trailing silence generated after the last note before playback stops.
+const PLAYBACK_TAIL_SEC: f64 = 0.050;
+/// Starting at or after `end_sec - PLAYBACK_WRAP_EPS_SEC` wraps to zero.
+const PLAYBACK_WRAP_EPS_SEC: f64 = 0.010;
+
 /// Click-free taper applied to both ends of every audition buffer.
 const FADE_SEC: f32 = 0.005;
 /// Fallback reference-tone length bounds, in seconds.
@@ -18,11 +32,24 @@ const MAX_TONE_SEC: f64 = 2.0;
 /// Fallback tone level, leaving headroom when summed with the dry signal.
 const TONE_GAIN: f32 = 0.2;
 
+/// Streaming state for polyphonic timeline playback.
+#[derive(Default)]
+struct SequencePlayer {
+    events: Vec<NoteEvent>,
+    sample_rate: f32,
+    a4_hz: f32,
+    /// Samples generated so far (also the absolute timeline cursor).
+    cursor: usize,
+    end_sec: f64,
+    active: bool,
+}
+
 /// Pre-renders one note at a time and streams it to the audio thread.
 #[derive(Default)]
 pub struct AuditionPlayer {
     pending: Vec<f32>,
     cursor: usize,
+    sequence: SequencePlayer,
 }
 
 impl AuditionPlayer {
@@ -45,14 +72,17 @@ impl AuditionPlayer {
             clip.map_or(48_000.0, |clip| clip.sample_rate)
         };
 
-        self.pending.clear();
-        self.cursor = 0;
+        self.stop_sequence();
         self.render_tone(&event, host_rate, a4_hz);
     }
 
-    /// Stream as much of the pending buffer as the ring can take; leftovers
-    /// continue on the next UI frame.
+    /// Stream as much of the pending buffer or active sequence as the ring can
+    /// take; leftovers continue on the next UI frame.
     pub fn pump(&mut self, tx: &mut rtrb::Producer<f32>) {
+        if self.sequence.active {
+            self.pump_sequence(tx);
+            return;
+        }
         while self.cursor < self.pending.len() && tx.push(self.pending[self.cursor]).is_ok() {
             self.cursor += 1;
         }
@@ -63,7 +93,158 @@ impl AuditionPlayer {
     }
 
     pub fn is_playing(&self) -> bool {
-        self.cursor < self.pending.len()
+        self.cursor < self.pending.len() || self.sequence.active
+    }
+
+    /// Start streaming playback from `start_sec`. Returns `false` when there is
+    /// nothing to play or the sample rate is unusable.
+    pub fn start_sequence(
+        &mut self,
+        events: &[NoteEvent],
+        start_sec: f64,
+        sample_rate: f32,
+        a4_hz: f32,
+    ) -> bool {
+        let end_sec = events
+            .iter()
+            .map(|ev| ev.end_sec)
+            .filter(|end| end.is_finite())
+            .fold(f64::NEG_INFINITY, f64::max);
+        if events.is_empty()
+            || !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !end_sec.is_finite()
+        {
+            return false;
+        }
+
+        let mut start = if start_sec.is_finite() && start_sec > 0.0 {
+            start_sec
+        } else {
+            0.0
+        };
+        if start >= end_sec - PLAYBACK_WRAP_EPS_SEC {
+            start = 0.0;
+        }
+
+        self.pending.clear();
+        self.cursor = 0;
+        self.sequence.events.clear();
+        self.sequence.events.extend_from_slice(events);
+        self.sequence.sample_rate = sample_rate;
+        self.sequence.a4_hz = if a4_hz.is_finite() && a4_hz > 0.0 {
+            a4_hz
+        } else {
+            440.0
+        };
+        self.sequence.end_sec = end_sec;
+        self.sequence.cursor = (start * f64::from(sample_rate)).round() as usize;
+        self.sequence.active = true;
+        true
+    }
+
+    pub fn stop_sequence(&mut self) {
+        self.sequence.active = false;
+        self.sequence.events.clear();
+        self.sequence.cursor = 0;
+    }
+
+    pub fn is_sequence_playing(&self) -> bool {
+        self.sequence.active
+    }
+
+    /// Playhead position of the audio the listener has actually reached, given
+    /// how many generated samples are still queued in the ring.
+    pub fn sequence_playhead_sec(&self, ring_slots_occupied: usize) -> Option<f64> {
+        if !self.sequence.active {
+            return None;
+        }
+        let heard = self.sequence.cursor.saturating_sub(ring_slots_occupied) as f64
+            / f64::from(self.sequence.sample_rate);
+        Some(heard.clamp(0.0, self.sequence.end_sec))
+    }
+
+    /// Play a sine tone at `a4_hz` for exactly `duration_ms` (no minimum-length
+    /// clamp), at the shared audition level.
+    pub fn trigger_duration_preview(&mut self, duration_ms: f32, sample_rate: f32, a4_hz: f32) {
+        self.render_preview(
+            f64::from(duration_ms) / 1000.0,
+            TONE_GAIN,
+            sample_rate,
+            a4_hz,
+        );
+    }
+
+    /// Play a 200 ms sine tone at `a4_hz` with the noise gate's linear gain.
+    pub fn trigger_gate_preview(&mut self, noise_gate_db: f32, sample_rate: f32, a4_hz: f32) {
+        let gain = if noise_gate_db.is_finite() {
+            10_f32
+                .powf(noise_gate_db / 20.0)
+                .clamp(GATE_PREVIEW_MIN_GAIN, GATE_PREVIEW_MAX_GAIN)
+        } else {
+            GATE_PREVIEW_MIN_GAIN
+        };
+        self.render_preview(GATE_PREVIEW_DURATION_SEC, gain, sample_rate, a4_hz);
+    }
+
+    fn render_preview(&mut self, duration_sec: f64, gain: f32, sample_rate: f32, a4_hz: f32) {
+        // Preview replaces any sequence audio so it stays audible on its own.
+        self.stop_sequence();
+        self.pending.clear();
+        self.cursor = 0;
+        let a4_hz = if a4_hz.is_finite() && a4_hz > 0.0 {
+            a4_hz
+        } else {
+            440.0
+        };
+        self.render_sine(a4_hz, duration_sec, gain, sample_rate);
+    }
+
+    fn pump_sequence(&mut self, tx: &mut rtrb::Producer<f32>) {
+        let capacity = tx.buffer().capacity();
+        let sample_rate = f64::from(self.sequence.sample_rate);
+        let lookahead = ((PLAYBACK_LOOKAHEAD_SEC * sample_rate) as usize).max(1);
+
+        while self.sequence.active {
+            let occupied = capacity - tx.slots();
+            if occupied >= lookahead {
+                break;
+            }
+            let t = self.sequence.cursor as f64 / sample_rate;
+            if t >= self.sequence.end_sec + PLAYBACK_TAIL_SEC {
+                self.stop_sequence();
+                break;
+            }
+
+            let mut sum = 0.0_f32;
+            let mut voices = 0_usize;
+            for ev in &self.sequence.events {
+                if !(ev.start_sec <= t && t < ev.end_sec) {
+                    continue;
+                }
+                let cents = if ev.avg_cents.is_finite() {
+                    ev.avg_cents
+                } else {
+                    0.0
+                };
+                let freq = midi_to_hz(ev.midi as f32 + cents / 100.0, self.sequence.a4_hz);
+                if !freq.is_finite() || freq <= 0.0 {
+                    continue;
+                }
+                let local_t = t - ev.start_sec;
+                let phase = std::f64::consts::TAU * f64::from(freq) * local_t;
+                let env = fade_envelope(local_t, ev.end_sec - ev.start_sec, sample_rate);
+                sum += phase.sin() as f32 * TONE_GAIN * env;
+                voices += 1;
+            }
+            if voices > 1 {
+                sum /= (voices as f32).sqrt();
+            }
+            if tx.push(sum.clamp(-1.0, 1.0)).is_err() {
+                break;
+            }
+            self.sequence.cursor += 1;
+        }
     }
 
     fn render_tone(&mut self, event: &NoteEvent, host_rate: f32, a4_hz: f32) {
@@ -86,38 +267,59 @@ impl AuditionPlayer {
             440.0
         };
         let freq = midi_to_hz(event.midi as f32 + cents / 100.0, a4_hz);
-        if !freq.is_finite() || freq <= 0.0 {
+        self.render_sine(freq, duration, TONE_GAIN, host_rate);
+    }
+
+    /// Render one fixed-pitch tone; invalid inputs leave the buffer empty.
+    fn render_sine(&mut self, freq_hz: f32, duration_sec: f64, gain: f32, sample_rate: f32) {
+        self.pending.clear();
+        self.cursor = 0;
+        if !freq_hz.is_finite()
+            || freq_hz <= 0.0
+            || !duration_sec.is_finite()
+            || duration_sec <= 0.0
+            || !sample_rate.is_finite()
+            || sample_rate <= 0.0
+        {
             return;
         }
 
-        let out_len = (duration * f64::from(host_rate)).round() as usize;
+        let out_len = (duration_sec * f64::from(sample_rate)).round() as usize;
         if out_len == 0 {
             return;
         }
+        let rate = f64::from(sample_rate);
         self.pending.reserve(out_len);
-        let step = std::f32::consts::TAU * freq / host_rate;
+        let step = std::f64::consts::TAU * f64::from(freq_hz) / rate;
         for i in 0..out_len {
-            let sample = (step * i as f32).sin() * TONE_GAIN;
-            self.pending.push(sample * fade(i, out_len, host_rate));
+            let env = fade_envelope(i as f64 / rate, duration_sec, rate);
+            self.pending
+                .push((step * i as f64).sin() as f32 * gain * env);
         }
     }
 }
 
-/// Raised-cosine (cosine) fade envelope: 0 at the first/last sample, 1 once
-/// `FADE_SEC` has elapsed.
-fn fade(index: usize, len: usize, sample_rate: f32) -> f32 {
-    if len < 2 {
+/// Raised-cosine taper over `min(5 ms, duration / 4)` at both ends of a note.
+/// Returns 0 at the note edges and 1 outside the fade region.
+fn fade_envelope(local_sec: f64, duration_sec: f64, sample_rate: f64) -> f32 {
+    if !duration_sec.is_finite()
+        || duration_sec <= 0.0
+        || !sample_rate.is_finite()
+        || sample_rate <= 0.0
+    {
         return 0.0;
     }
-    let fade_len = (FADE_SEC * sample_rate) as usize;
-    if fade_len == 0 {
+    let fade_sec = (f64::from(FADE_SEC)).min(duration_sec * 0.25);
+    if fade_sec <= 0.0 {
         return 1.0;
     }
-    let edge = index.min(len - 1 - index).min(fade_len);
-    if edge >= fade_len {
+    let edge = local_sec.min(duration_sec - local_sec);
+    if edge <= 0.0 {
+        0.0
+    } else if edge >= fade_sec {
         1.0
     } else {
-        0.5 - 0.5 * (std::f32::consts::PI * edge as f32 / fade_len as f32).cos()
+        (0.5 - 0.5 * (std::f64::consts::PI * edge / fade_sec).cos()) as f32
     }
 }
 
@@ -239,6 +441,203 @@ mod tests {
         assert!(received
             .iter()
             .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    }
+
+    const RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
+
+    fn peak(buf: &[f32]) -> f32 {
+        buf.iter().fold(0.0_f32, |max, s| max.max(s.abs()))
+    }
+
+    fn render_sequence(
+        events: &[NoteEvent],
+        start_sec: f64,
+        rate: f32,
+    ) -> (Vec<f32>, AuditionPlayer) {
+        let (mut tx, mut rx) = rtrb::RingBuffer::new(AUDITION_RING_CAPACITY);
+        let mut player = AuditionPlayer::new();
+        assert!(player.start_sequence(events, start_sec, rate, 440.0));
+        let mut out = Vec::new();
+        while player.is_sequence_playing() {
+            player.pump(&mut tx);
+            while let Ok(sample) = rx.pop() {
+                out.push(sample);
+            }
+        }
+        while let Ok(sample) = rx.pop() {
+            out.push(sample);
+        }
+        (out, player)
+    }
+
+    #[test]
+    fn duration_preview_exact_20ms_and_10ms_fade() {
+        let mut player = AuditionPlayer::new();
+        player.trigger_duration_preview(20.0, SR, 440.0);
+        assert_eq!(player.pending.len(), 960);
+        assert_eq!(player.pending[0], 0.0);
+        assert!(player.pending[959].abs() < 1e-3);
+        assert!((peak(&player.pending) - TONE_GAIN).abs() <= 0.005);
+        // 5 ms fade at 48 kHz means the first 240 samples are attenuated.
+        assert!(player.pending[..240].iter().all(|s| s.abs() <= TONE_GAIN));
+
+        player.trigger_duration_preview(10.0, SR, 440.0);
+        assert_eq!(player.pending.len(), 480);
+        assert_eq!(player.pending[0], 0.0);
+        assert!(player.pending[479].abs() < 1e-3);
+        // 10 ms notes fade over 2.5 ms; full level is reached before the middle.
+        let middle = &player.pending[230..250];
+        assert!((peak(middle) - TONE_GAIN).abs() <= 0.005);
+        assert!(player.pending[60].abs() < TONE_GAIN);
+    }
+
+    #[test]
+    fn duration_preview_rejects_invalid_inputs() {
+        for (duration_ms, rate) in [
+            (f32::NAN, SR),
+            (0.0, SR),
+            (-5.0, SR),
+            (20.0, 0.0),
+            (20.0, -48_000.0),
+            (20.0, f32::NAN),
+            (20.0, f32::INFINITY),
+        ] {
+            let mut player = AuditionPlayer::new();
+            player.trigger_duration_preview(duration_ms, rate, 440.0);
+            assert!(player.pending.is_empty(), "{duration_ms} ms at {rate} Hz");
+            assert!(!player.is_playing());
+        }
+    }
+
+    #[test]
+    fn gate_preview_amplitude_matches_db() {
+        let mut player = AuditionPlayer::new();
+        player.trigger_gate_preview(-20.0, SR, 440.0);
+        assert_near_count(player.pending.len(), 9_600);
+        assert!((peak(&player.pending) - 0.100).abs() <= 0.002);
+        assert_eq!(player.pending[0], 0.0);
+        assert!(player.pending[9_599].abs() < 1e-3);
+
+        player.trigger_gate_preview(-50.0, SR, 440.0);
+        assert_near_count(player.pending.len(), 9_600);
+        assert!((peak(&player.pending) - 0.00316).abs() <= 0.0002);
+    }
+
+    #[test]
+    fn gate_preview_clamps_extremes() {
+        for db in [-80.0, -200.0, 0.0, 100.0, f32::NEG_INFINITY, f32::NAN] {
+            let mut player = AuditionPlayer::new();
+            player.trigger_gate_preview(db, SR, 440.0);
+            let level = peak(&player.pending);
+            assert!(level.is_finite(), "{db} dB produced non-finite audio");
+            assert!(level >= GATE_PREVIEW_MIN_GAIN * 0.99, "{db} dB: {level}");
+            assert!(level <= GATE_PREVIEW_MAX_GAIN * 1.01, "{db} dB: {level}");
+            assert!(player.pending.iter().all(|s| s.is_finite()));
+        }
+    }
+
+    #[test]
+    fn sequence_single_note_matches_audition_pitch_and_gain() {
+        for rate in RATES {
+            let (buf, player) = render_sequence(&[note(0.0, 0.5)], 0.0, rate);
+            assert!(!player.is_sequence_playing());
+            assert!(player.sequence_playhead_sec(0).is_none());
+
+            let sr = f64::from(rate);
+            assert_near_count(buf.len(), ((0.5 + PLAYBACK_TAIL_SEC) * sr) as usize);
+            assert_eq!(buf[0], 0.0);
+            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            assert!(
+                (peak(&buf) - TONE_GAIN).abs() <= 0.005,
+                "peak {} at {rate} Hz",
+                peak(&buf)
+            );
+
+            let from = (0.010 * sr) as usize;
+            let to = (0.490 * sr) as usize;
+            let crossings = buf[from..to]
+                .windows(2)
+                .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
+                .count();
+            let expected = 440.0 * (to - from) as f64 / sr;
+            assert!(
+                (crossings as f64 - expected).abs() <= 2.0,
+                "expected ~{expected} crossings at {rate} Hz, got {crossings}"
+            );
+
+            // The tone spans 0.5 s; the rest is the auto-stop tail.
+            let audible_end = buf.iter().rposition(|s| s.abs() > 1e-3).unwrap();
+            let tone_sec = (audible_end as f64 + 1.0) / sr;
+            assert!(
+                (tone_sec - 0.5).abs() <= 0.002,
+                "tone ended at {tone_sec} s at {rate} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn sequence_8_voices_never_clips_or_emits_nan() {
+        let chord: Vec<NoteEvent> = [60_u8, 64, 67, 71, 72, 76, 79, 83]
+            .into_iter()
+            .map(|midi| NoteEvent {
+                midi,
+                ..note(0.0, 1.0)
+            })
+            .collect();
+        for rate in RATES {
+            let (buf, _) = render_sequence(&chord, 0.0, rate);
+            assert!(!buf.is_empty());
+            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            assert!(peak(&buf) > 0.05, "silent chord at {rate} Hz");
+        }
+    }
+
+    #[test]
+    fn sequence_wraps_to_zero_at_end() {
+        let events = [note(0.0, 4.0)];
+        for rate in RATES {
+            let mut player = AuditionPlayer::new();
+            for start in [4.0, 4.5, 3.99] {
+                assert!(player.start_sequence(&events, start, rate, 440.0));
+                assert_eq!(player.sequence_playhead_sec(0), Some(0.0), "start {start}");
+            }
+            assert!(player.start_sequence(&events, 1.5, rate, 440.0));
+            let playhead = player.sequence_playhead_sec(0).unwrap();
+            assert!((playhead - 1.5).abs() < 1e-9, "playhead {playhead}");
+
+            assert!(!player.start_sequence(&[], 0.0, rate, 440.0));
+            assert!(!player.start_sequence(&events, 0.0, 0.0, 440.0));
+        }
+    }
+
+    #[test]
+    fn sequence_auto_stops_after_last_note() {
+        for rate in RATES {
+            let (buf, player) = render_sequence(&[note(0.0, 0.2)], 0.0, rate);
+            assert!(!player.is_sequence_playing());
+            let sr = f64::from(rate);
+            assert_near_count(buf.len(), ((0.2 + PLAYBACK_TAIL_SEC) * sr) as usize);
+
+            let tail_start = (0.2 * sr) as usize;
+            assert!(buf[tail_start..].iter().all(|s| s.abs() < 1e-3));
+        }
+    }
+
+    #[test]
+    fn sequence_lookahead_bounds_ring_occupancy() {
+        let events = [note(0.0, 2.0)];
+        for rate in RATES {
+            let (mut tx, _rx) = rtrb::RingBuffer::new(AUDITION_RING_CAPACITY);
+            let mut player = AuditionPlayer::new();
+            assert!(player.start_sequence(&events, 0.0, rate, 440.0));
+            player.pump(&mut tx);
+
+            let occupied = AUDITION_RING_CAPACITY - tx.slots();
+            let lookahead = (PLAYBACK_LOOKAHEAD_SEC * f64::from(rate)) as usize;
+            assert_eq!(occupied, lookahead, "ring occupancy at {rate} Hz");
+            let heard = player.sequence_playhead_sec(occupied).unwrap();
+            assert!(heard.abs() < 1e-9, "heard {heard} at {rate} Hz");
+        }
     }
 
     #[test]
