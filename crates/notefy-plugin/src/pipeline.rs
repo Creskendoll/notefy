@@ -13,6 +13,10 @@ use crate::clip::{AnalyzedClip, LoadedClip};
 pub const RING_CAPACITY: usize = 256;
 /// Default seconds of continuous silence before free-play auto-stops.
 pub const DEFAULT_SILENCE_STOP_SEC: f64 = 3.0;
+/// Lock-free ring for mono live-audio capture (~1.36 s at 48 kHz).
+pub const AUDIO_CAPTURE_RING_CAPACITY: usize = 65_536;
+/// Maximum live audio retained for re-analysis.
+pub const MAX_LIVE_AUDIO_SEC: f64 = 600.0;
 const STALL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Atomics shared between the audio thread and editor thread (no locks).
@@ -22,6 +26,8 @@ pub struct AudioShared {
     pub dropped_frames: AtomicU32,
     /// Host transport state, written every `process()` call.
     pub host_playing: AtomicBool,
+    /// Bumped by the UI thread when the audition ring must be drained.
+    pub audition_flush_epoch: AtomicU32,
     is_standalone: AtomicBool,
 }
 
@@ -32,6 +38,7 @@ impl AudioShared {
             reset_epoch: AtomicU32::new(0),
             dropped_frames: AtomicU32::new(0),
             host_playing: AtomicBool::new(true),
+            audition_flush_epoch: AtomicU32::new(0),
             is_standalone: AtomicBool::new(false),
         }
     }
@@ -51,6 +58,15 @@ impl AudioShared {
 
     pub fn epoch(&self) -> u32 {
         self.reset_epoch.load(Ordering::Acquire)
+    }
+
+    /// Asks the audio thread to drain the audition ring before its next mix.
+    pub fn bump_audition_flush(&self) {
+        self.audition_flush_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn audition_flush_epoch(&self) -> u32 {
+        self.audition_flush_epoch.load(Ordering::Acquire)
     }
 
     pub fn record_drop(&self) {
@@ -119,6 +135,16 @@ pub struct UiPipeline {
     silence_stop_sec: f64,
     audition_tx: Option<rtrb::Producer<f32>>,
     audition_player: AuditionPlayer,
+    /// UI half of the live-audio capture ring, installed by the editor.
+    audio_capture_rx: Option<rtrb::Consumer<f32>>,
+    /// Mono live samples retained for zero-decode re-analysis.
+    #[allow(dead_code)] // Read by Wave 2 re-analysis wiring.
+    live_audio: Vec<f32>,
+    #[allow(dead_code)]
+    live_audio_sample_rate: f32,
+    /// True once the user edits a note; re-analysis then needs confirmation.
+    #[allow(dead_code)]
+    has_manual_edits: bool,
 }
 
 impl UiPipeline {
@@ -149,6 +175,10 @@ impl UiPipeline {
             silence_stop_sec: DEFAULT_SILENCE_STOP_SEC,
             audition_tx: None,
             audition_player: AuditionPlayer::new(),
+            audio_capture_rx: None,
+            live_audio: Vec::new(),
+            live_audio_sample_rate: sample_rate,
+            has_manual_edits: false,
         }
     }
 
@@ -280,6 +310,9 @@ impl UiPipeline {
             accidental_style: self.config.accidental_style,
             follow_host: self.follow_host,
             loading: self.loading.clone(),
+            is_playing: false,
+            reanalysis_pending_confirm: false,
+            external_file_hovering: false,
         }
     }
 
@@ -432,6 +465,11 @@ impl UiPipeline {
     /// Hand over the UI half of the audition ring (called once from `editor::create`).
     pub fn set_audition_tx(&mut self, tx: rtrb::Producer<f32>) {
         self.audition_tx = Some(tx);
+    }
+
+    /// Hand over the UI half of the live-audio capture ring.
+    pub fn set_audio_capture_rx(&mut self, rx: rtrb::Consumer<f32>) {
+        self.audio_capture_rx = Some(rx);
     }
 
     /// Render the clicked note: the clip slice when a clip is loaded, else a

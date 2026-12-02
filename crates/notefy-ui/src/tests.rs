@@ -179,6 +179,9 @@ fn base_snapshot(now_sec: f64) -> VisualizerSnapshot<'static> {
         accidental_style: AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     }
 }
 
@@ -206,6 +209,9 @@ fn double_click_restores_auto_framing() {
         accidental_style: AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     };
 
     let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
@@ -291,6 +297,9 @@ fn ctrl_wheel_compresses_and_zooms_horizontal_timeline() {
         accidental_style: AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     };
 
     let wheel = |delta_y: f32| {
@@ -912,6 +921,9 @@ fn note_snapshot(events: &[NoteEvent]) -> VisualizerSnapshot<'_> {
         accidental_style: AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     }
 }
 
@@ -1245,6 +1257,9 @@ fn show_survives_hostile_snapshots() {
         accidental_style: AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     };
     let _ = run_frame(&ctx, &mut ui, &empty, zero_rect, vec![]);
     let _ = run_frame(&ctx, &mut ui, &empty, normal_rect, vec![]);
@@ -1299,6 +1314,9 @@ fn show_survives_hostile_snapshots() {
         accidental_style: AccidentalStyle::Flats,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     };
     let _ = run_frame(&ctx, &mut ui, &hostile, normal_rect, vec![]);
 
@@ -1325,6 +1343,9 @@ fn show_survives_hostile_snapshots() {
         accidental_style: AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     };
     let t0 = Instant::now();
     let _ = run_frame(&ctx, &mut ui, &huge_snap, normal_rect, vec![]);
@@ -1763,6 +1784,9 @@ fn tab_snapshot(events: &[NoteEvent]) -> VisualizerSnapshot<'_> {
         accidental_style: AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     }
 }
 

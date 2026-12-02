@@ -51,6 +51,9 @@ fn snapshot(events: &[NoteEvent], now_sec: f64) -> VisualizerSnapshot<'_> {
         accidental_style: notefy_dsp::AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     }
 }
 

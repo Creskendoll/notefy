@@ -4,6 +4,9 @@ use std::collections::VecDeque;
 
 use crate::types::NoteEvent;
 
+/// Shortest duration a manually created or edited note may have.
+pub const MIN_EDIT_NOTE_SEC: f64 = 0.020;
+
 pub struct NoteHistory {
     events: VecDeque<NoteEvent>,
     max_events: usize,
@@ -166,6 +169,82 @@ impl NoteHistory {
             }
             None => false,
         }
+    }
+
+    /// Smallest unused id, always at least `1`.
+    pub fn next_free_id(&self) -> u64 {
+        self.events
+            .iter()
+            .map(|ev| ev.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1)
+    }
+
+    /// Inserts a completed manual note at the sorted position by `start_sec`.
+    ///
+    /// Bounds are clamped (`start_sec >= 0.0`, `end_sec >= start_sec + MIN_EDIT_NOTE_SEC`,
+    /// `midi <= 127`); `id == 0` or a colliding id is replaced by `next_free_id()`.
+    /// Returns the assigned id, or `None` if either bound is non-finite.
+    pub fn insert_manual_note(&mut self, mut ev: NoteEvent) -> Option<u64> {
+        if !ev.start_sec.is_finite() || !ev.end_sec.is_finite() {
+            return None;
+        }
+        ev.start_sec = ev.start_sec.max(0.0);
+        ev.end_sec = ev.end_sec.max(ev.start_sec + MIN_EDIT_NOTE_SEC);
+        ev.midi = ev.midi.min(127);
+        ev.avg_cents = if ev.avg_cents.is_finite() {
+            ev.avg_cents
+        } else {
+            0.0
+        };
+        ev.confidence = if ev.confidence.is_finite() {
+            ev.confidence.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        ev.is_active = false;
+        if ev.id == 0 || self.events.iter().any(|e| e.id == ev.id) {
+            ev.id = self.next_free_id();
+        }
+
+        let id = ev.id;
+        let idx = self.events.partition_point(|e| e.start_sec <= ev.start_sec);
+        self.events.insert(idx, ev);
+        self.evict_over_cap();
+        Some(id)
+    }
+
+    /// Updates pitch and time bounds of the completed note with `id`, re-sorting if
+    /// `start_sec` moved. Returns `false` for an unknown/active note or non-finite bounds.
+    pub fn update_note(&mut self, id: u64, midi: u8, start_sec: f64, end_sec: f64) -> bool {
+        if !start_sec.is_finite() || !end_sec.is_finite() {
+            return false;
+        }
+        let Some(pos) = self.events.iter().position(|ev| ev.id == id) else {
+            return false;
+        };
+        if self.events[pos].is_active {
+            return false;
+        }
+
+        let start = start_sec.max(0.0);
+        let end = end_sec.max(start + MIN_EDIT_NOTE_SEC);
+        let moved = self.events[pos].start_sec != start;
+        {
+            let ev = &mut self.events[pos];
+            ev.midi = midi.min(127);
+            ev.start_sec = start;
+            ev.end_sec = end;
+        }
+
+        if moved {
+            let ev = self.events.remove(pos).expect("position came from iter");
+            let idx = self.events.partition_point(|e| e.start_sec <= ev.start_sec);
+            self.events.insert(idx, ev);
+        }
+        true
     }
 
     /// Drops everything, including the active event.
@@ -490,6 +569,91 @@ mod tests {
         assert_eq!(h.events()[0].end_sec, 0.4);
         assert!(h.events()[1].is_active);
         assert_eq!(h.active().unwrap().id, 2);
+    }
+
+    fn manual(id: u64, midi: u8, start: f64, end: f64) -> NoteEvent {
+        NoteEvent {
+            id,
+            midi,
+            start_sec: start,
+            end_sec: end,
+            avg_cents: 0.0,
+            confidence: 0.0,
+            is_active: true,
+        }
+    }
+
+    #[test]
+    fn insert_manual_note_maintains_sorted_order() {
+        let mut h = NoteHistory::new_permanent();
+        let a = h.insert_manual_note(manual(0, 60, 2.0, 2.5)).unwrap();
+        let b = h.insert_manual_note(manual(0, 62, 0.5, 1.0)).unwrap();
+        let c = h.insert_manual_note(manual(0, 64, 1.5, 1.4)).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_ne!(a, c);
+
+        let evs = h.events();
+        let starts: Vec<f64> = evs.iter().map(|e| e.start_sec).collect();
+        assert_eq!(starts, vec![0.5, 1.5, 2.0]);
+        assert!(evs.iter().all(|e| !e.is_active));
+        assert!(evs
+            .iter()
+            .all(|e| e.end_sec >= e.start_sec + MIN_EDIT_NOTE_SEC));
+    }
+
+    #[test]
+    fn update_note_resorts_on_start_change() {
+        let mut h = NoteHistory::new_permanent();
+        let first = h.insert_manual_note(manual(0, 60, 0.0, 0.5)).unwrap();
+        h.insert_manual_note(manual(0, 62, 1.0, 1.5)).unwrap();
+        h.insert_manual_note(manual(0, 64, 2.0, 2.5)).unwrap();
+
+        assert!(h.update_note(first, 65, 3.0, 3.4));
+
+        let evs = h.events();
+        let ids: Vec<u64> = evs.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![first + 1, first + 2, first]);
+        let moved = evs.last().unwrap();
+        assert_eq!(moved.midi, 65);
+        assert_eq!(moved.start_sec, 3.0);
+        assert_eq!(moved.end_sec, 3.4);
+    }
+
+    #[test]
+    fn update_note_rejects_active_and_non_finite() {
+        let mut h = NoteHistory::new_permanent();
+        h.begin_event(mk_event(7, 1.0, 1.5));
+        assert!(!h.update_note(7, 60, 2.0, 2.5));
+        assert_eq!(h.events()[0].start_sec, 1.0);
+
+        h.begin_event(mk_event(8, 5.0, 5.5));
+        h.close_active(5.5);
+        assert!(!h.update_note(8, 60, f64::NAN, 6.0));
+        assert!(!h.update_note(8, 60, 5.0, f64::INFINITY));
+        assert!(!h.update_note(99, 60, 5.0, 6.0));
+        assert_eq!(h.events()[1].start_sec, 5.0);
+        assert_eq!(h.events()[1].end_sec, 5.5);
+    }
+
+    #[test]
+    fn next_free_id_never_collides() {
+        let mut h = NoteHistory::new_permanent();
+        assert_eq!(h.next_free_id(), 1);
+        assert_eq!(h.insert_manual_note(manual(0, 60, 0.0, 0.5)), Some(1));
+        assert_eq!(h.insert_manual_note(manual(10, 62, 1.0, 1.5)), Some(10));
+        assert_eq!(h.insert_manual_note(manual(0, 64, 2.0, 2.5)), Some(11));
+        assert_eq!(h.next_free_id(), 12);
+
+        // Explicit id 12 now collides with the next free id and gets reassigned.
+        assert_eq!(h.insert_manual_note(manual(12, 65, 3.0, 3.5)), Some(12));
+        assert_eq!(h.insert_manual_note(manual(12, 67, 4.0, 4.5)), Some(13));
+
+        let mut ids: Vec<u64> = h.events().iter().map(|e| e.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), h.len());
+        assert_eq!(h.next_free_id(), 14);
     }
 
     #[test]

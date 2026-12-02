@@ -286,6 +286,9 @@ fn active_rows_highlight_every_sounding_note() {
         accidental_style: notefy_dsp::AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     };
     let midis: Vec<u8> = active_row_midis(poly.active_notes, poly.active_note).collect();
     assert_eq!(midis, vec![60, 64, 67], "all sounding rows light up");
@@ -701,6 +704,9 @@ fn scrollbar_drag_scrubs_view_start_sec() {
         accidental_style: notefy_dsp::AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     };
 
     let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot(), screen, vec![], Some(0.0));
@@ -801,6 +807,9 @@ fn user_zoom_survives_frames_and_long_recording_fits() {
         accidental_style: notefy_dsp::AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     };
 
     let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot(), screen, vec![], Some(0.0));
@@ -871,6 +880,9 @@ fn offscreen_live_indicators_only_show_while_playhead_moves() {
         accidental_style: notefy_dsp::AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     };
     ui.state.auto_focus = false;
     ui.state.follow_live = false;
@@ -908,6 +920,9 @@ fn seek_bar_click_and_drag_emits_seek_to_sec() {
         accidental_style: notefy_dsp::AccidentalStyle::Sharps,
         follow_host: true,
         loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
     };
 
     let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.0));

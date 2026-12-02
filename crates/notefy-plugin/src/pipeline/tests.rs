@@ -824,3 +824,15 @@ fn fail_clip_load_resumes_live_capture() {
     assert!(!snap.events[0].is_active);
     assert!(snap.now_sec < 1.0, "auto-stop rewound to {}", snap.now_sec);
 }
+
+#[test]
+fn audio_shared_flush_epoch_increments() {
+    let shared = AudioShared::new(SR);
+    assert_eq!(shared.audition_flush_epoch(), 0);
+
+    shared.bump_audition_flush();
+    assert_eq!(shared.audition_flush_epoch(), 1);
+
+    shared.bump_audition_flush();
+    assert_eq!(shared.audition_flush_epoch(), 2);
+}

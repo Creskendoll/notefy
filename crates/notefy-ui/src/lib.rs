@@ -40,6 +40,12 @@ pub struct VisualizerSnapshot<'a> {
     pub follow_host: bool,
     /// Present while an opened or dragged-in audio file is being processed.
     pub loading: Option<LoadingProgress>,
+    /// True while polyphonic timeline playback is running.
+    pub is_playing: bool,
+    /// True when a detection setting changed while manual edits exist.
+    pub reanalysis_pending_confirm: bool,
+    /// True while an external file hovers over the standalone window.
+    pub external_file_hovering: bool,
 }
 
 /// An audio file dropped onto the window; the host decodes it.
@@ -68,6 +74,24 @@ impl DroppedAudio {
     }
 }
 
+/// A manual note edit emitted by the Piano Roll or Guitar Tab.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NoteEditAction {
+    /// Create a completed note; the host assigns the final id.
+    Create {
+        midi: u8,
+        start_sec: f64,
+        end_sec: f64,
+    },
+    /// Update an existing completed note's pitch and/or time bounds.
+    Update {
+        id: u64,
+        midi: u8,
+        start_sec: f64,
+        end_sec: f64,
+    },
+}
+
 /// Requests the host of the UI (plugin / preview) must apply.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct UiActions {
@@ -93,6 +117,14 @@ pub struct UiActions {
     pub select_tab_variant: Option<usize>,
     /// Instrument-management request emitted by the Tab panel.
     pub instrument_action: Option<InstrumentAction>,
+    /// User toggled playback (Space or toolbar Play/Stop).
+    pub toggle_playback: bool,
+    /// Manual note edit emitted by the Piano Roll or Guitar Tab.
+    pub note_edit: Option<NoteEditAction>,
+    /// User accepted re-analysis and discarding manual edits.
+    pub confirm_reanalysis: bool,
+    /// User chose to keep manual edits and skip re-analysis.
+    pub dismiss_reanalysis: bool,
 }
 
 pub(crate) struct NotefyViewState {
