@@ -1215,6 +1215,44 @@ fn piano_drag_edges_resize_note_with_min_duration() {
 }
 
 #[test]
+fn piano_drag_left_edge_on_short_note_near_zero_does_not_panic() {
+    let events = [mk_event(1, 60, 0.0, 0.01, false)];
+    let (ctx, mut ui, screen, snapshot) = piano_setup(&events);
+    // Zoom in so the 10 ms note is wider than 14 px and edge-resizable.
+    ui.state.view_span_sec = 0.5;
+    ui.state.view_start_sec = 0.0;
+    let canvas = ui.state.last_canvas_rect;
+    let pos = |t: f64, midi: u8| {
+        Pos2::new(
+            time_to_x(t, 0.5, 0.5, canvas),
+            midi_to_y(midi as f32, 48.0, 72.0, canvas),
+        )
+    };
+    let act = piano_drag(
+        &ctx,
+        &mut ui,
+        &snapshot,
+        screen,
+        pos(0.002, 60),
+        pos(0.2, 60),
+        1.0,
+    );
+    match act.note_edit {
+        Some(crate::NoteEditAction::Update {
+            id,
+            start_sec,
+            end_sec,
+            ..
+        }) => {
+            assert_eq!(id, 1);
+            assert!(start_sec.abs() < 0.01, "start={start_sec}");
+            assert!((end_sec - 0.01).abs() < 0.01, "end={end_sec}");
+        }
+        other => panic!("expected left-edge Update, got {other:?}"),
+    }
+}
+
+#[test]
 fn piano_active_note_cannot_be_edited() {
     let events = [mk_event(1, 60, 2.0, 4.0, true)];
     let (ctx, mut ui, screen, snapshot) = piano_setup(&events);

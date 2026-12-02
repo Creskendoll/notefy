@@ -732,7 +732,7 @@ pub(crate) fn show(
                     d.current_midi = y_to_midi(pos.y, canvas_rect, lo, hi);
                 }
                 PianoDragKind::ResizeLeft { orig_end, .. } => {
-                    d.current_start = t.clamp(0.0, orig_end - MIN_EDIT_NOTE_SEC);
+                    d.current_start = t.clamp(0.0, (orig_end - MIN_EDIT_NOTE_SEC).max(0.0));
                     d.current_end = orig_end;
                 }
                 PianoDragKind::ResizeRight { orig_start, .. } => {
