@@ -54,8 +54,13 @@ impl TrackerConfig {
         } else {
             def.release_hang_ms
         };
+        self.a4_hz = if self.a4_hz.is_finite() && self.a4_hz > 0.0 {
+            self.a4_hz
+        } else {
+            def.a4_hz
+        };
         self.hysteresis_cents = if self.hysteresis_cents.is_finite() {
-            self.hysteresis_cents.max(0.0)
+            self.hysteresis_cents.clamp(0.0, 100.0)
         } else {
             def.hysteresis_cents
         };
@@ -268,7 +273,7 @@ impl NoteTracker {
         self.last_ts = Some(frame.timestamp_samples);
         self.now_sec = t;
 
-        self.enforce_max_voices(prev_t, history);
+        self.enforce_max_voices(history);
 
         let valid = self.validate_frame(frame);
         if self.config.max_voices == 1 {
@@ -388,9 +393,9 @@ impl NoteTracker {
         Some((midi_f, v.confidence.clamp(0.0, 1.0)))
     }
 
-    /// Closes the least confident active voices (then oldest candidates) down to
+    /// Closes the oldest candidates, then the least confident active voices, down to
     /// `config.max_voices`; keeps the mono fast path's survivor in slot 0.
-    fn enforce_max_voices(&mut self, prev_t: f64, history: &mut NoteHistory) {
+    fn enforce_max_voices(&mut self, history: &mut NoteHistory) {
         let max = self.config.max_voices as usize;
         let mut count = self.slots.iter().filter(|s| !s.is_idle()).count();
         while count > max {
@@ -399,8 +404,8 @@ impl NoteTracker {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, s)| match &s.state {
-                    SlotState::Active(a) => Some((i, 0u8, a.stats.avg_confidence(), a.start_sec)),
-                    SlotState::Candidate(c) => Some((i, 1u8, 0.0, c.start_sec)),
+                    SlotState::Candidate(c) => Some((i, 0u8, 0.0, c.start_sec)),
+                    SlotState::Active(a) => Some((i, 1u8, a.stats.avg_confidence(), a.start_sec)),
                     SlotState::Idle => None,
                 })
                 .min_by(|a, b| {
@@ -413,7 +418,7 @@ impl NoteTracker {
                 break;
             };
             if let SlotState::Active(act) = &self.slots[i].state {
-                history.close_event(act.id, prev_t);
+                history.close_event(act.id, act.last_valid_sec);
             }
             self.slots[i].state = SlotState::Idle;
             self.slots[i].median.clear();
@@ -491,9 +496,8 @@ impl NoteTracker {
             let slot = &mut self.slots[i];
             slot.median.push(*midi_f);
             if min_dur == 0.0 {
-                let id = self.next_id;
-                self.next_id += 1;
-                slot.state = SlotState::Active(confirm_candidate(id, cand, t, history));
+                slot.state =
+                    SlotState::Active(confirm_candidate(&mut self.next_id, cand, t, history));
             } else {
                 slot.state = SlotState::Candidate(cand);
             }
@@ -550,9 +554,8 @@ impl NoteTracker {
             SlotState::Idle => {
                 let cand = Candidate::new(c, t, midi_f, conf, hyst);
                 if (t - cand.start_sec) + TIME_EPS_SEC >= min_dur {
-                    let id = self.next_id;
-                    self.next_id += 1;
-                    slot.state = SlotState::Active(confirm_candidate(id, cand, t, history));
+                    slot.state =
+                        SlotState::Active(confirm_candidate(&mut self.next_id, cand, t, history));
                 } else {
                     slot.state = SlotState::Candidate(cand);
                 }
@@ -569,9 +572,8 @@ impl NoteTracker {
                     else {
                         unreachable!();
                     };
-                    let id = self.next_id;
-                    self.next_id += 1;
-                    slot.state = SlotState::Active(confirm_candidate(id, cand, t, history));
+                    slot.state =
+                        SlotState::Active(confirm_candidate(&mut self.next_id, cand, t, history));
                 }
             }
             SlotState::Active(act) => {
@@ -602,9 +604,7 @@ impl NoteTracker {
                         let prev_end = act.last_valid_sec;
                         let cand = act.pending_candidate.take().unwrap();
                         history.close_event(act.id, prev_end);
-                        let id = self.next_id;
-                        self.next_id += 1;
-                        let next_act = confirm_candidate(id, cand, t, history);
+                        let next_act = confirm_candidate(&mut self.next_id, cand, t, history);
                         slot.state = SlotState::Active(next_act);
                     }
                 }
@@ -613,7 +613,14 @@ impl NoteTracker {
     }
 }
 
-fn confirm_candidate(id: u64, cand: Candidate, t: f64, history: &mut NoteHistory) -> Active {
+fn confirm_candidate(
+    next_id: &mut u64,
+    cand: Candidate,
+    t: f64,
+    history: &mut NoteHistory,
+) -> Active {
+    let id = (*next_id).max(history.next_free_id());
+    *next_id = id + 1;
     history.begin_event(NoteEvent {
         id,
         midi: cand.midi,

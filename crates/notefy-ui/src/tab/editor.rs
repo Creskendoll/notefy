@@ -69,7 +69,7 @@ fn draw_strings(
     profile: &InstrumentProfile,
     accidental_style: AccidentalStyle,
 ) -> Option<Vec<u8>> {
-    let mut strings = profile.strings.clone();
+    let mut working = profile.clone();
     let mut changed = false;
     egui::ScrollArea::vertical()
         .max_height(200.0)
@@ -88,14 +88,18 @@ fn draw_strings(
                     let dec = ui.add_enabled(midi > MIN_STRING_MIDI, egui::Button::new("-"));
                     let dec = with_hand_cursor(ui, dec);
                     if dec.clicked() {
-                        strings[index] = midi - 1;
-                        changed = true;
+                        if let Some(updated) = set_string_midi(&working, index, midi - 1) {
+                            working = updated;
+                            changed = true;
+                        }
                     }
                     let inc = ui.add_enabled(midi < MAX_STRING_MIDI, egui::Button::new("+"));
                     let inc = with_hand_cursor(ui, inc);
                     if inc.clicked() {
-                        strings[index] = midi + 1;
-                        changed = true;
+                        if let Some(updated) = set_string_midi(&working, index, midi + 1) {
+                            working = updated;
+                            changed = true;
+                        }
                     }
                     let del = ui
                         .add_enabled(profile.strings.len() > MIN_STRINGS, destructive_button("×"));
@@ -106,11 +110,13 @@ fn draw_strings(
                 });
             }
             if let Some(index) = remove {
-                strings.remove(index);
-                changed = true;
+                if let Some(updated) = remove_string(&working, index) {
+                    working = updated;
+                    changed = true;
+                }
             }
         });
-    changed.then_some(strings)
+    changed.then_some(working.strings)
 }
 
 fn draw_actions(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mut UiActions) {
@@ -136,7 +142,7 @@ fn draw_actions(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mut Ui
             let reset = ui.add_visible(dirty, destructive_button("Reset"));
             let reset = with_hand_cursor(ui, reset);
             if reset.clicked() {
-                select_entry(&entry, state, actions);
+                super::select_instrument(&entry, state, actions);
             }
         }
         Some(entry) => {
@@ -163,6 +169,8 @@ fn draw_actions(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mut Ui
             let delete = ui.add(destructive_button("Delete"));
             let delete = with_hand_cursor(ui, delete);
             if delete.clicked() {
+                state.instrument_editor.prompt = NamePrompt::None;
+                state.instrument_editor.error = None;
                 actions.instrument_action = Some(delete_custom_action(&entry));
             }
         }
@@ -193,7 +201,8 @@ fn draw_name_prompt(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mu
         confirm_clicked = confirm.clicked();
     });
     let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let escape = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let escape = (response.has_focus() || response.lost_focus())
+        && ui.input(|i| i.key_pressed(egui::Key::Escape));
     if cancel_clicked || escape {
         state.instrument_editor.prompt = NamePrompt::None;
         state.instrument_editor.error = None;
@@ -232,14 +241,6 @@ fn apply_profile(state: &mut NotefyViewState, actions: &mut UiActions, profile: 
     actions.instrument_action = Some(InstrumentAction::EditWorking { strings, max_fret });
 }
 
-fn select_entry(entry: &InstrumentEntry, state: &mut NotefyViewState, actions: &mut UiActions) {
-    state.active_instrument_id.clone_from(&entry.id);
-    state.tab_cache.set_profile(entry.profile.clone());
-    actions.instrument_action = Some(InstrumentAction::Select {
-        id: entry.id.clone(),
-    });
-}
-
 pub(super) fn add_string(profile: &InstrumentProfile) -> Option<InstrumentProfile> {
     if profile.strings.len() >= MAX_STRINGS {
         return None;
@@ -253,7 +254,6 @@ pub(super) fn add_string(profile: &InstrumentProfile) -> Option<InstrumentProfil
     ))
 }
 
-#[cfg(test)]
 pub(crate) fn remove_string(
     profile: &InstrumentProfile,
     index: usize,
@@ -270,7 +270,6 @@ pub(crate) fn remove_string(
     ))
 }
 
-#[cfg(test)]
 pub(crate) fn set_string_midi(
     profile: &InstrumentProfile,
     index: usize,

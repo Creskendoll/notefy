@@ -168,10 +168,8 @@ pub(crate) struct NotefyViewState {
     #[cfg(test)]
     pub(crate) last_reset_seek_rect: egui::Rect,
     #[cfg(test)]
-    #[allow(dead_code)] // Written by the ruler play button (Wave 1B).
     pub(crate) last_play_rect: egui::Rect,
     #[cfg(test)]
-    #[allow(dead_code)] // Written by the Piano Roll header (Wave 1C).
     pub(crate) last_piano_toggle_rect: egui::Rect,
     #[cfg(test)]
     pub(crate) last_offscreen_rects: timeline::OffscreenIndicatorRects,
@@ -367,6 +365,7 @@ impl NotefyUi {
             }
 
             let render_now = snapshot.now_sec;
+            let max_ev_end = timeline::max_event_end(snapshot.events, render_now);
             let avail = ui.available_size();
             // The Guitar Tab header bar is always visible; expanding adds the staff body.
             let collapsed_h = theme::TAB_HEADER_HEIGHT + 1.0;
@@ -402,6 +401,7 @@ impl NotefyUi {
                     &mut self.state,
                     render_now,
                     dt,
+                    max_ev_end,
                     &mut actions,
                 );
             });
@@ -411,7 +411,13 @@ impl NotefyUi {
                     egui::vec2(avail.x, tab_h),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(tab_rect), |ui| {
-                    tab::show(ui, snapshot, &mut self.state, &mut actions);
+                    tab::show_with_max_ev_end(
+                        ui,
+                        snapshot,
+                        &mut self.state,
+                        &mut actions,
+                        max_ev_end,
+                    );
                 });
 
                 // Splitter only while both panels are expanded; registered last so it owns the
@@ -451,7 +457,7 @@ impl NotefyUi {
                 egui::vec2(avail.x, scrollbar_h),
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(scrollbar_rect), |ui| {
-                timeline::show_scrollbar(ui, snapshot, &mut self.state);
+                timeline::show_scrollbar(ui, snapshot, &mut self.state, max_ev_end);
             });
         });
 

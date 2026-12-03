@@ -160,6 +160,14 @@ fn synthetic_note(id: u64, midi: u8, start_sec: f64, end_sec: f64) -> NoteEvent 
 }
 const PLAYHEAD_MOVING_GRACE_SEC: f64 = 0.2;
 
+/// Clamp edited bounds to finite, non-negative values; a non-finite end falls back to the
+/// minimum editable duration.
+fn sanitize_edit_bounds(start_sec: f64, end_sec: f64) -> (f64, f64) {
+    let start = finite_or(start_sec, 0.0).max(0.0);
+    let end = finite_or(end_sec, start + MIN_EDIT_NOTE_SEC);
+    (start, end.max(start))
+}
+
 /// Play/Stop glyph for the ruler-corner transport button.
 fn play_icon(is_playing: bool) -> &'static str {
     if is_playing {
@@ -365,6 +373,7 @@ pub(crate) fn show_without_scrollbar(
     state: &mut NotefyViewState,
     render_now: f64,
     dt: f32,
+    max_ev_end: f64,
     actions: &mut crate::UiActions,
 ) {
     // Ruler and header must consume their exact allocated height, so no inter-widget spacing
@@ -372,7 +381,7 @@ pub(crate) fn show_without_scrollbar(
     ui.spacing_mut().item_spacing.y = 0.0;
 
     let avail = ui.available_size();
-    if avail.x <= 0.0 || avail.y <= 1.0 {
+    if avail.x <= 0.0 {
         return;
     }
 
@@ -389,49 +398,44 @@ pub(crate) fn show_without_scrollbar(
         state.last_ruler_rect = ruler_canvas;
     }
 
+    let body_avail = ui.available_size();
     draw_piano_header(ui, state, actions);
 
     let avail = ui.available_size();
-    if avail.x <= 0.0 || avail.y <= 1.0 {
-        return;
-    }
 
-    // The pitch gutter and note grid only exist while the Piano Roll is expanded; the ruler
-    // and header stay visible when it is collapsed.
-    let canvas = if state.show_piano {
-        let canvas_h = avail.y.max(1.0);
-        let (full_rect, response) =
-            ui.allocate_exact_size(egui::vec2(avail.x, canvas_h), Sense::click_and_drag());
-        if full_rect.width() <= theme::GUTTER_WIDTH + 1.0 || full_rect.height() <= 1.0 {
-            return;
-        }
-        let gutter_rect = Rect::from_min_size(
-            full_rect.min,
-            egui::vec2(theme::GUTTER_WIDTH, full_rect.height()),
-        );
-        let canvas_rect = Rect::from_min_max(
-            Pos2::new(gutter_rect.right(), full_rect.top()),
-            full_rect.max,
-        );
-        #[cfg(test)]
-        {
-            state.last_canvas_rect = canvas_rect;
-        }
-        Some((response, gutter_rect, canvas_rect))
-    } else {
-        #[cfg(test)]
-        {
-            state.last_canvas_rect = Rect::NOTHING;
-            state.last_offscreen_rects = OffscreenIndicatorRects::default();
-        }
-        None
-    };
+    // The pitch gutter and note grid only exist while the Piano Roll is expanded; the ruler,
+    // header, and transport buttons stay visible when it is collapsed or too short.
+    let canvas =
+        if state.show_piano && body_avail.x > theme::GUTTER_WIDTH + 1.0 && body_avail.y > 1.0 {
+            let canvas_h = avail.y.max(1.0);
+            let (full_rect, response) =
+                ui.allocate_exact_size(egui::vec2(avail.x, canvas_h), Sense::click_and_drag());
+            let gutter_rect = Rect::from_min_size(
+                full_rect.min,
+                egui::vec2(theme::GUTTER_WIDTH, full_rect.height()),
+            );
+            let canvas_rect = Rect::from_min_max(
+                Pos2::new(gutter_rect.right(), full_rect.top()),
+                full_rect.max,
+            );
+            #[cfg(test)]
+            {
+                state.last_canvas_rect = canvas_rect;
+            }
+            Some((response, gutter_rect, canvas_rect))
+        } else {
+            #[cfg(test)]
+            {
+                state.last_canvas_rect = Rect::NOTHING;
+                state.last_offscreen_rects = OffscreenIndicatorRects::default();
+            }
+            None
+        };
 
     state.view_span_sec = clamp_span(state.view_span_sec);
 
     // --- growing board ---
     let render_now_safe = finite_or(render_now, 0.0);
-    let max_ev_end = max_event_end(snapshot.events, render_now_safe);
     let frame_time = ui.input(|i| i.time);
     let playhead_is_moving = playhead_is_moving(state, render_now, frame_time);
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
@@ -481,10 +485,6 @@ pub(crate) fn show_without_scrollbar(
     apply_auto_focus(state, snapshot.events, render_now_safe, dt);
 
     // --- resolve viewport ---
-    let prelim_total = total_duration_sec(render_now_safe, max_ev_end, state.view_span_sec);
-    state.view_span_sec = state
-        .view_span_sec
-        .clamp(theme::MIN_WINDOW_SEC, max_span_sec(prelim_total));
     let span = state.view_span_sec;
     let total_duration_sec = total_duration_sec(render_now_safe, max_ev_end, span);
 
@@ -609,7 +609,9 @@ pub(crate) fn show_without_scrollbar(
             if let Some(ev) = hover_pos
                 .and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect))
             {
-                actions.delete_note_id = Some(ev.id);
+                if !ev.is_active {
+                    actions.delete_note_id = Some(ev.id);
+                }
             }
         }
 
@@ -674,9 +676,9 @@ pub(crate) fn show_without_scrollbar(
             Stroke::new(1.0_f32, theme::OCTAVE_LINE),
         );
 
-        // Subtle vertical time grid lines every 1 or 2 seconds
+        // Subtle vertical time grid lines on the same clean intervals as the ruler.
         if view_end_sec.is_finite() {
-            let step = if span > 15.0 { 2.0 } else { 1.0 };
+            let step = ruler_tick_step(canvas_rect.width() / span);
             let first_tick = (view_start_sec / step).ceil() * step;
             let mut t = first_tick;
             let tick_stroke = Stroke::new(1.0_f32, theme::GRID.gamma_multiply(0.55));
@@ -830,40 +832,36 @@ pub(crate) fn show_without_scrollbar(
             let released = !primary_down || response.drag_stopped_by(PointerButton::Primary);
             if released {
                 drag_finished = true;
+                let (start_sec, end_sec) = sanitize_edit_bounds(d.current_start, d.current_end);
                 match d.kind {
                     PianoDragKind::Create { .. } => {
                         actions.note_edit = Some(NoteEditAction::Create {
                             midi: d.current_midi,
-                            start_sec: d.current_start,
-                            end_sec: d.current_end,
+                            start_sec,
+                            end_sec,
                         });
-                        actions.audition_note = Some(synthetic_note(
-                            0,
-                            d.current_midi,
-                            d.current_start,
-                            d.current_end,
-                        ));
+                        actions.audition_note =
+                            Some(synthetic_note(0, d.current_midi, start_sec, end_sec));
                     }
                     PianoDragKind::Move { id, .. }
                     | PianoDragKind::ResizeLeft { id, .. }
                     | PianoDragKind::ResizeRight { id, .. } => {
-                        if d.moved {
+                        let target = snapshot.events.iter().any(|e| e.id == id && !e.is_active);
+                        if d.moved && target {
                             actions.note_edit = Some(NoteEditAction::Update {
                                 id,
                                 midi: d.current_midi,
-                                start_sec: d.current_start,
-                                end_sec: d.current_end,
+                                start_sec,
+                                end_sec,
                             });
-                            actions.audition_note = Some(synthetic_note(
-                                id,
-                                d.current_midi,
-                                d.current_start,
-                                d.current_end,
-                            ));
+                            actions.audition_note =
+                                Some(synthetic_note(id, d.current_midi, start_sec, end_sec));
                             state.last_clicked = Some((id, Instant::now()));
-                        } else if let Some(ev) = snapshot.events.iter().find(|e| e.id == id) {
-                            state.last_clicked = Some((id, Instant::now()));
-                            actions.audition_note = Some(*ev);
+                        } else if !d.moved {
+                            if let Some(ev) = snapshot.events.iter().find(|e| e.id == id) {
+                                state.last_clicked = Some((id, Instant::now()));
+                                actions.audition_note = Some(*ev);
+                            }
                         }
                     }
                 }
@@ -1208,6 +1206,7 @@ pub(crate) fn show_scrollbar(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
     state: &mut NotefyViewState,
+    max_ev_end: f64,
 ) {
     let avail = ui.available_size();
     if avail.x <= 0.0 || avail.y <= 0.0 {
@@ -1225,7 +1224,6 @@ pub(crate) fn show_scrollbar(
     let span = state.view_span_sec;
     let view_start_sec = state.view_start_sec;
     let render_now_safe = finite_or(snapshot.now_sec, 0.0);
-    let max_ev_end = max_event_end(snapshot.events, render_now_safe);
     let total_duration_sec = total_duration_sec(render_now_safe, max_ev_end, span);
 
     // scrollbar track aligns with canvas (after gutter)
@@ -1239,14 +1237,6 @@ pub(crate) fn show_scrollbar(
     if scrollbar_h > 0.0 && track.width() > 0.0 {
         let scrollbar_painter = ui.painter_at(scrollbar_rect);
         scrollbar_painter.rect_filled(scrollbar_rect, CornerRadius::ZERO, theme::PANEL_BG);
-        scrollbar_painter.rect_filled(
-            Rect::from_min_size(
-                Pos2::new(scrollbar_rect.left(), scrollbar_rect.top()),
-                egui::vec2(track.left() - scrollbar_rect.left(), scrollbar_h),
-            ),
-            CornerRadius::ZERO,
-            theme::PANEL_BG,
-        );
         // track
         scrollbar_painter.rect_filled(track, CornerRadius::same(2), theme::BG);
         let thumb = scrollbar_thumb_rect(track, view_start_sec, span, total_duration_sec);

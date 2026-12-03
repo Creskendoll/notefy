@@ -41,8 +41,15 @@ struct Group {
 }
 
 pub(super) fn solve(events: &[crate::NoteEvent], profile: &InstrumentProfile) -> TabArrangement {
-    if events.is_empty() || profile.strings.is_empty() {
+    if events.is_empty() {
         return TabArrangement::default();
+    }
+    if profile.strings.is_empty() {
+        let omitted_count = events.iter().filter(|ev| ev.start_sec.is_finite()).count();
+        return TabArrangement {
+            variants: Vec::new(),
+            omitted_count,
+        };
     }
 
     let string_count = profile.strings.len();

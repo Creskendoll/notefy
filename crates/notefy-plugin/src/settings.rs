@@ -64,7 +64,7 @@ pub fn max_expanded_height(available_height: f32) -> f32 {
     (available_height * MAX_EXPANDED_HEIGHT_FRAC).max(MIN_EXPANDED_HEIGHT)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct SettingsProbe {
     header_rect: egui::Rect,
@@ -75,6 +75,7 @@ struct SettingsProbe {
     duration_rect: egui::Rect,
 }
 
+#[cfg(test)]
 impl Default for SettingsProbe {
     fn default() -> Self {
         Self {
@@ -88,11 +89,21 @@ impl Default for SettingsProbe {
     }
 }
 
+#[cfg(test)]
 fn probe_id() -> egui::Id {
     egui::Id::new("notefy_settings_probe")
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
+fn update_probe(ctx: &egui::Context, update: impl FnOnce(&mut SettingsProbe)) {
+    ctx.data_mut(|d| {
+        let mut probe = d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
+        update(&mut probe);
+        d.insert_temp(probe_id(), probe);
+    });
+}
+
+#[cfg(test)]
 fn current_probe(ctx: &egui::Context) -> SettingsProbe {
     ctx.data(|d| d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default())
 }
@@ -150,13 +161,12 @@ pub fn show(
     standalone: bool,
 ) -> SettingsFeedback {
     let mut feedback = SettingsFeedback::default();
-    ui.ctx().data_mut(|d| {
-        let mut probe = d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
+    #[cfg(test)]
+    update_probe(ui.ctx(), |probe| {
         probe.silence_rect = egui::Rect::NOTHING;
         probe.silence_enabled = false;
         probe.gate_rect = egui::Rect::NOTHING;
         probe.duration_rect = egui::Rect::NOTHING;
-        d.insert_temp(probe_id(), probe);
     });
     let collapsing = egui::CollapsingHeader::new("Settings")
         .default_open(false)
@@ -177,12 +187,8 @@ pub fn show(
                             ui.label("Noise Gate");
                             let gate =
                                 ui.add(ParamSlider::for_param(&params.noise_gate_db, setter));
-                            ui.ctx().data_mut(|d| {
-                                let mut p =
-                                    d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
-                                p.gate_rect = gate.rect;
-                                d.insert_temp(probe_id(), p);
-                            });
+                            #[cfg(test)]
+                            update_probe(ui.ctx(), |p| p.gate_rect = gate.rect);
                             if gate.drag_stopped() || gate.changed() {
                                 feedback.preview_gate_db = Some(params.noise_gate_db.value());
                                 feedback.immediate |= gate.drag_stopped();
@@ -214,12 +220,8 @@ pub fn show(
                             ui.label("Min Note Duration");
                             let duration =
                                 ui.add(ParamSlider::for_param(&params.min_note_ms, setter));
-                            ui.ctx().data_mut(|d| {
-                                let mut p =
-                                    d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
-                                p.duration_rect = duration.rect;
-                                d.insert_temp(probe_id(), p);
-                            });
+                            #[cfg(test)]
+                            update_probe(ui.ctx(), |p| p.duration_rect = duration.rect);
                             if duration.drag_stopped() || duration.changed() {
                                 feedback.preview_duration_ms = Some(params.min_note_ms.value());
                                 feedback.immediate |= duration.drag_stopped();
@@ -242,14 +244,12 @@ pub fn show(
                                 ui.label("Silence Auto-Stop").on_hover_text(
                                     "Seconds of silence before recording auto-stops",
                                 );
-                                let resp = ui
+                                let _resp = ui
                                     .add(ParamSlider::for_param(&params.silence_stop_sec, setter));
-                                ui.ctx().data_mut(|d| {
-                                    let mut p =
-                                        d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
-                                    p.silence_rect = resp.rect;
-                                    p.silence_enabled = resp.enabled();
-                                    d.insert_temp(probe_id(), p);
+                                #[cfg(test)]
+                                update_probe(ui.ctx(), |p| {
+                                    p.silence_rect = _resp.rect;
+                                    p.silence_enabled = _resp.enabled();
                                 });
                                 reset_button(
                                     ui,
@@ -274,12 +274,8 @@ pub fn show(
                             ui.label("Show Confidence Meter");
                             let mut show_confidence = params.show_confidence_meter.value();
                             let cb = ui.checkbox(&mut show_confidence, "");
-                            ui.ctx().data_mut(|d| {
-                                let mut p =
-                                    d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
-                                p.confidence_rect = cb.rect;
-                                d.insert_temp(probe_id(), p);
-                            });
+                            #[cfg(test)]
+                            update_probe(ui.ctx(), |p| p.confidence_rect = cb.rect);
                             if cb.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
@@ -305,11 +301,10 @@ pub fn show(
                 });
         });
     let open = collapsing.openness > 0.0 || collapsing.body_returned.is_some();
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(is_open_id(), open);
-        let mut p = d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
+    ui.ctx().data_mut(|d| d.insert_temp(is_open_id(), open));
+    #[cfg(test)]
+    update_probe(ui.ctx(), |p| {
         p.header_rect = collapsing.header_response.rect;
-        d.insert_temp(probe_id(), p);
     });
     if collapsing.header_response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

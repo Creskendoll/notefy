@@ -4,6 +4,20 @@ use super::{
     MIN_MAX_FRET, MIN_STRINGS, MIN_STRING_MIDI,
 };
 
+/// Static built-in metadata, kept allocation-free for per-entry validation loops.
+const BUILTIN_IDS: [&str; 4] = [
+    BUILTIN_GUITAR_6_ID,
+    BUILTIN_BASS_4_ID,
+    BUILTIN_UKULELE_4_ID,
+    BUILTIN_MANDOLIN_4_ID,
+];
+const BUILTIN_NAMES: [&str; 4] = [
+    "Guitar (6-String Standard)",
+    "Bass (4-String Standard)",
+    "Ukulele (4-String Standard)",
+    "Mandolin (4-Course Standard)",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstrumentEntry {
     pub id: String,
@@ -34,7 +48,6 @@ pub enum InstrumentError {
     },
     BuiltinReadOnly(String),
     NotFound(String),
-    InvalidFormat(String),
 }
 
 impl std::fmt::Display for InstrumentError {
@@ -58,7 +71,6 @@ impl std::fmt::Display for InstrumentError {
             }
             Self::BuiltinReadOnly(id) => write!(f, "built-in instrument {id:?} is read-only"),
             Self::NotFound(id) => write!(f, "instrument {id:?} was not found"),
-            Self::InvalidFormat(message) => write!(f, "invalid instrument data: {message}"),
         }
     }
 }
@@ -146,10 +158,18 @@ impl InstrumentLibrary {
     }
 
     pub fn find(&self, id: &str) -> Option<InstrumentEntry> {
-        Self::builtin_entries()
-            .into_iter()
-            .chain(self.custom.iter().cloned())
-            .find(|entry| entry.id == id)
+        if let Some(profile) = builtin_profile(id) {
+            return Some(InstrumentEntry {
+                id: id.to_owned(),
+                profile,
+                is_builtin: true,
+            });
+        }
+        self.custom.iter().find(|entry| entry.id == id).cloned()
+    }
+
+    fn contains_id(&self, id: &str) -> bool {
+        builtin_id_exists(id) || self.custom.iter().any(|entry| entry.id == id)
     }
 
     pub fn active_entry(&self) -> InstrumentEntry {
@@ -181,7 +201,7 @@ impl InstrumentLibrary {
         loop {
             let id = format!("custom:{}", self.next_custom_seq);
             self.next_custom_seq = self.next_custom_seq.wrapping_add(1);
-            if self.find(&id).is_none() {
+            if !self.contains_id(&id) {
                 let entry = InstrumentEntry {
                     id,
                     profile: InstrumentProfile::from_strings(name.to_owned(), strings, max_fret),
@@ -192,6 +212,32 @@ impl InstrumentLibrary {
                 return Ok(entry);
             }
         }
+    }
+
+    /// Insert an externally persisted custom entry, keeping its id.
+    /// Returns false when the entry is invalid, built-in, or collides with an existing one.
+    pub fn insert_custom(&mut self, entry: InstrumentEntry) -> bool {
+        if entry.is_builtin
+            || self.contains_id(&entry.id)
+            || validate_instrument(
+                &entry.profile.name,
+                &entry.profile.strings,
+                entry.profile.max_fret,
+            )
+            .is_err()
+            || self.ensure_unique_name(&entry.profile.name, None).is_err()
+        {
+            return false;
+        }
+        if let Some(suffix) = entry
+            .id
+            .strip_prefix("custom:")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            self.next_custom_seq = self.next_custom_seq.max(suffix.saturating_add(1));
+        }
+        self.custom.push(entry);
+        true
     }
 
     pub fn update_custom(
@@ -302,7 +348,7 @@ impl InstrumentLibrary {
                 let name = name.trim().to_owned();
                 if id.is_empty()
                     || id.starts_with("builtin:")
-                    || library.find(&id).is_some()
+                    || library.contains_id(&id)
                     || validate_instrument(&name, &strings, max_fret).is_err()
                     || library.ensure_unique_name(&name, None).is_err()
                 {
@@ -322,7 +368,7 @@ impl InstrumentLibrary {
             }
         }
         if let Some(active_id) = object_string(&root, "active_id") {
-            if library.find(&active_id).is_some() {
+            if library.contains_id(&active_id) {
                 library.active_id = active_id;
             }
         }
@@ -334,16 +380,17 @@ impl InstrumentLibrary {
         name: &str,
         excluding_id: Option<&str>,
     ) -> Result<(), InstrumentError> {
-        let normalized = name.trim();
-        let duplicate = Self::builtin_entries()
-            .into_iter()
-            .chain(self.custom.iter().cloned())
-            .any(|entry| {
+        let normalized = name.trim().to_lowercase();
+        let duplicate = BUILTIN_IDS
+            .iter()
+            .zip(BUILTIN_NAMES)
+            .any(|(id, name)| Some(*id) != excluding_id && name_matches(name, &normalized))
+            || self.custom.iter().any(|entry| {
                 Some(entry.id.as_str()) != excluding_id
-                    && entry.profile.name.trim().to_lowercase() == normalized.to_lowercase()
+                    && name_matches(&entry.profile.name, &normalized)
             });
         if duplicate {
-            Err(InstrumentError::DuplicateName(normalized.to_owned()))
+            Err(InstrumentError::DuplicateName(name.trim().to_owned()))
         } else {
             Ok(())
         }
@@ -455,6 +502,30 @@ fn validate_name(name: &str) -> Result<(), InstrumentError> {
 
 fn is_builtin_id(id: &str) -> bool {
     id.starts_with("builtin:")
+}
+
+fn builtin_id_exists(id: &str) -> bool {
+    BUILTIN_IDS.contains(&id)
+}
+
+fn builtin_profile(id: &str) -> Option<InstrumentProfile> {
+    Some(match id {
+        BUILTIN_GUITAR_6_ID => InstrumentProfile::guitar_6_standard(),
+        BUILTIN_BASS_4_ID => InstrumentProfile::bass_4_standard(),
+        BUILTIN_UKULELE_4_ID => InstrumentProfile::ukulele_4_standard(),
+        BUILTIN_MANDOLIN_4_ID => InstrumentProfile::mandolin_4_standard(),
+        _ => return None,
+    })
+}
+
+/// Case-insensitive name match with no allocation for ASCII names.
+fn name_matches(stored: &str, needle_lower: &str) -> bool {
+    let stored = stored.trim();
+    if stored.is_ascii() && needle_lower.is_ascii() {
+        stored.eq_ignore_ascii_case(needle_lower)
+    } else {
+        stored.to_lowercase() == needle_lower
+    }
 }
 
 fn object_value<'a>(fields: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
@@ -933,8 +1004,53 @@ mod tests {
     #[test]
     fn parser_decodes_unicode_surrogate_pair() {
         let library = InstrumentLibrary::from_json_lossy(
-            r#"{"version":1,"custom":[{"id":"custom:1","name":"𝄞","strings":[40],"max_fret":24}]}"#,
+            r#"{"version":1,"custom":[{"id":"custom:1","name":"\uD834\uDD1E","strings":[40],"max_fret":24}]}"#,
         );
-        assert_eq!(library.custom_entries()[0].profile.name, "𝄞");
+        assert_eq!(library.custom_entries()[0].profile.name, "\u{1D11E}");
+    }
+
+    #[test]
+    fn builtin_static_metadata_matches_entries() {
+        let entries = InstrumentLibrary::builtin_entries();
+        assert_eq!(entries.len(), BUILTIN_IDS.len());
+        for (entry, (id, name)) in entries.iter().zip(BUILTIN_IDS.iter().zip(BUILTIN_NAMES)) {
+            assert_eq!(entry.id, *id);
+            assert_eq!(entry.profile.name, *name);
+        }
+    }
+
+    #[test]
+    fn from_json_lossy_handles_200_custom_entries_fast() {
+        let mut json = String::from("{\"version\":1,\"custom\":[");
+        for i in 1..=200 {
+            if i != 1 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                "{{\"id\":\"custom:{i}\",\"name\":\"Instrument {i}\",\"strings\":[64,59,55,50,45,40],\"max_fret\":24}}"
+            ));
+        }
+        json.push_str("]}");
+        let started = std::time::Instant::now();
+        let library = InstrumentLibrary::from_json_lossy(&json);
+        // Generous bound: shared CI runners vary; this only catches pathological load.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "loading 200 entries took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(library.custom_entries().len(), 200);
+        let unique_ids: std::collections::BTreeSet<_> = library
+            .custom_entries()
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        let unique_names: std::collections::BTreeSet<_> = library
+            .custom_entries()
+            .iter()
+            .map(|entry| entry.profile.name.as_str())
+            .collect();
+        assert_eq!(unique_ids.len(), 200);
+        assert_eq!(unique_names.len(), 200);
     }
 }

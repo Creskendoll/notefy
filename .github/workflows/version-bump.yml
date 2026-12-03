@@ -19,6 +19,7 @@ permissions:
 jobs:
   bump:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out main
         uses: actions/checkout@v4

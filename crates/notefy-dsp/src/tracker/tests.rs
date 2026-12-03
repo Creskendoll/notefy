@@ -361,15 +361,19 @@ fn nan_negative_backwards_timestamps_no_panic() {
 
     let evs = history.events();
     assert_eq!(evs.len(), 2);
-    assert!(!evs[0].is_active);
-    assert!(evs[1].is_active);
+    let active: Vec<&NoteEvent> = evs.iter().filter(|ev| ev.is_active).collect();
+    let closed: Vec<&NoteEvent> = evs.iter().filter(|ev| !ev.is_active).collect();
+    assert_eq!(active.len(), 1);
+    assert_eq!(closed.len(), 1);
+    assert_ne!(active[0].id, closed[0].id);
     for ev in evs {
         assert!(ev.start_sec.is_finite() && ev.end_sec.is_finite());
         assert!(ev.end_sec >= ev.start_sec);
         assert!(ev.avg_cents.is_finite());
         assert!(ev.confidence.is_finite() && (0.0..=1.0).contains(&ev.confidence));
     }
-    assert!(evs[0].id < evs[1].id);
+    // The backwards jump starts an earlier note, so begin_event sorts it first.
+    assert!(evs.windows(2).all(|w| w[0].start_sec <= w[1].start_sec));
 }
 
 #[test]
@@ -453,6 +457,137 @@ fn long_run_property() {
             w[1].start_sec
         );
     }
+}
+
+#[test]
+fn enforce_max_voices_evicts_candidates_before_active() {
+    let mut tracker = NoteTracker::new(
+        SR,
+        TrackerConfig {
+            max_voices: 4,
+            ..TrackerConfig::default()
+        },
+    );
+    let mut history = NoteHistory::new_permanent();
+
+    let active = |id: u64, midi: u8, start: f64, last: f64| Active {
+        id,
+        midi,
+        start_sec: start,
+        last_valid_sec: last,
+        stats: NoteStats::new(),
+        pending_candidate: None,
+        release_since: None,
+    };
+    let candidate = |midi: u8, start: f64| Candidate {
+        midi,
+        start_sec: start,
+        stats: NoteStats::new(),
+    };
+    let event = |id: u64, midi: u8, start: f64, end: f64| NoteEvent {
+        id,
+        midi,
+        start_sec: start,
+        end_sec: end,
+        avg_cents: 0.0,
+        confidence: 0.9,
+        is_active: true,
+    };
+
+    history.begin_event(event(1, 60, 0.0, 0.1));
+    history.begin_event(event(2, 64, 0.2, 0.3));
+    tracker.slots[0].state = SlotState::Active(active(1, 60, 0.0, 0.1));
+    tracker.slots[1].state = SlotState::Active(active(2, 64, 0.2, 0.3));
+    tracker.slots[2].state = SlotState::Candidate(candidate(67, 0.4));
+    tracker.slots[3].state = SlotState::Candidate(candidate(72, 0.5));
+
+    tracker.config.max_voices = 2;
+    tracker.enforce_max_voices(&mut history);
+
+    let active_ids: Vec<u64> = tracker
+        .slots
+        .iter()
+        .filter_map(|s| match &s.state {
+            SlotState::Active(a) => Some(a.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(active_ids.len(), 2);
+    assert!(active_ids.contains(&1) && active_ids.contains(&2));
+    assert_eq!(
+        history.events().iter().filter(|e| e.is_active).count(),
+        2,
+        "evicting candidates must keep both active notes sounding"
+    );
+
+    // Shrinking to one evicts the active note with the earliest start and closes
+    // it at its last valid frame, not at the caller's time.
+    tracker.config.max_voices = 1;
+    tracker.enforce_max_voices(&mut history);
+
+    let closed = history
+        .events()
+        .iter()
+        .find(|e| !e.is_active)
+        .expect("one active note must be closed");
+    assert_eq!(closed.id, 1);
+    assert_eq!(closed.end_sec, 0.1);
+    assert_eq!(
+        tracker
+            .slots
+            .iter()
+            .filter(|s| matches!(&s.state, SlotState::Active(_)))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn sanitized_config_fixes_nan_a4_and_extreme_hysteresis() {
+    let config = TrackerConfig {
+        a4_hz: f32::NAN,
+        hysteresis_cents: 1e38,
+        ..TrackerConfig::default()
+    };
+    let mut tracker = NoteTracker::new(SR, config);
+    assert_eq!(tracker.config.a4_hz, 440.0);
+    assert_eq!(tracker.config.hysteresis_cents, 100.0);
+
+    let mut history = NoteHistory::new(512, 60.0);
+    let a4 = frames(120.0, 440.0, 0.9, 0);
+    feed(&mut tracker, &mut history, &a4);
+
+    let ev = history.events().first().expect("A4 must be detected");
+    assert_eq!(ev.midi, 69);
+    assert!(ev.avg_cents.is_finite());
+}
+
+#[test]
+fn tracker_ids_never_collide_with_manual_notes() {
+    let mut tracker = NoteTracker::new(SR, TrackerConfig::default());
+    let mut history = NoteHistory::new_permanent();
+
+    let manual = |start: f64| NoteEvent {
+        id: 0,
+        midi: 60,
+        start_sec: start,
+        end_sec: start + 0.05,
+        avg_cents: 0.0,
+        confidence: 1.0,
+        is_active: false,
+    };
+    assert_eq!(history.insert_manual_note(manual(0.0)), Some(1));
+    assert_eq!(history.insert_manual_note(manual(0.1)), Some(2));
+
+    let tone = frames(120.0, 440.0, 0.9, 0);
+    feed(&mut tracker, &mut history, &tone);
+
+    let tracker_note = history
+        .events()
+        .iter()
+        .find(|e| e.midi == 69)
+        .expect("tracker note must exist");
+    assert_eq!(tracker_note.id, 3);
 }
 
 #[test]
