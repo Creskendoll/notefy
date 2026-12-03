@@ -71,7 +71,19 @@ fn frame(
     events: Vec<egui::Event>,
     modifiers: egui::Modifiers,
 ) -> egui::FullOutput {
-    ctx.run(
+    frame_actions(ctx, ui_state, snapshot, screen_rect, events, modifiers).0
+}
+
+fn frame_actions(
+    ctx: &egui::Context,
+    ui_state: &mut NotefyUi,
+    snapshot: &VisualizerSnapshot<'_>,
+    screen_rect: Rect,
+    events: Vec<egui::Event>,
+    modifiers: egui::Modifiers,
+) -> (egui::FullOutput, UiActions) {
+    let mut actions = UiActions::default();
+    let output = ctx.run(
         egui::RawInput {
             screen_rect: Some(screen_rect),
             events,
@@ -82,11 +94,11 @@ fn frame(
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
-                    let mut actions = UiActions::default();
                     show(ui, snapshot, &mut ui_state.state, &mut actions);
                 });
         },
-    )
+    );
+    (output, actions)
 }
 
 fn screen_rect() -> Rect {
@@ -114,6 +126,23 @@ fn pointer_button(
         button,
         pressed,
         modifiers,
+    }
+}
+
+fn pin_view(ui: &mut NotefyUi) {
+    ui.state.view_start_sec = 0.0;
+    ui.state.view_span_sec = 10.0;
+    ui.state.follow_live = false;
+    ui.state.auto_focus = false;
+}
+
+fn key_event(key: egui::Key) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
     }
 }
 
@@ -522,4 +551,519 @@ fn string_editor_rejects_empty_and_duplicate_names() {
         assert!(prompt.error.is_some());
         assert!(matches!(prompt.prompt, editor::NamePrompt::SaveAs(_)));
     }
+}
+
+#[test]
+fn tab_click_empty_creates_open_string_note() {
+    let ctx = egui::Context::default();
+    let mut ui = ui();
+    pin_view(&mut ui);
+    let snap = snapshot(&[], 10.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let canvas = canvas_rect(&ui);
+    let string_idx = 2;
+    let profile = ui.state.tab_cache.profile().clone();
+    let pos = Pos2::new(
+        timeline::time_to_x(4.0, 10.0, 10.0, canvas),
+        string_y(string_idx, profile.strings.len(), canvas),
+    );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(pos),
+            pointer_button(
+                pos,
+                egui::PointerButton::Primary,
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let (_, actions) = frame_actions(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![pointer_button(
+            pos,
+            egui::PointerButton::Primary,
+            false,
+            egui::Modifiers::NONE,
+        )],
+        egui::Modifiers::NONE,
+    );
+    assert!(matches!(
+        actions.note_edit,
+        Some(crate::NoteEditAction::Create {
+            midi,
+            start_sec,
+            end_sec,
+        }) if midi == profile.strings[string_idx]
+            && (start_sec - 4.0).abs() < 1e-5
+            && (end_sec - 4.25).abs() < 1e-5
+    ));
+    assert_eq!(
+        actions.audition_note.map(|note| note.midi),
+        Some(profile.strings[string_idx])
+    );
+}
+
+#[test]
+fn tab_vertical_drag_changes_string_preserving_fret() {
+    let ctx = egui::Context::default();
+    let mut ui = ui();
+    pin_view(&mut ui);
+    let events = [event(1, 67, 2.0, 4.0, false)];
+    let snap = snapshot(&events, 10.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let canvas = canvas_rect(&ui);
+    let badge = ui.state.last_tab_badge_rects[0].1;
+    let target_y = string_y(1, 6, canvas);
+    let start = badge.center();
+    let end = Pos2::new(start.x, target_y);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(start),
+            pointer_button(
+                start,
+                egui::PointerButton::Primary,
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![egui::Event::PointerMoved(end)],
+        egui::Modifiers::NONE,
+    );
+    let (_, actions) = frame_actions(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![pointer_button(
+            end,
+            egui::PointerButton::Primary,
+            false,
+            egui::Modifiers::NONE,
+        )],
+        egui::Modifiers::NONE,
+    );
+    assert!(
+        matches!(
+            actions.note_edit,
+            Some(crate::NoteEditAction::Update {
+                id: 1,
+                midi: 62,
+                start_sec,
+                end_sec,
+            }) if (start_sec - 2.0).abs() < 0.02 && (end_sec - 4.0).abs() < 0.02
+        ),
+        "unexpected action: {:?}",
+        actions.note_edit
+    );
+    assert_eq!(actions.audition_note.map(|note| note.midi), Some(62));
+}
+
+#[test]
+fn tab_horizontal_drag_and_edge_resize() {
+    let ctx = egui::Context::default();
+    let mut ui = ui();
+    pin_view(&mut ui);
+    let events = [event(1, 64, 2.0, 4.0, false)];
+    let snap = snapshot(&events, 10.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let badge = ui.state.last_tab_badge_rects[0].1;
+    let original_width = badge.width();
+    let start = badge.center();
+    let end = start + egui::vec2(40.0, 0.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(start),
+            pointer_button(
+                start,
+                egui::PointerButton::Primary,
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![egui::Event::PointerMoved(end)],
+        egui::Modifiers::NONE,
+    );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let preview = ui.state.last_tab_badge_rects[0].1;
+    assert!(preview.left() > badge.left());
+    assert!((preview.width() - original_width).abs() < 1.0);
+    let (_, moved) = frame_actions(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![pointer_button(
+            end,
+            egui::PointerButton::Primary,
+            false,
+            egui::Modifiers::NONE,
+        )],
+        egui::Modifiers::NONE,
+    );
+    assert!(matches!(
+        moved.note_edit,
+        Some(crate::NoteEditAction::Update {
+            start_sec,
+            end_sec,
+            ..
+        }) if start_sec > 2.4 && (end_sec - start_sec - 2.0).abs() < 0.02
+    ));
+
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let badge = ui.state.last_tab_badge_rects[0].1;
+    let start = Pos2::new(badge.left() + 2.0, badge.center().y);
+    let end = start - egui::vec2(30.0, 0.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(start),
+            pointer_button(
+                start,
+                egui::PointerButton::Primary,
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![egui::Event::PointerMoved(end)],
+        egui::Modifiers::NONE,
+    );
+    let (_, resized) = frame_actions(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![pointer_button(
+            end,
+            egui::PointerButton::Primary,
+            false,
+            egui::Modifiers::NONE,
+        )],
+        egui::Modifiers::NONE,
+    );
+    assert!(matches!(
+        resized.note_edit,
+        Some(crate::NoteEditAction::Update {
+            start_sec,
+            end_sec,
+            ..
+        }) if start_sec < 2.0 && (end_sec - 4.0).abs() < 0.02 && end_sec - start_sec >= 0.020
+    ));
+
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let badge = ui.state.last_tab_badge_rects[0].1;
+    let start = Pos2::new(badge.right() - 2.0, badge.center().y);
+    let end = start + egui::vec2(30.0, 0.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(start),
+            pointer_button(
+                start,
+                egui::PointerButton::Primary,
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![egui::Event::PointerMoved(end)],
+        egui::Modifiers::NONE,
+    );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let preview = ui.state.last_tab_badge_rects[0].1;
+    assert!(preview.width() > badge.width());
+    let (_, resized_right) = frame_actions(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![pointer_button(
+            end,
+            egui::PointerButton::Primary,
+            false,
+            egui::Modifiers::NONE,
+        )],
+        egui::Modifiers::NONE,
+    );
+    assert!(matches!(
+        resized_right.note_edit,
+        Some(crate::NoteEditAction::Update {
+            start_sec,
+            end_sec,
+            ..
+        }) if (start_sec - 2.0).abs() < 0.02 && end_sec > 4.0
+    ));
+}
+
+#[test]
+fn tab_keyboard_adjusts_and_clamps_fret() {
+    let ctx = egui::Context::default();
+    let mut ui = ui();
+    pin_view(&mut ui);
+    let events = [event(1, 64, 2.0, 4.0, false)];
+    let snap = snapshot(&events, 10.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let badge = ui.state.last_tab_badge_rects[0].1;
+    let pos = badge.center();
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(pos),
+            pointer_button(
+                pos,
+                egui::PointerButton::Primary,
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![pointer_button(
+            pos,
+            egui::PointerButton::Primary,
+            false,
+            egui::Modifiers::NONE,
+        )],
+        egui::Modifiers::NONE,
+    );
+    let (_, raised) = frame_actions(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![key_event(egui::Key::Plus)],
+        egui::Modifiers::NONE,
+    );
+    assert!(matches!(
+        raised.note_edit,
+        Some(crate::NoteEditAction::Update {
+            id: 1,
+            midi: 65,
+            ..
+        })
+    ));
+    let max_events = [event(2, 88, 2.0, 4.0, false)];
+    let max_snap = snapshot(&max_events, 10.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &max_snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let max_badge = ui
+        .state
+        .last_tab_badge_rects
+        .iter()
+        .find(|(id, _)| *id == 2)
+        .unwrap()
+        .1;
+    let max_pos = max_badge.center();
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &max_snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(max_pos),
+            pointer_button(
+                max_pos,
+                egui::PointerButton::Primary,
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &max_snap,
+        screen_rect(),
+        vec![pointer_button(
+            max_pos,
+            egui::PointerButton::Primary,
+            false,
+            egui::Modifiers::NONE,
+        )],
+        egui::Modifiers::NONE,
+    );
+    let (_, clamped) = frame_actions(
+        &ctx,
+        &mut ui,
+        &max_snap,
+        screen_rect(),
+        vec![key_event(egui::Key::Equals)],
+        egui::Modifiers::NONE,
+    );
+    assert!(matches!(
+        clamped.note_edit,
+        Some(crate::NoteEditAction::Update {
+            id: 2,
+            midi: 88,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn tab_right_click_deletes_note() {
+    let ctx = egui::Context::default();
+    let mut ui = ui();
+    pin_view(&mut ui);
+    let events = [event(1, 64, 2.0, 4.0, false)];
+    let snap = snapshot(&events, 10.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let pos = ui.state.last_tab_badge_rects[0].1.center();
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(pos),
+            pointer_button(
+                pos,
+                egui::PointerButton::Secondary,
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let (_, actions) = frame_actions(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![pointer_button(
+            pos,
+            egui::PointerButton::Secondary,
+            false,
+            egui::Modifiers::NONE,
+        )],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(actions.delete_note_id, Some(1));
 }
