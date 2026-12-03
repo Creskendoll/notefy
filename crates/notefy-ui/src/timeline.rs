@@ -357,36 +357,6 @@ fn draw_piano_header(
 
 // ---- main widget ------------------------------------------------------------
 
-/// Render the full scrolling timeline body followed by its horizontal scrollbar.
-pub(crate) fn show(
-    ui: &mut egui::Ui,
-    snapshot: &VisualizerSnapshot<'_>,
-    state: &mut NotefyViewState,
-    render_now: f64,
-    dt: f32,
-    actions: &mut crate::UiActions,
-) {
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let avail = ui.available_size();
-    if avail.x <= 0.0 || avail.y <= 1.0 {
-        return;
-    }
-
-    let scrollbar_h = theme::SCROLLBAR_HEIGHT.min(avail.y.max(0.0));
-    let body_rect = Rect::from_min_size(
-        ui.cursor().min,
-        egui::vec2(avail.x, (avail.y - scrollbar_h).max(0.0)),
-    );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
-        show_without_scrollbar(ui, snapshot, state, render_now, dt, actions);
-    });
-    let scrollbar_rect =
-        Rect::from_min_size(body_rect.left_bottom(), egui::vec2(avail.x, scrollbar_h));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(scrollbar_rect), |ui| {
-        show_scrollbar(ui, snapshot, state);
-    });
-}
-
 /// Render the time ruler (`|<` / Play/Stop), the `Piano Roll` header, and, when expanded, the
 /// pitch gutter + note-grid canvas. Does not allocate or paint the horizontal scrollbar.
 pub(crate) fn show_without_scrollbar(

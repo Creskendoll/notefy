@@ -6,14 +6,16 @@ Notefy's current recording and timeline controls create unnecessary friction in 
 
 ## What Changes
 
-- **Play/Stop icon button on the note bar**: Remove the `Play` / `Stop` text button from the top menu bar and add a compact icon button (`▶` / `■`) inside the time-ruler gutter corner directly above the pitch-axis note bar, immediately to the right of the `|<` (reset seek) button. Widen `GUTTER_WIDTH` from `48.0` px to `56.0` px so both icon buttons fit cleanly and remain aligned with both the Piano Roll gutter and the Guitar Tab string-label gutter.
+- **Play/Stop icon button on the note bar**: Remove the `Play` / `Stop` text button from the top menu bar and add a compact icon button (`▶` / `■`) inside the time-ruler gutter corner next to the `|<` (reset seek) button, on the topmost strip above the `"Piano Roll"` header. Widen `GUTTER_WIDTH` from `48.0` px to `56.0` px so both icon buttons fit cleanly and remain aligned with both the Piano Roll gutter and the Guitar Tab string-label gutter.
 - **Replace `Follow Host` with `Record` mode** (**BREAKING** behavior change for DAW transport sync):
   - Rename the top-bar toggle and host parameter display name from `"Follow Host"` to `"Record"` (preserving `#[id = "sync_transport"]` for DAW project/preset compatibility; default `true`).
   - When `Record` is active (`true`), any incoming voiced audio (`frame.voice_count > 0`) triggers auto-recording regardless of DAW `host_playing` transport state, and recording auto-stops after `silence_stop_sec` of continuous silence (trimming trailing silence).
   - When `Record` is inactive (`false`), Notefy is disarmed and ignores all incoming live audio (no capture, no playhead advance).
   - Keep `Silence Auto-Stop` always enabled in the Settings panel (no longer disabled when `Record` is active; still hidden in standalone mode).
   - Allow timeline playback (Play/Stop icon button and `Space` shortcut) even while `Record` is active. If incoming voiced audio arrives while playback is running and `Record` is active, playback stops immediately and recording begins.
-- **Collapsible Piano Roll view**: Add a `"Piano Roll"` `CollapsingHeader` bar matching the Guitar Tab and Settings headers, backed by a new persisted host `BoolParam` (`#[id = "show_piano"]`, default `true`). When collapsed, the time ruler (including `|<` and Play/Stop) and horizontal scrollbar stay visible, the pitch gutter and note-grid canvas collapse, and an expanded Guitar Tab panel expands to fill the freed vertical height.
+- **Collapsible Piano Roll view**: Add a `"Piano Roll"` `CollapsingHeader` bar matching the Guitar Tab and Settings headers, backed by a new persisted host `BoolParam` (`#[id = "show_piano"]`, default `true`). The `"Piano Roll"` header sits directly below the time ruler (so `|<` / Play/Stop stay on top), the pitch gutter and note-grid canvas collapse when it is collapsed, and an expanded Guitar Tab panel expands to fill the freed vertical height. The horizontal scrollbar stays pinned to the bottom of the window, below the Guitar Tab panel, in both states.
+- **Settings values reset to defaults**: Add a `"Reset"` button to the Settings drawer next to every row whose value differs from its default, so users can restore a single setting without resetting the whole panel.
+- **Loading indicator during settings re-analysis**: Show the existing top-right loading indicator (with label and progress bar) while settings re-analysis is running, matching the indicator already shown for dropped-in audio files.
 - **Yellow warning styling for the "Settings changed" prompt**: Render the re-analysis confirmation strip as a distinct yellow/amber warning banner (`WARNING_BANNER_BG` fill, `TUNE_AMBER` border and warning text) with explicit inner padding and horizontal margin between elements.
 - **Styled buttons and hover cursor in the "Settings changed" prompt**: Style `"Re-analyze (discard edits)"` with the destructive fill (`BTN_DESTRUCTIVE_BG`) and `"Keep edits"` with the primary fill (`BTN_PRIMARY_BG`), and apply the pointing-hand hover cursor (`CursorIcon::PointingHand`) to both buttons.
 
@@ -21,10 +23,10 @@ Notefy's current recording and timeline controls create unnecessary friction in 
 
 ### New Capabilities
 
-- `record-mode`: Armable `Record` toggle replacing `Follow Host`, sound-triggered auto-recording with always-enabled Silence Auto-Stop, disarmed audio ignore, and playback/recording handoff.
-- `timeline-playback-control`: Ruler-corner Play/Stop icon button positioned next to `|<` directly above the pitch-axis note bar, with aligned `56.0` px gutter geometry.
-- `collapsible-piano-view`: Collapsible Piano Roll panel with persisted `show_piano` parameter, persistent time ruler and scrollbar when collapsed, and automatic height reclamation by expanded Guitar Tab.
-- `reanalysis-warning-banner`: High-visibility yellow/amber warning banner for pending re-analysis with padded layout, primary/destructive button styling, and pointing-hand hover cursors.
+- `record-mode`: Armable `Record` toggle replacing `Follow Host`, sound-triggered auto-recording with always-enabled Silence Auto-Stop, disarmed audio ignore, playback/recording handoff, and per-row `"Reset"` buttons in the Settings drawer.
+- `timeline-playback-control`: Ruler-corner Play/Stop icon button positioned next to `|<` on the topmost strip above the `"Piano Roll"` header, with aligned `56.0` px gutter geometry.
+- `collapsible-piano-view`: Collapsible Piano Roll panel with persisted `show_piano` parameter, `"Piano Roll"` header below the time ruler, a bottom-pinned horizontal scrollbar below Guitar Tab, and automatic height reclamation by expanded Guitar Tab.
+- `reanalysis-warning-banner`: High-visibility yellow/amber warning banner for pending re-analysis with padded layout, primary/destructive button styling, pointing-hand hover cursors, and a top-right loading indicator while re-analysis runs.
 
 ### Modified Capabilities
 

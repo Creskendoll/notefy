@@ -1872,9 +1872,13 @@ fn tab_panel_header_toggles_expanded_state() {
     assert!(!ui.show_tab());
     let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
 
-    // Collapsed: header bar only, no staff, no variant buttons.
+    // Collapsed: header bar only, no staff, no variant buttons; the scrollbar keeps the bottom
+    // strip so the header stops above it.
     let collapsed = egui::Rect::from_min_size(
-        egui::Pos2::new(0.0, rect.bottom() - theme::TAB_HEADER_HEIGHT - 1.0),
+        egui::Pos2::new(
+            0.0,
+            rect.bottom() - theme::SCROLLBAR_HEIGHT - theme::TAB_HEADER_HEIGHT - 1.0,
+        ),
         egui::vec2(900.0, theme::TAB_HEADER_HEIGHT + 1.0),
     );
     assert!(
@@ -1883,8 +1887,8 @@ fn tab_panel_header_toggles_expanded_state() {
         ui.state.last_tab_rect
     );
     assert!(
-        (ui.state.last_tab_rect.bottom() - rect.bottom()).abs() < 0.5,
-        "collapsed header bar must sit flush with the bottom edge"
+        (ui.state.last_tab_rect.bottom() - (rect.bottom() - theme::SCROLLBAR_HEIGHT)).abs() < 0.5,
+        "collapsed header bar must sit on the bottom scrollbar"
     );
     assert!(ui.state.last_tab_variant_rects.is_empty());
     assert!(ui.state.last_tab_badge_rects.is_empty());
@@ -2022,10 +2026,7 @@ fn tab_panel_splitter_resizes_and_clamps() {
     let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
     assert!((ui.state.last_tab_rect.height() - expected).abs() < 1e-3);
     assert!(
-        (ui.state.last_canvas_rect.bottom() + theme::SCROLLBAR_HEIGHT
-            - ui.state.last_tab_rect.top())
-        .abs()
-            < 1e-3,
+        (ui.state.last_canvas_rect.bottom() - ui.state.last_tab_rect.top()).abs() < 1e-3,
         "timeline must shrink by the same amount"
     );
 
@@ -2076,51 +2077,59 @@ fn tab_panel_splitter_resizes_and_clamps() {
 }
 
 #[test]
-fn tab_panel_sits_flush_against_bottom_edge() {
+fn tab_panel_sits_above_the_bottom_scrollbar() {
     let ctx = egui::Context::default();
     apply_theme(&ctx);
     let mut ui = NotefyUi::new();
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
     let snap = tab_snapshot(&[]);
+    let scrollbar_top = rect.bottom() - theme::SCROLLBAR_HEIGHT;
 
-    // Collapsed: the header bar is flush with the bottom edge (no margin above Settings).
+    // Collapsed: the header bar rests on the bottom scrollbar strip (no margin above Settings).
     let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
     let collapsed = ui.state.last_tab_rect;
     assert!(
-        (collapsed.bottom() - rect.bottom()).abs() < 0.5,
-        "collapsed header {} must reach {rect:?} bottom",
+        (collapsed.bottom() - scrollbar_top).abs() < 0.5,
+        "collapsed header {} must end at the scrollbar {scrollbar_top}",
         collapsed.bottom()
     );
     assert!(
-        (ui.state.last_canvas_rect.bottom() + theme::SCROLLBAR_HEIGHT - collapsed.top()).abs()
-            < 0.5,
+        (ui.state.last_canvas_rect.bottom() - collapsed.top()).abs() < 0.5,
         "timeline must end where the tab panel starts"
     );
+    let scrollbar = ui.state.last_scrollbar_rect;
     assert!(
-        (ui.state.last_scrollbar_rect.bottom() - collapsed.top()).abs() < 0.5,
-        "MIDI scrollbar must touch the tab panel: scrollbar {:?} vs tab {:?}",
-        ui.state.last_scrollbar_rect,
-        collapsed
+        scrollbar.top() >= collapsed.bottom() - 0.5,
+        "horizontal scrollbar must sit BELOW the tab panel: scrollbar {scrollbar:?} vs tab \
+         {collapsed:?}"
+    );
+    assert!(
+        (scrollbar.bottom() - rect.bottom()).abs() < 0.5,
+        "scrollbar must be the bottom strip, not between piano roll and tab: {scrollbar:?}"
     );
 
-    // Expanded: same flush bottom edge, zero-gap above Settings.
+    // Expanded: same bottom scrollbar strip below the tab staff.
     ui.set_show_tab(true);
     let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
     let tab_rect = ui.state.last_tab_rect;
     assert!(
-        (tab_rect.bottom() - rect.bottom()).abs() < 0.5,
-        "expanded tab bottom {} must reach {rect:?} bottom",
+        (tab_rect.bottom() - scrollbar_top).abs() < 0.5,
+        "expanded tab bottom {} must end at the scrollbar {scrollbar_top}",
         tab_rect.bottom()
     );
     assert!(
-        (ui.state.last_canvas_rect.bottom() + theme::SCROLLBAR_HEIGHT - tab_rect.top()).abs() < 0.5,
+        (ui.state.last_canvas_rect.bottom() - tab_rect.top()).abs() < 0.5,
         "timeline must end where the tab panel starts"
     );
+    let scrollbar = ui.state.last_scrollbar_rect;
     assert!(
-        (ui.state.last_scrollbar_rect.bottom() - tab_rect.top()).abs() < 0.5,
-        "MIDI scrollbar must touch the tab panel: scrollbar {:?} vs tab {:?}",
-        ui.state.last_scrollbar_rect,
-        tab_rect
+        scrollbar.top() >= tab_rect.bottom() - 0.5,
+        "horizontal scrollbar must sit BELOW the tab panel: scrollbar {scrollbar:?} vs tab \
+         {tab_rect:?}"
+    );
+    assert!(
+        (scrollbar.bottom() - rect.bottom()).abs() < 0.5,
+        "scrollbar must be the bottom strip, not between piano roll and tab: {scrollbar:?}"
     );
 }
 
@@ -2885,8 +2894,18 @@ fn piano_roll_header_toggles_and_expanded_tab_fills_freed_height() {
         "collapsed Piano Roll must let Tab exceed 60% of post-HUD {post_hud}: {tab_rect:?}"
     );
     assert!(
-        (tab_rect.height() - (rect.bottom() - tab_rect.top())).abs() <= 1.0,
-        "Tab must fill the remaining height: {tab_rect:?}"
+        (tab_rect.height() - (rect.bottom() - theme::SCROLLBAR_HEIGHT - tab_rect.top())).abs()
+            <= 1.0,
+        "Tab must fill the remaining height above the bottom scrollbar: {tab_rect:?}"
+    );
+    let scrollbar = ui.state.last_scrollbar_rect;
+    assert!(
+        scrollbar.top() >= tab_rect.bottom() - 0.5,
+        "scrollbar sits BELOW the collapsed Piano Roll's Guitar Tab: {scrollbar:?} {tab_rect:?}"
+    );
+    assert!(
+        (scrollbar.bottom() - rect.bottom()).abs() < 0.5,
+        "scrollbar is the bottom strip: {scrollbar:?}"
     );
     assert_ne!(
         hover_cursor(

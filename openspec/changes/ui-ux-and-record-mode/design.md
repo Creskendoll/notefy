@@ -109,7 +109,8 @@ In `crates/notefy-plugin/src/editor.rs`:
 
 ### 4. Ruler-Corner Play/Stop Icon Button (`crates/notefy-ui/src/timeline.rs`)
 
-In `timeline::show`, inside the `if ruler_h > 0.0` gutter-corner block (still rendered last to avoid egui 0.31 out-of-flow cursor rewind):
+The time ruler is the topmost strip of the timeline (above the `"Piano Roll"` header), so the `|<` / Play/Stop buttons stay pinned above the header.
+In `timeline::show_without_scrollbar`, inside the `if ruler_h > 0.0` gutter-corner block (still rendered last to avoid egui 0.31 out-of-flow cursor rewind):
 - `corner_rect = Rect::from_min_size(ruler_rect.min, egui::vec2(theme::GUTTER_WIDTH, ruler_h))` (`56.0 × 22.0`).
 - `inner = corner_rect.shrink(3.0)` (`50.0 × 16.0`).
 - `btn_h = (ruler_h - 6.0).max(12.0)` (`16.0`), `btn_w = 24.0`, `gap = 2.0`.
@@ -129,36 +130,51 @@ In `timeline::show`, inside the `if ruler_h > 0.0` gutter-corner block (still re
 ### 5. Collapsible Piano Roll Layout (`crates/notefy-ui/src/lib.rs`, `crates/notefy-ui/src/timeline.rs`)
 
 Vertical stack below HUD (and its `1.0 px` top separator):
-1. **Piano Roll header bar** (`PIANO_HEADER_HEIGHT = 24.0 px`, painted in `PANEL_BG` with `1.0 px` bottom `GRID` stroke) rendered in `crates/notefy-ui/src/lib.rs` via `draw_piano_header(ui, state, actions)`:
+1. **Time ruler** (`RULER_HEIGHT = 22.0 px`) with the `|<` / Play-Stop corner buttons, rendered first by `timeline::show_without_scrollbar`; it stays on top in both states.
+2. **Piano Roll header bar** (`PIANO_HEADER_HEIGHT = 24.0 px`, painted in `PANEL_BG` with a `1.0 px` bottom `GRID` stroke) rendered by `timeline::draw_piano_header` directly below the ruler:
    - Uses `egui::CollapsingHeader::new("Piano Roll").id_salt("notefy_piano_roll").open(Some(state.show_piano)).show(ui, |_| {})` (exact same widget/style as `"Guitar Tab"` in `tab.rs`).
    - Hover sets `CursorIcon::PointingHand`; click sets `actions.toggle_piano = true`.
    - Under `#[cfg(test)]`, stores `state.last_piano_toggle_rect = header.header_response.rect`.
-2. **Height allocation** in `NotefyUi::show()` for remaining `avail = ui.available_size()`:
-   - `collapsed_tab_h = theme::TAB_HEADER_HEIGHT + 1.0` (`25.0 px`).
-   - `collapsed_timeline_h = (theme::RULER_HEIGHT + theme::SCROLLBAR_HEIGHT).min(avail.y.max(0.0))` (`34.0 px`).
-   - If `self.state.show_piano`:
-     - `tab_h = if self.state.show_tab { clamped_tab_height(self.state.tab_height, avail.y).max(collapsed_tab_h) } else { collapsed_tab_h }.min(avail.y.max(0.0))`
-     - `timeline_h = (avail.y - tab_h).max(0.0)`
-   - Else (`!self.state.show_piano`):
-     - `timeline_h = collapsed_timeline_h`
-     - `tab_h = if self.state.show_tab { (avail.y - timeline_h).max(0.0) } else { collapsed_tab_h.min((avail.y - timeline_h).max(0.0)) }`
-   - The vertical drag splitter between timeline and Guitar Tab is registered **only when** `self.state.show_piano && tab_h > collapsed_tab_h`.
-3. **Collapsed mode in `timeline::show()`**:
-   - Always allocate and paint the top `ruler_rect` (`RULER_HEIGHT = 22.0`), run viewport/playhead math (`view_start_sec`, `view_span_sec`, `total_duration_sec`, `apply_follow_playhead`), handle ruler seek clicks/drags, and paint the `[|<][▶]` corner buttons.
-   - When `state.show_piano` is `false`: skip allocating/painting `gutter_rect` and `canvas_rect` (set `state.last_canvas_rect = Rect::NOTHING` and `state.last_offscreen_rects = Default::default()` under `#[cfg(test)]`), then allocate and paint the bottom horizontal scrollbar (`SCROLLBAR_HEIGHT = 12.0`).
+3. **Pitch gutter + note-grid canvas** when `show_piano` is `true`; skipped entirely when collapsed.
+4. **Guitar Tab panel** (color: expanded or header-only).
+5. **Horizontal scrollbar** (`SCROLLBAR_HEIGHT = 12.0 px`) pinned to the bottom of the window, below the Guitar Tab panel in every state.
 
-*Alternative considered*: Placing `"Piano Roll"` header between the ruler and the grid. Rejected because placing `"Piano Roll"` above the ruler keeps `[|<][▶]` directly on top of the pitch-axis note gutter when expanded, while still keeping the ruler and scrollbar visible when collapsed.
+Height allocation in `NotefyUi::show()` for `avail = ui.available_size()`:
+- `scrollbar_h = theme::SCROLLBAR_HEIGHT.min(avail.y.max(0.0))` and `body_avail_y = (avail.y - scrollbar_h).max(0.0)` (the scrollbar always owns the bottom strip).
+- `collapsed_tab_h = theme::TAB_HEADER_HEIGHT + 1.0` (`25.0 px`).
+- If `self.state.show_piano`:
+  - `tab_h = if show_tab { clamped_tab_height(tab_height, body_avail_y).max(collapsed_tab_h) } else { collapsed_tab_h }.min(body_avail_y)`
+  - `timeline_h = (body_avail_y - tab_h).max(0.0)`
+- Else (`!self.state.show_piano`):
+  - `timeline_h = (theme::RULER_HEIGHT + theme::PIANO_HEADER_HEIGHT).min(body_avail_y)`
+  - `tab_h = if show_tab { (body_avail_y - timeline_h).max(0.0) } else { collapsed_tab_h.min((body_avail_y - timeline_h).max(0.0)) }`
+- Render `timeline::show_without_scrollbar` in `timeline_rect`, `tab::show` in `tab_rect`, then `timeline::show_scrollbar` in the bottom strip at `top_left.y + (avail.y - scrollbar_h)`.
+- The vertical drag splitter between timeline and Guitar Tab is registered **only when** `self.state.show_piano && tab_h > collapsed_tab_h`.
+
+*Alternative considered*: Keeping the scrollbar between the Piano Roll canvas and Guitar Tab. Rejected because the user wants the scrollbar as the window's bottom edge below the Tab panel, so it never separates the two note views.
 
 ### 6. Re-analysis Warning Banner (`crates/notefy-ui/src/lib.rs`)
 
 Add `fn draw_reanalysis_banner(ui: &mut egui::Ui, actions: &mut UiActions) -> (egui::Rect, egui::Rect)` called when `snapshot.reanalysis_pending_confirm`:
-- Wrap in `egui::Frame::NONE.fill(theme::WARNING_BANNER_BG).inner_margin(egui::Margin::symmetric(10, 6))` and paint a `1.0 px` `theme::TUNE_AMBER` line along the bottom edge of the frame rect.
+- Wrap in `egui::Frame::NONE.fill(theme::WARNING_BANNER_BG).inner_margin(egui::Margin::symmetric(10, 6))`, force full width (`ui.set_min_width(ui.available_width())`) and paint a `1.0 px` `theme::TUNE_AMBER` line along the bottom edge of the frame rect.
 - Inside the frame, set `ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);` and lay out with `ui.horizontal_wrapped`:
   - `ui.label(egui::RichText::new("Settings changed — re-analyze audio and discard manual edits?").color(theme::TUNE_AMBER).strong());`
   - `let confirm = with_hand_cursor(ui, ui.add(destructive_button("Re-analyze (discard edits)")));`
   - `let dismiss = with_hand_cursor(ui, ui.add(primary_button("Keep edits")));`
 
-### 7. Parallelization Plan for Small Coding Agents
+### 7. Settings Reset Buttons (`crates/notefy-plugin/src/settings.rs`)
+
+In the Settings drawer, any row whose current value differs from its default SHALL render a compact `"Reset"` button next to the control. Clicking it restores that single host parameter to its default through the parameter setter and re-runs `sync_pipeline` when the parameter feeds the audio pipeline. Rows already at their default SHALL NOT show the button.
+
+*Alternative considered*: A single panel-wide "Reset all" button. Rejected because users want to undo one experimental adjustment without discarding every other setting.
+
+### 8. Loading Indicator During Settings Re-analysis (`crates/notefy-ui/src/lib.rs`, `crates/notefy-plugin/src/editor.rs`)
+
+While a settings re-analysis is running, the host SHALL populate `snapshot.loading` with the re-analysis label and progress (the same `LoadingProgress` used for dropped-in audio), so the existing top-right loading indicator (label + proportional bar + spinner) appears in the menu bar. No new widget is required.
+
+*Alternative considered*: A separate re-analysis progress widget. Rejected: the top-right indicator already exists and matches the dropped-audio path.
+
+### 9. Parallelization Plan for Small Coding Agents
 
 To let small coding agents work simultaneously without merge conflicts, work is split into three waves with disjoint file ownership in Wave 1:
 

@@ -370,24 +370,25 @@ impl NotefyUi {
             let avail = ui.available_size();
             // The Guitar Tab header bar is always visible; expanding adds the staff body.
             let collapsed_h = theme::TAB_HEADER_HEIGHT + 1.0;
+            // The scrollbar always gets its own bottom strip, below the Guitar Tab panel.
+            let scrollbar_h = theme::SCROLLBAR_HEIGHT.min(avail.y.max(0.0));
+            let body_avail_y = (avail.y - scrollbar_h).max(0.0);
             let (timeline_h, tab_h) = if self.state.show_piano {
                 let tab_h = if self.state.show_tab {
-                    clamped_tab_height(self.state.tab_height, avail.y).max(collapsed_h)
+                    clamped_tab_height(self.state.tab_height, body_avail_y).max(collapsed_h)
                 } else {
                     collapsed_h
                 }
-                .min(avail.y.max(0.0));
-                ((avail.y - tab_h).max(0.0), tab_h)
+                .min(body_avail_y);
+                ((body_avail_y - tab_h).max(0.0), tab_h)
             } else {
-                // Collapsed Piano Roll: only the ruler, its header and the scrollbar stay above
-                // the Tab panel (the header is drawn inside the timeline).
+                // Collapsed Piano Roll: only the ruler and its header stay above the Tab panel.
                 let timeline_h =
-                    (theme::RULER_HEIGHT + theme::PIANO_HEADER_HEIGHT + theme::SCROLLBAR_HEIGHT)
-                        .min(avail.y.max(0.0));
+                    (theme::RULER_HEIGHT + theme::PIANO_HEADER_HEIGHT).min(body_avail_y);
                 let tab_h = if self.state.show_tab {
-                    (avail.y - timeline_h).max(0.0)
+                    (body_avail_y - timeline_h).max(0.0)
                 } else {
-                    collapsed_h.min((avail.y - timeline_h).max(0.0))
+                    collapsed_h.min((body_avail_y - timeline_h).max(0.0))
                 };
                 (timeline_h, tab_h)
             };
@@ -395,7 +396,14 @@ impl NotefyUi {
             let timeline_rect =
                 egui::Rect::from_min_size(top_left, egui::vec2(avail.x, timeline_h.max(0.0)));
             ui.scope_builder(egui::UiBuilder::new().max_rect(timeline_rect), |ui| {
-                timeline::show(ui, snapshot, &mut self.state, render_now, dt, &mut actions);
+                timeline::show_without_scrollbar(
+                    ui,
+                    snapshot,
+                    &mut self.state,
+                    render_now,
+                    dt,
+                    &mut actions,
+                );
             });
             if tab_h > 0.0 {
                 let tab_rect = egui::Rect::from_min_size(
@@ -423,7 +431,7 @@ impl NotefyUi {
                     }
                     if splitter.dragged() {
                         let requested = tab_h - splitter.drag_delta().y;
-                        self.state.tab_height = clamped_tab_height(requested, avail.y);
+                        self.state.tab_height = clamped_tab_height(requested, body_avail_y);
                     }
                 }
             } else {
@@ -436,6 +444,15 @@ impl NotefyUi {
                     self.state.last_tab_omitted_rect = egui::Rect::NOTHING;
                 }
             }
+
+            // Bottom strip: the shared horizontal timeline scrollbar, under the Tab panel.
+            let scrollbar_rect = egui::Rect::from_min_size(
+                egui::pos2(top_left.x, top_left.y + (avail.y - scrollbar_h).max(0.0)),
+                egui::vec2(avail.x, scrollbar_h),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(scrollbar_rect), |ui| {
+                timeline::show_scrollbar(ui, snapshot, &mut self.state);
+            });
         });
 
         if let Some(file) = ui.ctx().input(|i| i.raw.dropped_files.first().cloned()) {
