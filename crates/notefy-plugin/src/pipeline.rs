@@ -3,8 +3,9 @@
 use notefy_dsp::history::NoteHistory;
 use notefy_dsp::tracker::{NoteTracker, TrackerConfig};
 use notefy_dsp::{NoteEvent, NoteInfo, PitchEstimate, PitchFrame};
-use notefy_ui::{LoadingProgress, UiActions, VisualizerSnapshot};
+use notefy_ui::{LoadingProgress, NoteEditAction, UiActions, VisualizerSnapshot};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::audition::AuditionPlayer;
@@ -13,6 +14,10 @@ use crate::clip::{AnalyzedClip, LoadedClip};
 pub const RING_CAPACITY: usize = 256;
 /// Default seconds of continuous silence before free-play auto-stops.
 pub const DEFAULT_SILENCE_STOP_SEC: f64 = 3.0;
+/// Lock-free ring for mono live-audio capture (~1.36 s at 48 kHz).
+pub const AUDIO_CAPTURE_RING_CAPACITY: usize = 65_536;
+/// Maximum live audio retained for re-analysis.
+pub const MAX_LIVE_AUDIO_SEC: f64 = 600.0;
 const STALL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Atomics shared between the audio thread and editor thread (no locks).
@@ -22,6 +27,10 @@ pub struct AudioShared {
     pub dropped_frames: AtomicU32,
     /// Host transport state, written every `process()` call.
     pub host_playing: AtomicBool,
+    /// Bumped by the UI thread when the audition ring must be drained.
+    pub audition_flush_epoch: AtomicU32,
+    /// Audio-thread acknowledgment after draining the requested flush epoch.
+    pub audition_flush_ack_epoch: AtomicU32,
     is_standalone: AtomicBool,
 }
 
@@ -32,6 +41,8 @@ impl AudioShared {
             reset_epoch: AtomicU32::new(0),
             dropped_frames: AtomicU32::new(0),
             host_playing: AtomicBool::new(true),
+            audition_flush_epoch: AtomicU32::new(0),
+            audition_flush_ack_epoch: AtomicU32::new(0),
             is_standalone: AtomicBool::new(false),
         }
     }
@@ -51,6 +62,24 @@ impl AudioShared {
 
     pub fn epoch(&self) -> u32 {
         self.reset_epoch.load(Ordering::Acquire)
+    }
+
+    /// Asks the audio thread to drain the audition ring before its next mix.
+    pub fn bump_audition_flush(&self) {
+        self.audition_flush_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn audition_flush_epoch(&self) -> u32 {
+        self.audition_flush_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn audition_flush_ack_epoch(&self) -> u32 {
+        self.audition_flush_ack_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn acknowledge_audition_flush(&self, epoch: u32) {
+        self.audition_flush_ack_epoch
+            .store(epoch, Ordering::Release);
     }
 
     pub fn record_drop(&self) {
@@ -103,7 +132,7 @@ pub struct UiPipeline {
     /// Set by `seek_to`; the next incoming frame truncates notes at the playhead.
     pending_punch_in: bool,
     /// Clip loaded via drop/`Open`; live frames are ignored while this is `Some`.
-    loaded_clip: Option<LoadedClip>,
+    loaded_clip: Option<Arc<LoadedClip>>,
     /// Active background clip loading indicator; live frames are ignored while `Some`.
     loading: Option<LoadingProgress>,
     /// Mirrors `params.sync_transport`: when false, auto-record on note and auto-stop
@@ -119,6 +148,14 @@ pub struct UiPipeline {
     silence_stop_sec: f64,
     audition_tx: Option<rtrb::Producer<f32>>,
     audition_player: AuditionPlayer,
+    audition_flush_waiting_for: Option<u32>,
+    /// UI half of the live-audio capture ring, installed by the editor.
+    audio_capture_rx: Option<rtrb::Consumer<f32>>,
+    /// Mono live samples retained for zero-decode re-analysis.
+    live_audio: Vec<f32>,
+    live_audio_sample_rate: f32,
+    /// True once the user edits a note; re-analysis then needs confirmation.
+    has_manual_edits: bool,
 }
 
 impl UiPipeline {
@@ -149,6 +186,11 @@ impl UiPipeline {
             silence_stop_sec: DEFAULT_SILENCE_STOP_SEC,
             audition_tx: None,
             audition_player: AuditionPlayer::new(),
+            audition_flush_waiting_for: None,
+            audio_capture_rx: None,
+            live_audio: Vec::new(),
+            live_audio_sample_rate: sample_rate,
+            has_manual_edits: false,
         }
     }
 
@@ -163,6 +205,11 @@ impl UiPipeline {
     }
 
     pub(crate) fn pump_at(&mut self, shared: &AudioShared, now: Instant) {
+        let sample_rate = shared.sample_rate();
+        if sample_rate.to_bits() != self.live_audio_sample_rate.to_bits() {
+            self.live_audio.clear();
+            self.live_audio_sample_rate = sample_rate;
+        }
         let epoch = shared.epoch();
         if epoch != self.epoch_seen || std::mem::take(&mut self.just_opened) {
             // Mute/bypass/reopen: drop stale frames and close the active note, but keep
@@ -171,6 +218,10 @@ impl UiPipeline {
             self.tracker.finish(&mut self.history);
             self.active_notes.clear();
             self.sample_rate = shared.sample_rate();
+            if self.sample_rate.to_bits() != self.live_audio_sample_rate.to_bits() {
+                self.live_audio.clear();
+                self.live_audio_sample_rate = self.sample_rate;
+            }
             self.tracker.set_sample_rate(self.sample_rate);
             self.record_anchor_raw_samples = None;
             self.current_pitch = None;
@@ -185,6 +236,9 @@ impl UiPipeline {
         // cannot append to the clip's notes.
         if self.loaded_clip.is_some() || self.loading.is_some() {
             while self.consumer.pop().is_ok() {}
+            if let Some(rx) = &mut self.audio_capture_rx {
+                while rx.pop().is_ok() {}
+            }
             self.current_pitch = None;
             self.active_notes.clear();
             self.last_rx = now;
@@ -240,6 +294,16 @@ impl UiPipeline {
                 }
             }
         }
+        if let Some(rx) = &mut self.audio_capture_rx {
+            let max_samples =
+                (f64::from(self.live_audio_sample_rate) * MAX_LIVE_AUDIO_SEC) as usize;
+            while let Ok(sample) = rx.pop() {
+                if (self.follow_host || self.auto_recording) && self.live_audio.len() < max_samples
+                {
+                    self.live_audio.push(sample);
+                }
+            }
+        }
         self.history.prune(self.tracker.now_sec());
 
         if now.saturating_duration_since(self.last_rx) > STALL_TIMEOUT {
@@ -271,6 +335,7 @@ impl UiPipeline {
     }
 
     pub fn snapshot(&mut self) -> VisualizerSnapshot<'_> {
+        let is_playing = self.is_playing();
         VisualizerSnapshot {
             current_pitch: self.current_pitch,
             active_note: self.active_notes.first().copied(),
@@ -280,13 +345,19 @@ impl UiPipeline {
             accidental_style: self.config.accidental_style,
             follow_host: self.follow_host,
             loading: self.loading.clone(),
+            is_playing,
+            reanalysis_pending_confirm: false,
+            external_file_hovering: false,
         }
     }
 
     /// Toggle free-play auto-record mode; switching closes any in-progress segment.
-    pub fn set_follow_host(&mut self, follow_host: bool) {
+    pub fn set_follow_host(&mut self, follow_host: bool, shared: &AudioShared) {
         if self.follow_host == follow_host {
             return;
+        }
+        if follow_host {
+            self.stop_playback(shared);
         }
         self.follow_host = follow_host;
         if !follow_host {
@@ -310,10 +381,21 @@ impl UiPipeline {
         self.follow_host
     }
 
+    pub fn is_actively_recording(&self, shared: &AudioShared) -> bool {
+        if shared.is_standalone() {
+            false
+        } else if self.follow_host {
+            shared.host_playing()
+        } else {
+            self.auto_recording
+        }
+    }
+
     /// Begin progressive loading of a new audio clip: clears the board and sets indeterminate loading.
     pub fn begin_clip_load(&mut self, name: String) {
         while self.consumer.pop().is_ok() {}
         self.reset_board();
+        self.live_audio.clear();
         self.loaded_clip = None;
         self.loading = Some(LoadingProgress {
             label: name,
@@ -381,13 +463,14 @@ impl UiPipeline {
             self.history.begin_event(ev);
             self.history.close_active(end_sec);
         }
-        self.loaded_clip = Some(analyzed.clip);
+        self.loaded_clip = Some(Arc::new(analyzed.clip));
     }
 
     /// Replace the board with MIDI-imported notes (UI thread only).
     pub fn load_midi_events(&mut self, events: Vec<NoteEvent>) {
         while self.consumer.pop().is_ok() {}
         self.reset_board();
+        self.live_audio.clear();
         let mut max_end: f64 = 0.0;
         for ev in events {
             let end_sec = ev.end_sec;
@@ -404,10 +487,11 @@ impl UiPipeline {
 
     /// Move the playhead without erasing notes; the next incoming frame punches in:
     /// notes at or after the target are truncated and recording starts there.
-    pub fn seek_to(&mut self, target_sec: f64) {
+    pub fn seek_to(&mut self, target_sec: f64, shared: &AudioShared) {
         if !target_sec.is_finite() {
             return;
         }
+        self.stop_playback(shared);
         self.tracker.finish(&mut self.history);
         self.tracker.reset();
         self.current_pitch = None;
@@ -421,7 +505,7 @@ impl UiPipeline {
     }
 
     pub fn loaded_clip(&self) -> Option<&LoadedClip> {
-        self.loaded_clip.as_ref()
+        self.loaded_clip.as_deref()
     }
 
     /// Drop the loaded clip so live detection resumes at the current board.
@@ -434,22 +518,148 @@ impl UiPipeline {
         self.audition_tx = Some(tx);
     }
 
+    /// Hand over the UI half of the live-audio capture ring.
+    pub fn set_audio_capture_rx(&mut self, rx: rtrb::Consumer<f32>) {
+        self.audio_capture_rx = Some(rx);
+    }
+
+    pub fn toggle_playback(&mut self, shared: &AudioShared, a4_hz: f32) {
+        if self.is_playing() {
+            self.stop_playback(shared);
+            return;
+        }
+        if !shared.is_standalone() && self.follow_host {
+            return;
+        }
+        self.request_audition_flush(shared);
+        let events = self.history.events();
+        self.audition_player
+            .start_sequence(events, self.playhead_sec, self.sample_rate, a4_hz);
+    }
+
+    pub fn stop_playback(&mut self, shared: &AudioShared) {
+        self.audition_player.stop_sequence();
+        self.request_audition_flush(shared);
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.audition_player.is_sequence_playing()
+    }
+
+    pub fn trigger_duration_preview(&mut self, shared: &AudioShared, ms: f32, a4_hz: f32) {
+        self.stop_playback(shared);
+        self.audition_player
+            .trigger_duration_preview(ms, self.sample_rate, a4_hz);
+    }
+
+    pub fn trigger_gate_preview(&mut self, shared: &AudioShared, db: f32, a4_hz: f32) {
+        self.stop_playback(shared);
+        self.audition_player
+            .trigger_gate_preview(db, self.sample_rate, a4_hz);
+    }
+
+    pub fn apply_note_edit(&mut self, edit: NoteEditAction) -> Option<NoteEvent> {
+        let id = match edit {
+            NoteEditAction::Create {
+                midi,
+                start_sec,
+                end_sec,
+            } => self.history.insert_manual_note(NoteEvent {
+                id: 0,
+                midi,
+                start_sec,
+                end_sec,
+                avg_cents: 0.0,
+                confidence: 1.0,
+                is_active: false,
+            })?,
+            NoteEditAction::Update {
+                id,
+                midi,
+                start_sec,
+                end_sec,
+            } => {
+                if !self.history.update_note(id, midi, start_sec, end_sec) {
+                    return None;
+                }
+                id
+            }
+        };
+        self.has_manual_edits = true;
+        self.history.events().iter().find(|ev| ev.id == id).copied()
+    }
+
+    pub fn has_manual_edits(&self) -> bool {
+        self.has_manual_edits
+    }
+
+    pub fn clear_manual_edits(&mut self) {
+        self.has_manual_edits = false;
+    }
+
+    pub fn has_reanalysis_audio(&self) -> bool {
+        self.loaded_clip.is_some() || !self.live_audio.is_empty()
+    }
+
+    pub fn reanalysis_source(&self) -> Option<Arc<LoadedClip>> {
+        self.loaded_clip.clone().or_else(|| {
+            (!self.live_audio.is_empty()).then(|| {
+                Arc::new(LoadedClip {
+                    name: "Recorded Audio".to_owned(),
+                    sample_rate: self.live_audio_sample_rate,
+                    samples: self.live_audio.clone(),
+                })
+            })
+        })
+    }
+
+    pub fn finish_reanalysis_clip(&mut self, analyzed: AnalyzedClip, keep_live_audio: bool) {
+        self.history.reset();
+        for ev in analyzed.events {
+            self.history.begin_event(ev);
+            self.history.close_active(ev.end_sec);
+        }
+        if !keep_live_audio {
+            self.live_audio.clear();
+        }
+        self.loading = None;
+    }
+
     /// Render the clicked note: the clip slice when a clip is loaded, else a
     /// reference tone at the note's pitch.
-    pub fn trigger_audition(&mut self, event: NoteEvent) {
+    pub fn trigger_audition(&mut self, event: NoteEvent, shared: &AudioShared) {
+        self.request_audition_flush(shared);
         self.audition_player.trigger(
             event,
-            self.loaded_clip.as_ref(),
+            self.loaded_clip.as_deref(),
             self.sample_rate,
             self.config.a4_hz,
         );
     }
 
     /// Stream pending audition samples into the audio ring; called once per UI frame.
-    pub fn pump_audition(&mut self) {
+    pub fn pump_audition(&mut self, shared: &AudioShared) -> bool {
+        if let Some(epoch) = self.audition_flush_waiting_for {
+            if shared.audition_flush_ack_epoch() != epoch {
+                return self.audition_player.is_playing();
+            }
+            self.audition_flush_waiting_for = None;
+        }
         if let Some(tx) = &mut self.audition_tx {
             self.audition_player.pump(tx);
+            if let Some(playhead) = self
+                .audition_player
+                .sequence_playhead_sec(tx.buffer().capacity() - tx.slots())
+            {
+                self.playhead_sec = playhead;
+            }
         }
+        self.audition_player.is_playing()
+    }
+
+    fn request_audition_flush(&mut self, shared: &AudioShared) {
+        shared.bump_audition_flush();
+        self.audition_flush_waiting_for = Some(shared.audition_flush_epoch());
     }
 
     pub fn config(&self) -> TrackerConfig {
@@ -463,11 +673,14 @@ impl UiPipeline {
         self.active_notes = self.tracker.active_notes();
     }
 
-    pub fn apply_actions(&mut self, actions: UiActions) {
+    pub fn apply_actions(&mut self, actions: UiActions, shared: &AudioShared) {
         if actions.clear_history {
+            self.stop_playback(shared);
             self.reset_board();
             self.clear_clip();
             self.loading = None;
+            self.live_audio.clear();
+            self.has_manual_edits = false;
         }
         if let Some(id) = actions.delete_note_id {
             // `history.active()` only inspects the newest event, so scan every active one.
@@ -476,11 +689,15 @@ impl UiPipeline {
                 .events()
                 .iter()
                 .any(|ev| ev.is_active && ev.id == id);
-            self.history.remove_by_id(id);
+            let removed = self.history.remove_by_id(id);
+            self.has_manual_edits |= removed;
             // The tracker would otherwise keep updating the deleted event.
             if was_active {
                 self.tracker.reset();
                 self.active_notes.clear();
+            }
+            if removed && self.history.is_empty() {
+                self.stop_playback(shared);
             }
         }
     }
@@ -492,6 +709,8 @@ impl UiPipeline {
     fn reset_board(&mut self) {
         self.history.reset();
         self.tracker.reset();
+        self.live_audio.clear();
+        self.has_manual_edits = false;
         self.active_notes.clear();
         self.current_pitch = None;
         self.playhead_sec = 0.0;

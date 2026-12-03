@@ -4,7 +4,7 @@
 //! depend on `nih_plug`.
 
 use crate::params::NotefyParams;
-use crate::pipeline::UiPipeline;
+use crate::pipeline::{AudioShared, UiPipeline};
 use nih_plug::prelude::ParamSetter;
 use nih_plug_egui::egui;
 use nih_plug_egui::widgets::ParamSlider;
@@ -17,6 +17,38 @@ const MAX_VOICES_TOOLTIP: &str = "1 = monophonic MPM; 2-8 = polyphonic multi-F0"
 pub const MIN_EXPANDED_HEIGHT: f32 = 80.0;
 pub const DEFAULT_EXPANDED_HEIGHT: f32 = 220.0;
 pub const MAX_EXPANDED_HEIGHT_FRAC: f32 = 0.60;
+
+/// Detection-relevant parameter values; changing any of these changes analyzed notes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetectionSettings {
+    pub noise_gate_db: f32,
+    pub max_voices: u8,
+    pub min_confidence: f32,
+    pub min_note_ms: f32,
+    pub a4_hz: f32,
+}
+
+/// Snapshot of the detection parameters (display-only params are excluded).
+pub fn detection_settings(params: &NotefyParams) -> DetectionSettings {
+    DetectionSettings {
+        noise_gate_db: params.noise_gate_db.value(),
+        max_voices: params.max_voices.value().clamp(1, MAX_VOICES as i32) as u8,
+        min_confidence: params.min_confidence.value(),
+        min_note_ms: params.min_note_ms.value(),
+        a4_hz: params.a4_hz.value(),
+    }
+}
+
+/// Settings panel interactions that the editor turns into audio previews.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct SettingsFeedback {
+    /// `Some(min_note_ms)` when Min Note Duration was dragged or changed.
+    pub preview_duration_ms: Option<f32>,
+    /// `Some(noise_gate_db)` when Noise Gate was dragged or changed.
+    pub preview_gate_db: Option<f32>,
+    /// True on a final release/commit (bypasses the editor's drag throttle).
+    pub immediate: bool,
+}
 
 fn is_open_id() -> egui::Id {
     egui::Id::new("notefy_settings_open")
@@ -39,6 +71,8 @@ struct SettingsProbe {
     confidence_rect: egui::Rect,
     silence_rect: egui::Rect,
     silence_enabled: bool,
+    gate_rect: egui::Rect,
+    duration_rect: egui::Rect,
 }
 
 impl Default for SettingsProbe {
@@ -48,6 +82,8 @@ impl Default for SettingsProbe {
             confidence_rect: egui::Rect::NOTHING,
             silence_rect: egui::Rect::NOTHING,
             silence_enabled: false,
+            gate_rect: egui::Rect::NOTHING,
+            duration_rect: egui::Rect::NOTHING,
         }
     }
 }
@@ -75,22 +111,30 @@ pub fn tracker_config(params: &NotefyParams) -> TrackerConfig {
 }
 
 /// Apply current UI-thread parameters into `UiPipeline` (only calls `set_config` on change).
-pub fn sync_pipeline(params: &NotefyParams, pipeline: &mut UiPipeline) {
+pub fn sync_pipeline(params: &NotefyParams, pipeline: &mut UiPipeline, shared: &AudioShared) {
     let cfg = tracker_config(params);
     if cfg != pipeline.config() {
         pipeline.set_config(cfg);
     }
-    pipeline.set_follow_host(params.sync_transport.value());
+    pipeline.set_follow_host(params.sync_transport.value(), shared);
     pipeline.set_silence_stop_sec(params.silence_stop_sec.value() as f64);
 }
 
 /// Collapsible Settings drawer rendered inside the editor window.
-pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter, standalone: bool) {
+pub fn show(
+    ui: &mut egui::Ui,
+    params: &NotefyParams,
+    setter: &ParamSetter,
+    standalone: bool,
+) -> SettingsFeedback {
+    let mut feedback = SettingsFeedback::default();
     let follow_host = params.sync_transport.value();
     ui.ctx().data_mut(|d| {
         let mut probe = d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
         probe.silence_rect = egui::Rect::NOTHING;
         probe.silence_enabled = false;
+        probe.gate_rect = egui::Rect::NOTHING;
+        probe.duration_rect = egui::Rect::NOTHING;
         d.insert_temp(probe_id(), probe);
     });
     let collapsing = egui::CollapsingHeader::new("Settings")
@@ -109,7 +153,18 @@ pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter, stan
                             ui.end_row();
 
                             ui.label("Noise Gate");
-                            ui.add(ParamSlider::for_param(&params.noise_gate_db, setter));
+                            let gate =
+                                ui.add(ParamSlider::for_param(&params.noise_gate_db, setter));
+                            ui.ctx().data_mut(|d| {
+                                let mut p =
+                                    d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
+                                p.gate_rect = gate.rect;
+                                d.insert_temp(probe_id(), p);
+                            });
+                            if gate.drag_stopped() || gate.changed() {
+                                feedback.preview_gate_db = Some(params.noise_gate_db.value());
+                                feedback.immediate |= gate.drag_stopped();
+                            }
                             ui.end_row();
 
                             ui.label("Min Confidence");
@@ -117,7 +172,18 @@ pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter, stan
                             ui.end_row();
 
                             ui.label("Min Note Duration");
-                            ui.add(ParamSlider::for_param(&params.min_note_ms, setter));
+                            let duration =
+                                ui.add(ParamSlider::for_param(&params.min_note_ms, setter));
+                            ui.ctx().data_mut(|d| {
+                                let mut p =
+                                    d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
+                                p.duration_rect = duration.rect;
+                                d.insert_temp(probe_id(), p);
+                            });
+                            if duration.drag_stopped() || duration.changed() {
+                                feedback.preview_duration_ms = Some(params.min_note_ms.value());
+                                feedback.immediate |= duration.drag_stopped();
+                            }
                             ui.end_row();
 
                             if !standalone {
@@ -193,6 +259,7 @@ pub fn show(ui: &mut egui::Ui, params: &NotefyParams, setter: &ParamSetter, stan
     if collapsing.header_response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    feedback
 }
 
 #[cfg(test)]
@@ -217,7 +284,7 @@ mod tests {
             .with_silence_stop(1.5);
 
         assert_eq!(pipeline.silence_stop_sec(), 3.0);
-        sync_pipeline(&params, &mut pipeline);
+        sync_pipeline(&params, &mut pipeline, &shared);
 
         assert!(!pipeline.follow_host());
         assert!((pipeline.silence_stop_sec() - 1.5).abs() < 1e-4);
@@ -240,6 +307,25 @@ mod tests {
         assert_eq!(cfg.max_voices, 4);
         assert_eq!(cfg.release_hang_ms, def.release_hang_ms);
         assert_eq!(cfg.hysteresis_cents, def.hysteresis_cents);
+    }
+
+    #[test]
+    fn detection_settings_ignores_display_only_params() {
+        let base = detection_settings(&NotefyParams::default());
+        let display_only = NotefyParams::default()
+            .with_sync_transport(false)
+            .with_silence_stop(1.5);
+        assert_eq!(detection_settings(&display_only), base);
+
+        let custom =
+            NotefyParams::with_test_values(-35.0, 0.8, 432.0, 120.0, AccidentalStyleParam::Flats)
+                .with_max_voices(4);
+        let detection = detection_settings(&custom);
+        assert!((detection.noise_gate_db + 35.0).abs() < 1e-4);
+        assert_eq!(detection.max_voices, 4);
+        assert!((detection.min_confidence - 0.8).abs() < 1e-4);
+        assert!((detection.min_note_ms - 120.0).abs() < 1e-4);
+        assert!((detection.a4_hz - 432.0).abs() < 1e-4);
     }
 
     struct CountingContext {
@@ -309,6 +395,29 @@ mod tests {
                 show(ui, params, setter, standalone);
             });
         })
+    }
+
+    fn run_settings_feedback(
+        ctx: &egui::Context,
+        params: &NotefyParams,
+        setter: &ParamSetter,
+        rect: egui::Rect,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> SettingsFeedback {
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut feedback = SettingsFeedback::default();
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                feedback = show(ui, params, setter, false);
+            });
+        });
+        feedback
     }
 
     fn click_at(
@@ -509,6 +618,105 @@ mod tests {
                 assert!(count > 0, "enabled slider should call setter, got {count}");
             }
         }
+    }
+
+    fn drag_slider(
+        ctx: &egui::Context,
+        params: &NotefyParams,
+        setter: &ParamSetter,
+        rect: egui::Rect,
+        slider: egui::Rect,
+        time: &mut f64,
+    ) -> (SettingsFeedback, SettingsFeedback) {
+        let start = egui::Pos2::new(slider.left() + 8.0, slider.center().y);
+        let end = egui::Pos2::new(slider.center().x, slider.center().y);
+        let press = run_settings_feedback(
+            ctx,
+            params,
+            setter,
+            rect,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            *time,
+        );
+        *time += 0.05;
+        let _ = run_settings_feedback(
+            ctx,
+            params,
+            setter,
+            rect,
+            vec![egui::Event::PointerMoved(end)],
+            *time,
+        );
+        *time += 0.05;
+        let release = run_settings_feedback(
+            ctx,
+            params,
+            setter,
+            rect,
+            vec![
+                egui::Event::PointerMoved(end),
+                egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            *time,
+        );
+        *time += 0.05;
+        (press, release)
+    }
+
+    #[test]
+    fn settings_slider_change_emits_feedback() {
+        let ctx = egui::Context::default();
+        let params = NotefyParams::default();
+        let mock = CountingContext {
+            sets: Arc::new(AtomicUsize::new(0)),
+        };
+        let setter = ParamSetter::new(&mock);
+        let rect = screen_rect(520.0);
+        let mut time = 0.0;
+        open_drawer(&ctx, &params, &setter, rect, &mut time);
+
+        let probe = current_probe(&ctx);
+        assert!(
+            probe.gate_rect.width() > 0.0 && probe.duration_rect.width() > 0.0,
+            "slider rects missing: {probe:?}"
+        );
+
+        let (press, release) =
+            drag_slider(&ctx, &params, &setter, rect, probe.gate_rect, &mut time);
+        assert_eq!(
+            press.preview_gate_db,
+            Some(params.noise_gate_db.value()),
+            "Noise Gate drag should request a gate preview"
+        );
+        assert!(
+            release.immediate,
+            "Noise Gate release must commit immediately"
+        );
+
+        let duration_rect = current_probe(&ctx).duration_rect;
+        let (press, release) = drag_slider(&ctx, &params, &setter, rect, duration_rect, &mut time);
+        assert_eq!(
+            press.preview_duration_ms,
+            Some(params.min_note_ms.value()),
+            "Min Note Duration drag should request a duration preview"
+        );
+        assert!(
+            release.immediate,
+            "Min Note Duration release must commit immediately"
+        );
     }
 
     #[test]

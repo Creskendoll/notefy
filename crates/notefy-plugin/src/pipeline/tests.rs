@@ -1,5 +1,6 @@
 use super::*;
 use notefy_dsp::{midi_to_hz, AccidentalStyle, NoteEvent};
+use notefy_ui::NoteEditAction;
 
 const SR: f32 = 48_000.0;
 const HOP: u64 = 256;
@@ -84,7 +85,7 @@ fn frame_count(sec: f64) -> u64 {
 #[test]
 fn free_play_silence_does_not_advance_playhead() {
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false);
+    pipe.set_follow_host(false, &shared);
     assert!(!pipe.follow_host());
     assert_eq!(pipe.silence_stop_sec(), DEFAULT_SILENCE_STOP_SEC);
 
@@ -99,7 +100,7 @@ fn free_play_silence_does_not_advance_playhead() {
 #[test]
 fn free_play_auto_starts_on_note_and_auto_stops_after_silence_trimming_tail() {
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false);
+    pipe.set_follow_host(false, &shared);
 
     let lead = frame_count(1.0);
     let note = frame_count(0.5);
@@ -130,7 +131,7 @@ fn free_play_auto_starts_on_note_and_auto_stops_after_silence_trimming_tail() {
 #[test]
 fn free_play_silence_stop_is_configurable() {
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false);
+    pipe.set_follow_host(false, &shared);
 
     let note = frame_count(0.5);
     let mut frames = frames_of(Some(69), 0, note);
@@ -143,7 +144,7 @@ fn free_play_silence_stop_is_configurable() {
 
     // A 1 s threshold stops the same take; the playhead trims back to the note end.
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false);
+    pipe.set_follow_host(false, &shared);
     pipe.set_silence_stop_sec(1.0);
     let mut frames = frames_of(Some(69), 0, note);
     frames.extend(frames_of(None, note, frame_count(1.2)));
@@ -157,7 +158,7 @@ fn free_play_silence_stop_is_configurable() {
 #[test]
 fn free_play_short_silence_under_limit_keeps_recording() {
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false);
+    pipe.set_follow_host(false, &shared);
 
     let note = frame_count(0.5);
     let mut frames = frames_of(Some(69), 0, note);
@@ -180,7 +181,7 @@ fn free_play_short_silence_under_limit_keeps_recording() {
 #[test]
 fn free_play_next_note_after_auto_stop_appends_at_last_note_end() {
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false);
+    pipe.set_follow_host(false, &shared);
 
     let note = frame_count(0.5);
     let mut frames = frames_of(Some(69), 0, note);
@@ -301,10 +302,13 @@ fn recording_starts_at_zero_even_after_idle_or_reset() {
     assert!(snap.now_sec > 0.0 && snap.now_sec < 1.0);
 
     // Clear + reset to 0 s, then playback after an epoch bump starts at 0 s again.
-    pipe.apply_actions(UiActions {
-        clear_history: true,
-        ..Default::default()
-    });
+    pipe.apply_actions(
+        UiActions {
+            clear_history: true,
+            ..Default::default()
+        },
+        &shared,
+    );
     shared.bump_epoch();
     pipe.pump_at(&shared, t0 + Duration::from_millis(10));
     push_note(&mut prod, 69, 21, 20);
@@ -352,9 +356,9 @@ fn recorded_notes_pipe() -> (rtrb::Producer<PitchFrame>, AudioShared, UiPipeline
 
 #[test]
 fn seek_to_moves_playhead_without_erasing_until_playback() {
-    let (_prod, _shared, mut pipe) = recorded_notes_pipe();
+    let (_prod, shared, mut pipe) = recorded_notes_pipe();
 
-    pipe.seek_to(1.5);
+    pipe.seek_to(1.5, &shared);
 
     let snap = pipe.snapshot();
     assert_eq!(snap.now_sec, 1.5);
@@ -367,7 +371,7 @@ fn seek_to_moves_playhead_without_erasing_until_playback() {
 fn seek_to_and_record_punches_in_at_target_time() {
     let (mut prod, shared, mut pipe) = recorded_notes_pipe();
     let t0 = Instant::now();
-    pipe.seek_to(1.5);
+    pipe.seek_to(1.5, &shared);
 
     push_note(&mut prod, 69, 1000, 20);
     pipe.pump_at(&shared, t0);
@@ -488,10 +492,13 @@ fn clear_history_resets_board_and_playhead() {
     pipe.pump_at(&shared, t0);
     assert_eq!(pipe.snapshot().events.len(), 2);
 
-    pipe.apply_actions(UiActions {
-        clear_history: true,
-        ..Default::default()
-    });
+    pipe.apply_actions(
+        UiActions {
+            clear_history: true,
+            ..Default::default()
+        },
+        &shared,
+    );
 
     let snap = pipe.snapshot();
     assert!(snap.events.is_empty());
@@ -540,27 +547,36 @@ fn delete_note_removes_target_from_events() {
         (snap.events[0].id, snap.events[1].id)
     };
 
-    pipe.apply_actions(UiActions {
-        delete_note_id: Some(completed),
-        ..Default::default()
-    });
+    pipe.apply_actions(
+        UiActions {
+            delete_note_id: Some(completed),
+            ..Default::default()
+        },
+        &shared,
+    );
     assert_eq!(pipe.snapshot().events.len(), 1);
     assert_eq!(pipe.snapshot().events[0].id, active);
 
     // Deleting the active note also resets the tracker.
-    pipe.apply_actions(UiActions {
-        delete_note_id: Some(active),
-        ..Default::default()
-    });
+    pipe.apply_actions(
+        UiActions {
+            delete_note_id: Some(active),
+            ..Default::default()
+        },
+        &shared,
+    );
     let snap = pipe.snapshot();
     assert!(snap.events.is_empty());
     assert!(snap.active_note.is_none());
 
     // Unknown id is a no-op.
-    pipe.apply_actions(UiActions {
-        delete_note_id: Some(999),
-        ..Default::default()
-    });
+    pipe.apply_actions(
+        UiActions {
+            delete_note_id: Some(999),
+            ..Default::default()
+        },
+        &shared,
+    );
     assert!(pipe.snapshot().events.is_empty());
 }
 
@@ -614,10 +630,13 @@ fn load_analyzed_clip_clears_previous_notes() {
     assert_eq!(snap.now_sec, 0.0);
 
     // Clear drops the clip and live notes appear again.
-    pipe.apply_actions(UiActions {
-        clear_history: true,
-        ..Default::default()
-    });
+    pipe.apply_actions(
+        UiActions {
+            clear_history: true,
+            ..Default::default()
+        },
+        &shared,
+    );
     assert!(pipe.loaded_clip().is_none());
     assert!(pipe.snapshot().events.is_empty());
 }
@@ -746,10 +765,13 @@ fn clear_history_cancels_loading_state() {
     assert!(pipe.snapshot().loading.is_some());
     assert_eq!(pipe.snapshot().events.len(), 1);
 
-    pipe.apply_actions(UiActions {
-        clear_history: true,
-        ..Default::default()
-    });
+    pipe.apply_actions(
+        UiActions {
+            clear_history: true,
+            ..Default::default()
+        },
+        &_shared,
+    );
 
     let snap = pipe.snapshot();
     assert!(snap.loading.is_none());
@@ -786,17 +808,17 @@ fn seek_to_sanitizes_nan_and_negative() {
     let (_prod, _shared, mut pipe) = recorded_notes_pipe();
     assert_eq!(pipe.snapshot().now_sec, 5.0);
 
-    pipe.seek_to(f64::NAN);
+    pipe.seek_to(f64::NAN, &_shared);
     assert_eq!(pipe.snapshot().now_sec, 5.0, "NaN must be a no-op");
 
-    pipe.seek_to(-2.0);
+    pipe.seek_to(-2.0, &_shared);
     assert_eq!(pipe.snapshot().now_sec, 0.0, "negative targets clamp to 0");
 }
 
 #[test]
 fn fail_clip_load_resumes_live_capture() {
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false);
+    pipe.set_follow_host(false, &shared);
     // Stale auto-stop anchor from a previous take at 10 s.
     pipe.playhead_sec = 10.0;
     pipe.last_active_playhead_sec = 10.0;
@@ -823,4 +845,196 @@ fn fail_clip_load_resumes_live_capture() {
     assert_eq!(snap.events[0].midi, 69);
     assert!(!snap.events[0].is_active);
     assert!(snap.now_sec < 1.0, "auto-stop rewound to {}", snap.now_sec);
+}
+
+#[test]
+fn audio_shared_flush_epoch_increments() {
+    let shared = AudioShared::new(SR);
+    assert_eq!(shared.audition_flush_epoch(), 0);
+
+    shared.bump_audition_flush();
+    assert_eq!(shared.audition_flush_epoch(), 1);
+
+    shared.bump_audition_flush();
+    assert_eq!(shared.audition_flush_epoch(), 2);
+    assert_eq!(shared.audition_flush_ack_epoch(), 0);
+    shared.acknowledge_audition_flush(2);
+    assert_eq!(shared.audition_flush_ack_epoch(), 2);
+}
+
+#[test]
+fn pipeline_live_audio_respects_cap_and_resets() {
+    let (_prod, cons) = rtrb::RingBuffer::new(RING_CAPACITY);
+    let (mut audio_tx, audio_rx) = rtrb::RingBuffer::new(AUDIO_CAPTURE_RING_CAPACITY);
+    let shared = AudioShared::new(SR);
+    let mut pipe = UiPipeline::new(cons, &shared);
+    pipe.set_audio_capture_rx(audio_rx);
+
+    shared.set_sample_rate(10.0);
+    shared.bump_epoch();
+    pipe.pump(&shared);
+    for i in 0..AUDIO_CAPTURE_RING_CAPACITY {
+        audio_tx.push(i as f32).unwrap();
+    }
+    pipe.pump(&shared);
+    assert_eq!(pipe.live_audio.len(), 10 * MAX_LIVE_AUDIO_SEC as usize);
+
+    pipe.apply_actions(
+        UiActions {
+            clear_history: true,
+            ..Default::default()
+        },
+        &shared,
+    );
+    assert!(pipe.live_audio.is_empty());
+    assert!(!pipe.has_reanalysis_audio());
+
+    for sample in [0.1, 0.2, 0.3] {
+        audio_tx.push(sample).unwrap();
+    }
+    pipe.pump(&shared);
+    assert_eq!(pipe.live_audio, [0.1, 0.2, 0.3]);
+
+    shared.set_sample_rate(20.0);
+    shared.bump_epoch();
+    pipe.pump(&shared);
+    assert!(pipe.live_audio.is_empty());
+    assert_eq!(pipe.live_audio_sample_rate, 20.0);
+
+    pipe.load_midi_events(Vec::new());
+    assert!(pipe.live_audio.is_empty());
+    pipe.live_audio.extend([0.4, 0.5]);
+    pipe.begin_clip_load("loading.wav".to_owned());
+    assert!(pipe.live_audio.is_empty());
+}
+
+#[test]
+fn pipeline_playback_toggle_and_follow_host_stop() {
+    let (_prod, shared, mut pipe) = make_pipeline();
+    let (audition_tx, mut audition_rx) =
+        rtrb::RingBuffer::new(crate::audition::AUDITION_RING_CAPACITY);
+    pipe.set_audition_tx(audition_tx);
+    pipe.load_midi_events(vec![NoteEvent {
+        id: 1,
+        midi: 69,
+        start_sec: 0.0,
+        end_sec: 2.0,
+        avg_cents: 0.0,
+        confidence: 1.0,
+        is_active: false,
+    }]);
+
+    pipe.toggle_playback(&shared, 440.0);
+    assert!(
+        !pipe.is_playing(),
+        "host-following playback must be disabled"
+    );
+    pipe.set_follow_host(false, &shared);
+    pipe.toggle_playback(&shared, 440.0);
+    assert!(pipe.is_playing());
+    assert!(pipe.pump_audition(&shared));
+    shared.acknowledge_audition_flush(shared.audition_flush_epoch());
+    pipe.pump_audition(&shared);
+    assert!(audition_rx.pop().is_ok());
+
+    let epoch = shared.audition_flush_epoch();
+    pipe.set_follow_host(true, &shared);
+    assert!(!pipe.is_playing());
+    assert!(shared.audition_flush_epoch() > epoch);
+
+    pipe.set_follow_host(false, &shared);
+    pipe.toggle_playback(&shared, 440.0);
+    let epoch = shared.audition_flush_epoch();
+    pipe.seek_to(0.5, &shared);
+    assert!(!pipe.is_playing());
+    assert!(shared.audition_flush_epoch() > epoch);
+
+    pipe.toggle_playback(&shared, 440.0);
+    pipe.apply_actions(
+        UiActions {
+            clear_history: true,
+            ..Default::default()
+        },
+        &shared,
+    );
+    assert!(!pipe.is_playing());
+    assert!(pipe.snapshot().events.is_empty());
+
+    pipe.load_midi_events(vec![NoteEvent {
+        id: 2,
+        midi: 60,
+        start_sec: 0.0,
+        end_sec: 1.0,
+        avg_cents: 0.0,
+        confidence: 1.0,
+        is_active: false,
+    }]);
+    pipe.toggle_playback(&shared, 440.0);
+    pipe.apply_actions(
+        UiActions {
+            delete_note_id: Some(2),
+            ..Default::default()
+        },
+        &shared,
+    );
+    assert!(!pipe.is_playing());
+    assert!(pipe.snapshot().events.is_empty());
+}
+
+#[test]
+fn pipeline_manual_edit_sets_flag_and_updates_history() {
+    let (_prod, _shared, mut pipe) = make_pipeline();
+    let created = pipe
+        .apply_note_edit(NoteEditAction::Create {
+            midi: 60,
+            start_sec: 1.0,
+            end_sec: 1.5,
+        })
+        .unwrap();
+    assert!(pipe.has_manual_edits());
+    assert_eq!(created.midi, 60);
+    assert!(!created.is_active);
+
+    let updated = pipe
+        .apply_note_edit(NoteEditAction::Update {
+            id: created.id,
+            midi: 64,
+            start_sec: 0.5,
+            end_sec: 0.7,
+        })
+        .unwrap();
+    assert_eq!(updated.midi, 64);
+    assert_eq!(pipe.snapshot().events[0].start_sec, 0.5);
+    assert!(pipe.has_manual_edits());
+    pipe.clear_manual_edits();
+    assert!(!pipe.has_manual_edits());
+}
+
+#[test]
+fn pipeline_reanalysis_source_prefers_loaded_clip_then_live_audio() {
+    let (_prod, _shared, mut pipe) = make_pipeline();
+    let clip = LoadedClip {
+        name: "source.wav".to_owned(),
+        sample_rate: SR,
+        samples: vec![0.25; 32],
+    };
+    pipe.load_analyzed_clip(AnalyzedClip {
+        clip,
+        events: Vec::new(),
+        duration_sec: 32.0 / f64::from(SR),
+    });
+    let source = pipe.reanalysis_source().unwrap();
+    assert_eq!(source.name, "source.wav");
+    assert!(Arc::ptr_eq(
+        &source,
+        pipe.loaded_clip.as_ref().expect("loaded clip")
+    ));
+
+    pipe.clear_clip();
+    pipe.live_audio = vec![0.1, -0.2];
+    pipe.live_audio_sample_rate = 44_100.0;
+    let source = pipe.reanalysis_source().unwrap();
+    assert_eq!(source.name, "Recorded Audio");
+    assert_eq!(source.samples, [0.1, -0.2]);
+    assert_eq!(source.sample_rate, 44_100.0);
 }

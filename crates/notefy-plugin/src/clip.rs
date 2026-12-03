@@ -142,6 +142,8 @@ pub enum ClipSource {
     Bytes(Arc<[u8]>),
     MidiPath(PathBuf),
     MidiBytes(Arc<[u8]>),
+    /// Already-decoded samples; re-analysis skips `decode_audio()`.
+    Decoded(Arc<LoadedClip>),
 }
 
 /// Incremental status sent from the background analyzer thread to the UI thread.
@@ -236,7 +238,7 @@ fn run_job(
         return;
     }
 
-    let clip = match source {
+    let clip: Result<Arc<LoadedClip>, String> = match source {
         ClipSource::MidiPath(path) => {
             // Parsing is not interruptible mid-file; cancellation drops its result.
             let events = std::fs::read(path)
@@ -271,8 +273,9 @@ fn run_job(
             }
             return;
         }
-        ClipSource::Path(path) => decode_audio(name, Some(&path), None),
-        ClipSource::Bytes(bytes) => decode_audio(name, None, Some(&bytes)),
+        ClipSource::Path(path) => decode_audio(name, Some(&path), None).map(Arc::new),
+        ClipSource::Bytes(bytes) => decode_audio(name, None, Some(&bytes)).map(Arc::new),
+        ClipSource::Decoded(clip) => Ok(clip),
     };
     let clip = match clip {
         Ok(clip) => clip,
@@ -319,7 +322,8 @@ fn run_job(
     }
     tracker.finish(&mut history);
     send(ClipJobUpdate::Finished(AnalyzedClip {
-        clip,
+        // Reuse the allocation when the caller holds no other `Arc`; otherwise share the samples.
+        clip: Arc::try_unwrap(clip).unwrap_or_else(|shared| (*shared).clone()),
         events: history.events().to_vec(),
         duration_sec,
     }));
@@ -522,6 +526,33 @@ mod tests {
         }
     }
 
+    /// Re-analyze an already-decoded clip with the given gate and tracker settings.
+    fn analyze_decoded(
+        clip: Arc<LoadedClip>,
+        config: TrackerConfig,
+        noise_gate_db: f32,
+    ) -> AnalyzedClip {
+        let job = ClipAnalysisJob::spawn(
+            "Recorded Audio".to_owned(),
+            ClipSource::Decoded(clip),
+            config,
+            noise_gate_db,
+            Box::new(|| {}),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match job
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(ClipJobUpdate::Finished(analyzed)) => return analyzed,
+                Ok(ClipJobUpdate::Failed(err)) => panic!("{err}"),
+                Ok(_) => {}
+                Err(err) => panic!("analysis worker: {err}"),
+            }
+        }
+    }
+
     /// Drain every update until the worker reports `Finished`/`Failed`/disconnect.
     fn drain_updates(job: &ClipAnalysisJob) -> Vec<ClipJobUpdate> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -559,6 +590,70 @@ mod tests {
         assert_eq!(analyzed.events.len(), 1, "{:?}", analyzed.events);
         assert_eq!(analyzed.events[0].midi, 69);
         assert!(!analyzed.events[0].is_active);
+    }
+
+    #[test]
+    fn decoded_clip_source_reanalyzes_without_disk_io() {
+        let sample_rate = SR as f32;
+        // Quiet 440 Hz tone (≈ -29 dBFS RMS) for 0.25 s, too short for a 1 s minimum note.
+        let samples: Vec<f32> = (0..(sample_rate * 0.25) as usize)
+            .map(|i| 0.05 * (std::f32::consts::TAU * 440.0 * i as f32 / sample_rate).sin())
+            .collect();
+        let clip = Arc::new(LoadedClip {
+            name: "Recorded Audio".to_owned(),
+            sample_rate,
+            samples,
+        });
+        let original = clip.samples.clone();
+
+        let baseline = analyze_decoded(
+            Arc::clone(&clip),
+            TrackerConfig {
+                min_note_duration_ms: 10.0,
+                ..TrackerConfig::default()
+            },
+            -80.0,
+        );
+        assert!(
+            baseline.events.iter().any(|ev| ev.midi == 69),
+            "{:?}",
+            baseline.events
+        );
+        assert_eq!(
+            baseline.clip.samples, original,
+            "decoded samples must be reused"
+        );
+
+        let gated = analyze_decoded(
+            Arc::clone(&clip),
+            TrackerConfig {
+                min_note_duration_ms: 10.0,
+                ..TrackerConfig::default()
+            },
+            -20.0,
+        );
+        assert!(
+            gated.events.is_empty(),
+            "higher noise gate must drop the quiet tone: {:?}",
+            gated.events
+        );
+
+        let long_min_note = analyze_decoded(
+            Arc::clone(&clip),
+            TrackerConfig {
+                min_note_duration_ms: 1000.0,
+                ..TrackerConfig::default()
+            },
+            -80.0,
+        );
+        assert!(
+            long_min_note.events.is_empty(),
+            "longer minimum note must drop the short tone: {:?}",
+            long_min_note.events
+        );
+
+        assert_eq!(Arc::strong_count(&clip), 1, "worker must release its Arc");
+        assert_eq!(clip.samples, original, "source clip must stay untouched");
     }
 
     #[test]

@@ -453,6 +453,9 @@ mod tests {
             accidental_style: AccidentalStyle::Sharps,
             follow_host: false,
             loading: None,
+            is_playing: false,
+            reanalysis_pending_confirm: false,
+            external_file_hovering: false,
         }
     }
 

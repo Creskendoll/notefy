@@ -40,6 +40,12 @@ pub struct VisualizerSnapshot<'a> {
     pub follow_host: bool,
     /// Present while an opened or dragged-in audio file is being processed.
     pub loading: Option<LoadingProgress>,
+    /// True while polyphonic timeline playback is running.
+    pub is_playing: bool,
+    /// True when a detection setting changed while manual edits exist.
+    pub reanalysis_pending_confirm: bool,
+    /// True while an external file hovers over the standalone window.
+    pub external_file_hovering: bool,
 }
 
 /// An audio file dropped onto the window; the host decodes it.
@@ -68,6 +74,24 @@ impl DroppedAudio {
     }
 }
 
+/// A manual note edit emitted by the Piano Roll or Guitar Tab.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NoteEditAction {
+    /// Create a completed note; the host assigns the final id.
+    Create {
+        midi: u8,
+        start_sec: f64,
+        end_sec: f64,
+    },
+    /// Update an existing completed note's pitch and/or time bounds.
+    Update {
+        id: u64,
+        midi: u8,
+        start_sec: f64,
+        end_sec: f64,
+    },
+}
+
 /// Requests the host of the UI (plugin / preview) must apply.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct UiActions {
@@ -93,6 +117,14 @@ pub struct UiActions {
     pub select_tab_variant: Option<usize>,
     /// Instrument-management request emitted by the Tab panel.
     pub instrument_action: Option<InstrumentAction>,
+    /// User toggled playback (Space or toolbar Play/Stop).
+    pub toggle_playback: bool,
+    /// Manual note edit emitted by the Piano Roll or Guitar Tab.
+    pub note_edit: Option<NoteEditAction>,
+    /// User accepted re-analysis and discarding manual edits.
+    pub confirm_reanalysis: bool,
+    /// User chose to keep manual edits and skip re-analysis.
+    pub dismiss_reanalysis: bool,
 }
 
 pub(crate) struct NotefyViewState {
@@ -208,6 +240,7 @@ struct MenuRects {
     accidental: egui::Rect,
     loading_bar: egui::Rect,
     loading_fill: egui::Rect,
+    playback: egui::Rect,
 }
 
 impl MenuRects {
@@ -223,6 +256,7 @@ impl MenuRects {
         accidental: egui::Rect::NOTHING,
         loading_bar: egui::Rect::NOTHING,
         loading_fill: egui::Rect::NOTHING,
+        playback: egui::Rect::NOTHING,
     };
 }
 
@@ -233,6 +267,8 @@ pub struct NotefyUi {
     last_hud_rects: hud::HudButtonRects,
     #[cfg(test)]
     last_menu_rects: MenuRects,
+    #[cfg(test)]
+    last_reanalysis_buttons: (egui::Rect, egui::Rect),
 }
 
 impl NotefyUi {
@@ -243,6 +279,8 @@ impl NotefyUi {
             last_hud_rects: hud::HudButtonRects::default(),
             #[cfg(test)]
             last_menu_rects: MenuRects::EMPTY,
+            #[cfg(test)]
+            last_reanalysis_buttons: (egui::Rect::NOTHING, egui::Rect::NOTHING),
         }
     }
 
@@ -250,6 +288,30 @@ impl NotefyUi {
         let dt = ui.input(|i| i.unstable_dt).clamp(0.0, 0.25);
 
         let mut actions = UiActions::default();
+        #[cfg(test)]
+        let mut reanalysis_buttons = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        if !ui.ctx().wants_keyboard_input() {
+            ui.input(|i| {
+                if i.key_pressed(egui::Key::Space)
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.command
+                    && !i.modifiers.alt
+                    && !i.modifiers.shift
+                    && (self.state.standalone || !snapshot.follow_host)
+                    && !snapshot.events.is_empty()
+                {
+                    actions.toggle_playback = true;
+                }
+                if i.modifiers.command && !i.modifiers.alt && !i.modifiers.shift {
+                    if i.key_pressed(egui::Key::S) && !snapshot.events.is_empty() {
+                        actions.export_midi = true;
+                    }
+                    if i.key_pressed(egui::Key::O) {
+                        actions.open_audio = true;
+                    }
+                }
+            });
+        }
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
         ui.vertical(|ui| {
@@ -260,6 +322,32 @@ impl NotefyUi {
             }
             #[cfg(not(test))]
             let _ = menu_rects;
+
+            if snapshot.reanalysis_pending_confirm {
+                ui.horizontal(|ui| {
+                    ui.label("Settings changed — re-analyze audio and discard manual edits?");
+                    let confirm = ui.button("Re-analyze (discard edits)");
+                    #[cfg(test)]
+                    {
+                        reanalysis_buttons.0 = confirm.rect;
+                    }
+                    if confirm.clicked() {
+                        actions.confirm_reanalysis = true;
+                    }
+                    let dismiss = ui.button("Keep edits");
+                    #[cfg(test)]
+                    {
+                        reanalysis_buttons.1 = dismiss.rect;
+                    }
+                    if dismiss.clicked() {
+                        actions.dismiss_reanalysis = true;
+                    }
+                });
+            }
+            #[cfg(test)]
+            {
+                self.last_reanalysis_buttons = reanalysis_buttons;
+            }
 
             #[cfg(not(test))]
             hud::show(ui, snapshot, self.state.show_confidence_meter);
@@ -451,7 +539,10 @@ fn draw_menu_bar(
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
 
                 let file = ui.menu_button("File", |ui| {
-                    let open = ui.button("Open Audio...");
+                    let open = ui.add(
+                        egui::Button::new("Open Audio...")
+                            .shortcut_text(shortcut_label("O")),
+                    );
                     let open = with_hand_cursor(ui, open);
                     rects.open = open.rect;
                     if open.clicked() {
@@ -467,7 +558,8 @@ fn draw_menu_bar(
                     }
                     let export = ui.add_enabled(
                         !snapshot.events.is_empty(),
-                        egui::Button::new("Export MIDI..."),
+                        egui::Button::new("Export MIDI...")
+                            .shortcut_text(shortcut_label("S")),
                     );
                     let export = with_hand_cursor(ui, export);
                     rects.export = export.rect;
@@ -545,6 +637,18 @@ fn draw_menu_bar(
                     actions.toggle_accidental_style = true;
                 }
 
+                ui.separator();
+                let play_label = if snapshot.is_playing { "Stop" } else { "Play" };
+                let playback = ui.add_enabled(
+                    (state.standalone || !snapshot.follow_host) && !snapshot.events.is_empty(),
+                    egui::Button::new(play_label),
+                );
+                let playback = with_hand_cursor(ui, playback);
+                rects.playback = playback.rect;
+                if playback.clicked() {
+                    actions.toggle_playback = true;
+                }
+
                 let Some(loading) = &snapshot.loading else {
                     return;
                 };
@@ -609,6 +713,17 @@ fn draw_menu_bar(
     );
 
     rects
+}
+
+fn shortcut_label(key: &str) -> String {
+    format!(
+        "{}+{key}",
+        if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        }
+    )
 }
 
 impl Default for NotefyUi {

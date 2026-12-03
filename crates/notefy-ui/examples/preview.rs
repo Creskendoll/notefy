@@ -635,6 +635,9 @@ impl eframe::App for PreviewApp {
                         accidental_style: self.accidental_style,
                         follow_host: true,
                         loading: None,
+                        is_playing: false,
+                        reanalysis_pending_confirm: false,
+                        external_file_hovering: false,
                     }
                 } else {
                     VisualizerSnapshot {
@@ -646,6 +649,9 @@ impl eframe::App for PreviewApp {
                         accidental_style: self.accidental_style,
                         follow_host: true,
                         loading: None,
+                        is_playing: false,
+                        reanalysis_pending_confirm: false,
+                        external_file_hovering: false,
                     }
                 };
                 actions = self.ui.show(ui, &snapshot);
