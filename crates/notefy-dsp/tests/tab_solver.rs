@@ -98,6 +98,25 @@ fn empty_and_hostile_inputs_never_panic() {
 }
 
 #[test]
+fn empty_strings_profile_counts_all_finite_events_omitted() {
+    let profile = InstrumentProfile {
+        name: "none".to_owned(),
+        strings: Vec::new(),
+        string_labels: Vec::new(),
+        max_fret: 24,
+    };
+    let events = vec![
+        event(1, 60, 0.0, 1.0),
+        event(2, 64, 0.5, 1.0),
+        event(3, 67, 1.0, 1.0),
+        event(4, 72, f64::NAN, 1.0),
+    ];
+    let arrangement = generate_tab_variants(&events, &profile);
+    assert!(arrangement.variants.is_empty());
+    assert_eq!(arrangement.omitted_count, 3);
+}
+
+#[test]
 fn out_of_range_and_gapped_tuning_notes_omitted_and_counted() {
     let profile = InstrumentProfile::guitar_6_standard();
     let events = vec![

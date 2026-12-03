@@ -271,7 +271,7 @@ impl PitchDetector {
 
     /// Allocates all buffers/FFT plans; implies `reset()`.
     pub fn prepare(&mut self, sample_rate: f32) {
-        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        if !sample_rate.is_finite() || !(1_000.0..=384_000.0).contains(&sample_rate) {
             self.state = None;
             self.samples_processed = 0;
             return;
@@ -295,7 +295,7 @@ impl PitchDetector {
         let mut planner = RealFftPlanner::<f32>::new();
         let short = WindowWorkspace::new(&mut planner, short_len);
         let long = WindowWorkspace::new(&mut planner, long_len);
-        let multi = MultiF0Workspace::new(&mut planner, long_len);
+        let multi = MultiF0Workspace::new(long_len, sample_rate);
 
         self.state = Some(PreparedState {
             sample_rate,
