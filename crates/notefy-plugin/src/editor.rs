@@ -756,6 +756,7 @@ pub fn create(
 
     let editor: Box<dyn Editor> = Box::new(EditorWithStandalone {
         inner,
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         drop_state,
         shared: editor_shared,
     });
@@ -765,6 +766,7 @@ pub fn create(
 /// Installs standalone file-drop hooks around the platform editor window.
 struct EditorWithStandalone {
     inner: Box<dyn Editor>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     drop_state: Arc<DropState>,
     shared: Arc<AudioShared>,
 }
