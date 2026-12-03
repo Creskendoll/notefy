@@ -32,12 +32,23 @@ const MAX_TONE_SEC: f64 = 2.0;
 /// Fallback tone level, leaving headroom when summed with the dry signal.
 const TONE_GAIN: f32 = 0.2;
 
+/// One sequence note with its pitch resolved up front, so the sample loop
+/// never calls `powf`.
+#[derive(Clone, Copy)]
+struct PrecomputedNote {
+    start_sec: f64,
+    end_sec: f64,
+    freq_hz: f32,
+}
+
 /// Streaming state for polyphonic timeline playback.
 #[derive(Default)]
 struct SequencePlayer {
-    events: Vec<NoteEvent>,
+    /// Sorted by `start_sec`.
+    notes: Vec<PrecomputedNote>,
+    /// Notes overlapping the current pump window, rebuilt once per call.
+    active_buf: Vec<PrecomputedNote>,
     sample_rate: f32,
-    a4_hz: f32,
     /// Samples generated so far (also the absolute timeline cursor).
     cursor: usize,
     end_sec: f64,
@@ -123,18 +134,37 @@ impl AuditionPlayer {
             start = 0.0;
         }
 
-        self.pending.clear();
-        self.cursor = 0;
-        self.sequence.events.clear();
-        self.sequence
-            .events
-            .extend(events.iter().filter(|ev| playable_event(ev)).copied());
-        self.sequence.sample_rate = sample_rate;
-        self.sequence.a4_hz = if a4_hz.is_finite() && a4_hz > 0.0 {
+        let a4_hz = if a4_hz.is_finite() && a4_hz > 0.0 {
             a4_hz
         } else {
             440.0
         };
+
+        self.pending.clear();
+        self.cursor = 0;
+        self.sequence.notes.clear();
+        self.sequence.active_buf.clear();
+        self.sequence.notes.extend(events.iter().filter_map(|ev| {
+            if !playable_event(ev) {
+                return None;
+            }
+            let cents = if ev.avg_cents.is_finite() {
+                ev.avg_cents
+            } else {
+                0.0
+            };
+            let freq_hz = midi_to_hz(ev.midi as f32 + cents / 100.0, a4_hz);
+            (freq_hz.is_finite() && freq_hz > 0.0).then_some(PrecomputedNote {
+                start_sec: ev.start_sec,
+                end_sec: ev.end_sec,
+                freq_hz,
+            })
+        }));
+        // Stable sort keeps simultaneous notes in their original order.
+        self.sequence
+            .notes
+            .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        self.sequence.sample_rate = sample_rate;
         self.sequence.end_sec = end_sec;
         self.sequence.cursor = (start * f64::from(sample_rate)).round() as usize;
         self.sequence.active = true;
@@ -143,7 +173,8 @@ impl AuditionPlayer {
 
     pub fn stop_sequence(&mut self) {
         self.sequence.active = false;
-        self.sequence.events.clear();
+        self.sequence.notes.clear();
+        self.sequence.active_buf.clear();
         self.sequence.cursor = 0;
     }
 
@@ -203,6 +234,22 @@ impl AuditionPlayer {
         let sample_rate = f64::from(self.sequence.sample_rate);
         let lookahead = ((PLAYBACK_LOOKAHEAD_SEC * sample_rate) as usize).max(1);
 
+        // One window per call: this call can generate at most `lookahead`
+        // samples, so no note starting after it can be heard yet.
+        let win_start = self.sequence.cursor as f64 / sample_rate;
+        let win_end = (self.sequence.cursor + lookahead) as f64 / sample_rate;
+        let hi = self
+            .sequence
+            .notes
+            .partition_point(|n| n.start_sec <= win_end);
+        self.sequence.active_buf.clear();
+        self.sequence.active_buf.extend(
+            self.sequence.notes[..hi]
+                .iter()
+                .copied()
+                .filter(|n| n.end_sec > win_start),
+        );
+
         while self.sequence.active {
             let occupied = capacity - tx.slots();
             if occupied >= lookahead {
@@ -216,22 +263,13 @@ impl AuditionPlayer {
 
             let mut sum = 0.0_f32;
             let mut voices = 0_usize;
-            for ev in &self.sequence.events {
-                if !(ev.start_sec <= t && t < ev.end_sec) {
+            for n in &self.sequence.active_buf {
+                if !(n.start_sec <= t && t < n.end_sec) {
                     continue;
                 }
-                let cents = if ev.avg_cents.is_finite() {
-                    ev.avg_cents
-                } else {
-                    0.0
-                };
-                let freq = midi_to_hz(ev.midi as f32 + cents / 100.0, self.sequence.a4_hz);
-                if !freq.is_finite() || freq <= 0.0 {
-                    continue;
-                }
-                let local_t = t - ev.start_sec;
-                let phase = std::f64::consts::TAU * f64::from(freq) * local_t;
-                let env = fade_envelope(local_t, ev.end_sec - ev.start_sec, sample_rate);
+                let local_t = t - n.start_sec;
+                let phase = std::f64::consts::TAU * f64::from(n.freq_hz) * local_t;
+                let env = fade_envelope(local_t, n.end_sec - n.start_sec, sample_rate);
                 sum += phase.sin() as f32 * TONE_GAIN * env;
                 voices += 1;
             }
@@ -669,6 +707,35 @@ mod tests {
             let tail_start = (0.2 * sr) as usize;
             assert!(buf[tail_start..].iter().all(|s| s.abs() < 1e-3));
         }
+    }
+
+    #[test]
+    fn pump_sequence_3000_notes_stays_fast_and_finite() {
+        let notes: Vec<NoteEvent> = (0..3_000)
+            .map(|i| {
+                let start = f64::from(i) * 0.2;
+                note(start, start + 0.15)
+            })
+            .collect();
+        let (mut tx, mut rx) = rtrb::RingBuffer::new(AUDITION_RING_CAPACITY);
+        let mut player = AuditionPlayer::new();
+        assert!(player.start_sequence(&notes, 0.0, SR, 440.0));
+
+        let started = std::time::Instant::now();
+        player.pump(&mut tx);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(5),
+            "80 ms chunk took {elapsed:?}"
+        );
+        let chunk: Vec<f32> = std::iter::from_fn(|| rx.pop().ok()).collect();
+        assert_near_count(
+            chunk.len(),
+            (PLAYBACK_LOOKAHEAD_SEC * f64::from(SR)) as usize,
+        );
+        assert!(chunk.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(peak(&chunk) > 0.05, "silent first chunk");
     }
 
     #[test]
