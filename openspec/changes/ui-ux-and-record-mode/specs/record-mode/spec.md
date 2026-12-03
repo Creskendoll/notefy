@@ -76,3 +76,18 @@ Timeline playback (triggered by the Play/Stop icon button or the `Space` shortcu
 #### Scenario: Playback stays disabled when the board is empty
 - **WHEN** `"Record"` is `true` and the board contains 0 note events
 - **THEN** pressing `Space` does not emit a playback toggle and the Play/Stop button is disabled
+
+### Requirement: Settings drawer offers a Reset button on rows that differ from default
+In the Settings drawer, every row whose current value differs from its parameter default SHALL render a compact `"Reset"` button next to the control. Clicking `"Reset"` SHALL restore that single host parameter to its default value, leaving all other settings unchanged. Rows already at their default value MUST NOT show a `"Reset"` button.
+
+#### Scenario: Reset restores one changed setting
+- **WHEN** the user changes `"Noise Gate"` away from its default in the Settings drawer
+- **THEN** a `"Reset"` button appears next to `"Noise Gate"`, and clicking it restores `"Noise Gate"` to its default while every other setting keeps its value and the button disappears
+
+#### Scenario: Default-valued rows hide the Reset button
+- **WHEN** every Settings row equals its default value
+- **THEN** no `"Reset"` button is rendered in the Settings drawer
+
+#### Scenario: Reset re-syncs the audio pipeline
+- **WHEN** the user resets a setting that feeds detection or recording
+- **THEN** the host applies the default through the parameter setter and calls the pipeline sync so the next processed frame uses the default value

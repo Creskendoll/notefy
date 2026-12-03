@@ -31,3 +31,14 @@ Inside the warning banner, `"Re-analyze (discard edits)"` SHALL use the destruct
 #### Scenario: Narrow viewport wraps or clips without panicking
 - **WHEN** `reanalysis_pending_confirm` is `true` in a narrow 480×300 viewport
 - **THEN** both buttons remain clickable with positive width and height and no `NaN` layout coordinates
+
+### Requirement: Top-right loading indicator is shown while settings re-analysis runs
+While a settings re-analysis is in progress, the top-right loading indicator in the menu bar SHALL be visible with the re-analysis label, a progress bar when determinate progress is available, and the spinner — the same indicator already used for dropped-in audio files. When no re-analysis or file loading is running, the indicator MUST be absent.
+
+#### Scenario: Settings re-analysis shows the loading indicator
+- **WHEN** a detection setting changes with manual edits present and the user confirms `"Re-analyze (discard edits)"`
+- **THEN** the top-right indicator renders the re-analysis label with a proportional progress bar, matching the dropped-audio indicator
+
+#### Scenario: Indicator clears when re-analysis finishes
+- **WHEN** the settings re-analysis completes or is dismissed
+- **THEN** the top-right loading indicator disappears and the timeline reflects the re-analyzed notes

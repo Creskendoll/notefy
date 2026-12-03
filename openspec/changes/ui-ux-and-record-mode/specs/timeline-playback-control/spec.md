@@ -2,16 +2,16 @@
 
 ## Purpose
 
-Places a compact Play/Stop icon button directly above the pitch-axis note bar inside the time-ruler gutter corner next to the reset-to-start button, replacing the top menu bar Play/Stop text button.
+Places a compact Play/Stop icon button on the topmost time-ruler strip, next to the reset-to-start button and above the `"Piano Roll"` header, replacing the top menu bar Play/Stop text button.
 
 ## ADDED Requirements
 
-### Requirement: Play/Stop icon button sits in the ruler gutter corner above the note bar
-The top menu bar SHALL NOT render a `Play` or `Stop` button. Instead, the `56.0 × 22.0 px` time-ruler gutter corner above the pitch-axis note bar SHALL render two side-by-side `24.0 × max(ruler_h - 6.0, 12.0) px` icon buttons (`3.0 px` outer pad, `2.0 px` gap): reset-to-start (`|<`) on the left and Play/Stop (`▶` stopped, `■` playing) on the right.
+### Requirement: Play/Stop icon button sits in the ruler gutter corner above the Piano Roll header
+The top menu bar SHALL NOT render a `Play` or `Stop` button. Instead, the `56.0 × 22.0 px` time-ruler gutter corner (the topmost timeline strip, above the `"Piano Roll"` collapsing header) SHALL render two side-by-side `24.0 × max(ruler_h - 6.0, 12.0) px` icon buttons (`3.0 px` outer pad, `2.0 px` gap): reset-to-start (`|<`) on the left and Play/Stop (`▶` stopped, `■` playing) on the right.
 
-#### Scenario: Play icon renders next to reset-to-start above the note gutter
+#### Scenario: Play icon renders next to reset-to-start above the Piano Roll header
 - **WHEN** the UI renders with at least 1 note event and `is_playing == false` in a 900×520 viewport
-- **THEN** the Play button rect lies inside the `56.0 × 22.0 px` ruler gutter corner, to the right of the `|<` button rect with non-overlapping bounds, displays the `▶` icon, and clicking it emits `toggle_playback == true`
+- **THEN** the Play button rect lies inside the `56.0 × 22.0 px` ruler gutter corner, to the right of the `|<` button rect with non-overlapping bounds, the ruler bottom is above the `"Piano Roll"` header top, displays the `▶` icon, and clicking it emits `toggle_playback == true`
 
 #### Scenario: Stop icon renders while timeline playback is active
 - **WHEN** the UI renders with `is_playing == true` and at least 1 note event

@@ -1456,16 +1456,31 @@ fn collapsed_timeline_fits_exact_ruler_plus_scrollbar_height() {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                // Wave 1C allocates exactly ruler + Piano Roll header + scrollbar when collapsed.
+                // Wave 1C allocates exactly ruler + Piano Roll header for the body and a
+                // separate bottom strip for the scrollbar.
                 let timeline_rect = Rect::from_min_size(
                     ui.min_rect().min,
                     egui::vec2(
                         screen.width(),
-                        theme::RULER_HEIGHT + theme::PIANO_HEADER_HEIGHT + theme::SCROLLBAR_HEIGHT,
+                        theme::RULER_HEIGHT + theme::PIANO_HEADER_HEIGHT,
                     ),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(timeline_rect), |ui| {
-                    super::show(ui, &snapshot, &mut state, 20.0, 1.0 / 60.0, &mut actions);
+                    super::show_without_scrollbar(
+                        ui,
+                        &snapshot,
+                        &mut state,
+                        20.0,
+                        1.0 / 60.0,
+                        &mut actions,
+                    );
+                });
+                let scrollbar_rect = Rect::from_min_size(
+                    Pos2::new(0.0, screen.bottom() - theme::SCROLLBAR_HEIGHT),
+                    egui::vec2(screen.width(), theme::SCROLLBAR_HEIGHT),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(scrollbar_rect), |ui| {
+                    super::show_scrollbar(ui, &snapshot, &mut state);
                 });
             });
     });
