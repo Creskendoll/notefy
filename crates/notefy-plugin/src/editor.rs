@@ -6,7 +6,7 @@ use crate::clip::{
 use crate::instruments::InstrumentStore;
 use crate::params::{AccidentalStyleParam, NotefyParams};
 use crate::pipeline::{AudioShared, UiPipeline};
-use crate::platform_drop::DropState;
+use crate::platform_drop::{DropGuard, DropState};
 use crate::settings;
 use nih_plug::prelude::{Editor, GuiContext, ParamSetter, ParentWindowHandle, PluginApi};
 use nih_plug_egui::egui::{self, Vec2};
@@ -43,21 +43,32 @@ struct Dialogs {
 
 /// rfd's modal dialog pumps Win32 messages when called from `update()`, which
 /// re-enters FL Studio's GUI thread and crashes it. Run it on its own thread and
-/// pick the result up on a later frame.
+/// pick the result up on a later frame. Elsewhere AppKit requires the main thread.
 fn start_dialog(dialogs: &Arc<Dialogs>, kind: DialogKind, ctx: &egui::Context) {
     if dialogs.open.swap(true, Ordering::AcqRel) {
         return;
     }
 
-    let dialogs = dialogs.clone();
-    let ctx = ctx.clone();
-    std::thread::spawn(move || {
+    #[cfg(target_os = "windows")]
+    {
+        let dialogs = dialogs.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(path) = pick(kind) {
+                *dialogs.result.lock() = Some((kind, path));
+            }
+            dialogs.open.store(false, Ordering::Release);
+            ctx.request_repaint();
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
         if let Some(path) = pick(kind) {
             *dialogs.result.lock() = Some((kind, path));
         }
         dialogs.open.store(false, Ordering::Release);
         ctx.request_repaint();
-    });
+    }
 }
 
 fn pick(kind: DialogKind) -> Option<PathBuf> {
@@ -169,8 +180,9 @@ fn start_clip_job(
         Box::new(move || wakeup_ctx.request_repaint()),
     );
     // Dropping the previous job cancels it via `Drop`.
-    *state.clip_job.lock() = Some(job);
-    *state.reanalysis_job.lock() = false;
+    *state.clip_job.lock() = Some((job, false));
+    // A fresh clip supersedes any pending re-analysis of the previous one.
+    *state.reanalysis.lock() = ReanalysisSchedule::default();
     pipeline.stop_playback(&state.shared);
     pipeline.begin_clip_load(name);
     ctx.request_repaint();
@@ -200,8 +212,7 @@ fn begin_audio_load(
 
 fn start_reanalysis_job(
     params: &NotefyParams,
-    clip_job: &Mutex<Option<ClipAnalysisJob>>,
-    reanalysis_job: &Mutex<bool>,
+    clip_job: &Mutex<Option<(ClipAnalysisJob, bool)>>,
     pipeline: &mut UiPipeline,
     ctx: &egui::Context,
 ) {
@@ -219,32 +230,29 @@ fn start_reanalysis_job(
         detection.noise_gate_db,
         Box::new(move || wakeup_ctx.request_repaint()),
     );
-    *clip_job.lock() = Some(job);
-    *reanalysis_job.lock() = true;
+    *clip_job.lock() = Some((job, true));
     ctx.request_repaint();
 }
 
 fn start_reanalysis_if_due(
-    due_at: &mut Option<Instant>,
+    reanalysis: &Mutex<ReanalysisSchedule>,
     params: &NotefyParams,
-    clip_job: &Mutex<Option<ClipAnalysisJob>>,
-    reanalysis_job: &Mutex<bool>,
+    clip_job: &Mutex<Option<(ClipAnalysisJob, bool)>>,
     pipeline: &mut UiPipeline,
     now: Instant,
     ctx: &egui::Context,
 ) -> bool {
-    if !due_at.is_some_and(|due| now >= due) {
+    if !reanalysis.lock().due_at.is_some_and(|due| now >= due) {
         return false;
     }
-    *due_at = None;
-    start_reanalysis_job(params, clip_job, reanalysis_job, pipeline, ctx);
+    reanalysis.lock().due_at = None;
+    start_reanalysis_job(params, clip_job, pipeline, ctx);
     true
 }
 
 fn update_reanalysis_schedule(
     last_detection_settings: &mut settings::DetectionSettings,
-    reanalysis_due_at: &mut Option<Instant>,
-    reanalysis_pending_confirm: &mut bool,
+    reanalysis: &Mutex<ReanalysisSchedule>,
     shared: &AudioShared,
     pipeline: &UiPipeline,
     current: settings::DetectionSettings,
@@ -257,11 +265,12 @@ fn update_reanalysis_schedule(
     if !pipeline.has_reanalysis_audio() || pipeline.is_actively_recording(shared) {
         return;
     }
+    let mut schedule = reanalysis.lock();
     if pipeline.has_manual_edits() {
-        *reanalysis_pending_confirm = true;
-        *reanalysis_due_at = None;
+        schedule.pending_confirm = true;
+        schedule.due_at = None;
     } else {
-        *reanalysis_due_at = Some(now + Duration::from_millis(150));
+        schedule.due_at = Some(now + Duration::from_millis(150));
     }
 }
 
@@ -310,18 +319,15 @@ fn handle_settings_feedback(
 }
 
 fn confirm_reanalysis(
-    pending_confirm: &mut bool,
-    due_at: &mut Option<Instant>,
+    reanalysis: &Mutex<ReanalysisSchedule>,
     params: &NotefyParams,
-    clip_job: &Mutex<Option<ClipAnalysisJob>>,
-    reanalysis_job: &Mutex<bool>,
+    clip_job: &Mutex<Option<(ClipAnalysisJob, bool)>>,
     pipeline: &mut UiPipeline,
     ctx: &egui::Context,
 ) {
-    *pending_confirm = false;
-    *due_at = None;
+    *reanalysis.lock() = ReanalysisSchedule::default();
     pipeline.clear_manual_edits();
-    start_reanalysis_job(params, clip_job, reanalysis_job, pipeline, ctx);
+    start_reanalysis_job(params, clip_job, pipeline, ctx);
 }
 
 /// Drain this frame's `ClipJobUpdate`s; only the latest `Progress` is applied, and it is
@@ -379,17 +385,26 @@ fn drain_clip_job(job: &ClipAnalysisJob, pipeline: &mut UiPipeline, reanalysis: 
 
 /// Poll the in-flight clip job, keeping it in `state.clip_job` while it runs.
 fn poll_clip_job(state: &EditorUserState, pipeline: &mut UiPipeline, ctx: &egui::Context) {
-    let Some(job) = state.clip_job.lock().take() else {
+    let Some((job, reanalysis)) = state.clip_job.lock().take() else {
         return;
     };
-    let reanalysis = *state.reanalysis_job.lock();
     if drain_clip_job(&job, pipeline, reanalysis) {
-        *state.clip_job.lock() = Some(job);
+        *state.clip_job.lock() = Some((job, reanalysis));
         // Keeps the top-bar spinner and progress bar animating.
         ctx.request_repaint();
-    } else {
-        *state.reanalysis_job.lock() = false;
     }
+}
+
+/// Reload the instrument store when the host swaps presets under an open editor.
+fn sync_persisted_instrument(state: &mut EditorUserState) {
+    let current = state.params.tab_instrument.read().clone();
+    if current == state.last_persisted_instrument {
+        return;
+    }
+    state.instruments = InstrumentStore::load(crate::instruments::default_config_path(), &current);
+    state.last_persisted_instrument = current;
+    // `load` restarts the revision counter, so force the next frame to push it to the UI.
+    state.last_instrument_rev = 0;
 }
 
 struct EditorUserState {
@@ -400,15 +415,23 @@ struct EditorUserState {
     dialogs: Arc<Dialogs>,
     drop_state: Arc<DropState>,
     /// In-flight background clip analysis; replacing or dropping it cancels it.
-    clip_job: Mutex<Option<ClipAnalysisJob>>,
+    /// The flag marks a re-analysis rather than a fresh clip load.
+    clip_job: Mutex<Option<(ClipAnalysisJob, bool)>>,
     instruments: InstrumentStore,
+    /// Last persisted instrument snapshot already applied to `instruments`.
+    last_persisted_instrument: String,
     last_instrument_rev: u64,
     last_detection_settings: settings::DetectionSettings,
-    reanalysis_due_at: Option<Instant>,
-    reanalysis_pending_confirm: bool,
-    reanalysis_job: Mutex<bool>,
+    reanalysis: Mutex<ReanalysisSchedule>,
     last_preview_at: Option<Instant>,
     last_preview_value: Option<(u8, i32)>,
+}
+
+/// Pending settings re-analysis of the loaded clip; reset when a new clip starts.
+#[derive(Default)]
+struct ReanalysisSchedule {
+    due_at: Option<Instant>,
+    pending_confirm: bool,
 }
 
 pub fn create(
@@ -428,6 +451,7 @@ pub fn create(
         crate::instruments::default_config_path(),
         &params.tab_instrument.read(),
     );
+    let last_persisted_instrument = params.tab_instrument.read().clone();
     let last_detection_settings = settings::detection_settings(&params);
     let user_state = EditorUserState {
         ui: NotefyUi::new(),
@@ -438,11 +462,10 @@ pub fn create(
         drop_state: drop_state.clone(),
         clip_job: Mutex::new(None),
         instruments,
+        last_persisted_instrument,
         last_instrument_rev: 0,
         last_detection_settings,
-        reanalysis_due_at: None,
-        reanalysis_pending_confirm: false,
-        reanalysis_job: Mutex::new(false),
+        reanalysis: Mutex::new(ReanalysisSchedule::default()),
         last_preview_at: None,
         last_preview_value: None,
     };
@@ -452,13 +475,14 @@ pub fn create(
         user_state,
         |ctx, state| {
             notefy_ui::apply_theme(ctx);
+            state.drop_state.set_ctx(ctx.clone());
             state.pipeline.lock().mark_opened();
         },
         move |ctx, setter, state| {
+            sync_persisted_instrument(state);
             ResizableWindow::new("notefy")
                 .min_size(Vec2::new(480.0, 300.0))
                 .show(ctx, &egui_state, |ui| {
-                    state.drop_state.set_ctx(ctx.clone());
                     let mut pipeline = state.pipeline.lock();
                     settings::sync_pipeline(&state.params, &mut pipeline, &state.shared);
                     pipeline.pump(&state.shared);
@@ -467,8 +491,7 @@ pub fn create(
                     state.ui.set_standalone(standalone);
                     update_reanalysis_schedule(
                         &mut state.last_detection_settings,
-                        &mut state.reanalysis_due_at,
-                        &mut state.reanalysis_pending_confirm,
+                        &state.reanalysis,
                         &state.shared,
                         &pipeline,
                         settings::detection_settings(&state.params),
@@ -493,7 +516,8 @@ pub fn create(
 
                     let actions = {
                         let mut snapshot = pipeline.snapshot();
-                        snapshot.reanalysis_pending_confirm = state.reanalysis_pending_confirm;
+                        snapshot.reanalysis_pending_confirm =
+                            state.reanalysis.lock().pending_confirm;
                         snapshot.external_file_hovering = state.drop_state.is_hovering();
                         state
                             .ui
@@ -521,6 +545,9 @@ pub fn create(
                             &state.params.tab_instrument,
                             action,
                         );
+                        // This action already wrote the persisted snapshot; don't reload it.
+                        state.last_persisted_instrument =
+                            state.params.tab_instrument.read().clone();
                     }
 
                     if actions.toggle_accidental_style {
@@ -569,9 +596,7 @@ pub fn create(
                         if actions.clear_history {
                             // Drop cancels the in-flight clip analysis.
                             *state.clip_job.lock() = None;
-                            *state.reanalysis_job.lock() = false;
-                            state.reanalysis_due_at = None;
-                            state.reanalysis_pending_confirm = false;
+                            *state.reanalysis.lock() = ReanalysisSchedule::default();
                         }
                         pipeline.apply_actions(
                             UiActions {
@@ -600,24 +625,20 @@ pub fn create(
 
                     if actions.confirm_reanalysis {
                         confirm_reanalysis(
-                            &mut state.reanalysis_pending_confirm,
-                            &mut state.reanalysis_due_at,
+                            &state.reanalysis,
                             &state.params,
                             &state.clip_job,
-                            &state.reanalysis_job,
                             &mut pipeline,
                             ctx,
                         );
                     } else if actions.dismiss_reanalysis {
-                        state.reanalysis_pending_confirm = false;
-                        state.reanalysis_due_at = None;
+                        *state.reanalysis.lock() = ReanalysisSchedule::default();
                     }
 
                     start_reanalysis_if_due(
-                        &mut state.reanalysis_due_at,
+                        &state.reanalysis,
                         &state.params,
                         &state.clip_job,
-                        &state.reanalysis_job,
                         &mut pipeline,
                         Instant::now(),
                         ctx,
@@ -770,7 +791,7 @@ pub fn create(
 
                     if audition_pending
                         || pipeline.is_playing()
-                        || state.reanalysis_due_at.is_some()
+                        || state.reanalysis.lock().due_at.is_some()
                     {
                         ctx.request_repaint_after(Duration::from_millis(16));
                     }
@@ -809,6 +830,13 @@ struct EditorWithStandalone {
     shared: Arc<AudioShared>,
 }
 
+/// Keeps the platform drop hooks alive for as long as the host holds the editor handle.
+struct EditorHandle {
+    _inner: Box<dyn std::any::Any + Send>,
+    #[allow(dead_code)] // Dropped with the handle; teardown runs in `DropGuard::drop`.
+    _drop_guard: Option<DropGuard>,
+}
+
 impl Editor for EditorWithStandalone {
     fn spawn(
         &self,
@@ -829,9 +857,9 @@ impl Editor for EditorWithStandalone {
         };
         let handle = self.inner.spawn(parent, context);
         #[cfg(target_os = "windows")]
-        if let Some(hwnd) = hwnd {
+        let drop_guard = hwnd.map(|hwnd| {
             // The baseview window is created synchronously by `spawn`.
-            unsafe {
+            let guard = unsafe {
                 crate::platform_drop::win_drop::install(
                     hwnd,
                     self.drop_state.clone(),
@@ -844,18 +872,18 @@ impl Editor for EditorWithStandalone {
             if is_standalone {
                 unsafe { win_icon::install(hwnd) };
             }
-        }
+            guard
+        });
         #[cfg(target_os = "macos")]
-        if let Some(ns_view) = ns_view {
-            unsafe {
-                crate::platform_drop::mac_drop::install(
-                    ns_view,
-                    self.drop_state.clone(),
-                    is_standalone,
-                )
-            };
-        }
-        handle
+        let drop_guard = ns_view.map(|ns_view| unsafe {
+            crate::platform_drop::mac_drop::install(ns_view, self.drop_state.clone(), is_standalone)
+        });
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let drop_guard = None;
+        Box::new(EditorHandle {
+            _inner: handle,
+            _drop_guard: drop_guard,
+        })
     }
 
     fn size(&self) -> (u32, u32) {
@@ -1033,6 +1061,7 @@ mod tests {
             duration_sec: 1.0,
         });
         let instruments = InstrumentStore::load(None, "");
+        let last_persisted_instrument = params.tab_instrument.read().clone();
         let last_detection_settings = settings::detection_settings(&params);
         (
             EditorUserState {
@@ -1044,11 +1073,10 @@ mod tests {
                 drop_state: Arc::new(DropState::default()),
                 clip_job: Mutex::new(None),
                 instruments,
+                last_persisted_instrument,
                 last_instrument_rev: 0,
                 last_detection_settings,
-                reanalysis_due_at: None,
-                reanalysis_pending_confirm: false,
-                reanalysis_job: Mutex::new(false),
+                reanalysis: Mutex::new(ReanalysisSchedule::default()),
                 last_preview_at: None,
                 last_preview_value: None,
             },
@@ -1057,17 +1085,17 @@ mod tests {
     }
 
     fn wait_for_reanalysis(state: &EditorUserState, pipeline: &mut UiPipeline) {
-        let job = state
+        let (job, reanalysis) = state
             .clip_job
             .lock()
             .take()
             .expect("re-analysis job started");
+        assert!(reanalysis, "re-analysis job flag must be set");
         let deadline = Instant::now() + Duration::from_secs(5);
         while drain_clip_job(&job, pipeline, true) {
             assert!(Instant::now() < deadline, "re-analysis did not finish");
             std::thread::sleep(Duration::from_millis(5));
         }
-        *state.reanalysis_job.lock() = false;
     }
 
     /// Spawn a job and keep a weak handle to the worker's closure so tests can wait for exit.
@@ -1237,6 +1265,61 @@ mod tests {
     }
 
     #[test]
+    fn editor_reloads_instrument_store_on_preset_change() {
+        let (mut state, _audition_rx) = make_editor_state();
+        let bass = notefy_dsp::tab::ActiveInstrumentSnapshot {
+            id: notefy_dsp::tab::BUILTIN_BASS_4_ID.to_owned(),
+            name: "Bass (4-String Standard)".to_owned(),
+            strings: vec![43, 38, 33, 28],
+            max_fret: 24,
+        };
+        let persisted = bass.to_json();
+        *state.params.tab_instrument.write() = persisted.clone();
+
+        sync_persisted_instrument(&mut state);
+
+        assert_eq!(
+            state.instruments.active_id(),
+            notefy_dsp::tab::BUILTIN_BASS_4_ID
+        );
+        assert_eq!(state.instruments.working_profile().strings, bass.strings);
+        assert_eq!(state.last_persisted_instrument, persisted);
+        assert_eq!(
+            state.last_instrument_rev, 0,
+            "next frame must push the reloaded store into the UI"
+        );
+    }
+
+    #[test]
+    fn start_clip_job_clears_pending_reanalysis_state() {
+        let (state, _audition_rx) = make_editor_state();
+        *state.reanalysis.lock() = ReanalysisSchedule {
+            due_at: Some(Instant::now()),
+            pending_confirm: true,
+        };
+
+        let mut pipeline = state.pipeline.lock();
+        start_clip_job(
+            &state,
+            &mut pipeline,
+            "clip.wav".to_owned(),
+            ClipSource::Bytes(a4_wav_bytes(0.2).into()),
+            TrackerConfig::default(),
+            -50.0,
+            &egui::Context::default(),
+        );
+
+        let schedule = state.reanalysis.lock();
+        assert!(schedule.due_at.is_none());
+        assert!(!schedule.pending_confirm);
+        assert!(state
+            .clip_job
+            .lock()
+            .as_ref()
+            .is_some_and(|(_, reanalysis)| !reanalysis));
+    }
+
+    #[test]
     fn editor_settings_change_debounces_and_reanalyzes_clip() {
         let (mut state, _audition_rx) = make_editor_state();
         let mut pipeline = state.pipeline.lock();
@@ -1248,37 +1331,38 @@ mod tests {
         };
         update_reanalysis_schedule(
             &mut state.last_detection_settings,
-            &mut state.reanalysis_due_at,
-            &mut state.reanalysis_pending_confirm,
+            &state.reanalysis,
             &state.shared,
             &pipeline,
             changed,
             now,
         );
         assert_eq!(
-            state.reanalysis_due_at,
+            state.reanalysis.lock().due_at,
             Some(now + Duration::from_millis(150))
         );
         assert!(!start_reanalysis_if_due(
-            &mut state.reanalysis_due_at,
+            &state.reanalysis,
             &state.params,
             &state.clip_job,
-            &state.reanalysis_job,
             &mut pipeline,
             now + Duration::from_millis(149),
             &egui::Context::default(),
         ));
         let ctx = egui::Context::default();
         assert!(start_reanalysis_if_due(
-            &mut state.reanalysis_due_at,
+            &state.reanalysis,
             &state.params,
             &state.clip_job,
-            &state.reanalysis_job,
             &mut pipeline,
             now + Duration::from_millis(150),
             &ctx,
         ));
-        assert!(*state.reanalysis_job.lock());
+        assert!(state
+            .clip_job
+            .lock()
+            .as_ref()
+            .is_some_and(|(_, reanalysis)| *reanalysis));
         {
             let snap = pipeline.snapshot();
             let loading = snap.loading.clone().expect("reanalysis loading indicator");
@@ -1309,28 +1393,25 @@ mod tests {
         };
         update_reanalysis_schedule(
             &mut state.last_detection_settings,
-            &mut state.reanalysis_due_at,
-            &mut state.reanalysis_pending_confirm,
+            &state.reanalysis,
             &state.shared,
             &pipeline,
             changed,
             Instant::now(),
         );
-        assert!(state.reanalysis_pending_confirm);
-        assert!(state.reanalysis_due_at.is_none());
+        assert!(state.reanalysis.lock().pending_confirm);
+        assert!(state.reanalysis.lock().due_at.is_none());
         assert!(state.clip_job.lock().is_none());
 
         let ctx = egui::Context::default();
         confirm_reanalysis(
-            &mut state.reanalysis_pending_confirm,
-            &mut state.reanalysis_due_at,
+            &state.reanalysis,
             &state.params,
             &state.clip_job,
-            &state.reanalysis_job,
             &mut pipeline,
             &ctx,
         );
-        assert!(!state.reanalysis_pending_confirm);
+        assert!(!state.reanalysis.lock().pending_confirm);
         assert!(!pipeline.has_manual_edits());
         assert!(state.clip_job.lock().is_some());
         assert!(pipeline.snapshot().loading.is_some());
