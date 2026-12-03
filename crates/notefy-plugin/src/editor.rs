@@ -180,7 +180,7 @@ fn start_reanalysis_job(
     params: &NotefyParams,
     clip_job: &Mutex<Option<ClipAnalysisJob>>,
     reanalysis_job: &Mutex<bool>,
-    pipeline: &UiPipeline,
+    pipeline: &mut UiPipeline,
     ctx: &egui::Context,
 ) {
     let Some(clip) = pipeline.reanalysis_source() else {
@@ -189,6 +189,7 @@ fn start_reanalysis_job(
     let detection = settings::detection_settings(params);
     let config = settings::tracker_config(params);
     let wakeup_ctx = ctx.clone();
+    pipeline.begin_reanalysis_load(clip.name.clone());
     let job = ClipAnalysisJob::spawn(
         clip.name.clone(),
         ClipSource::Decoded(clip),
@@ -206,7 +207,7 @@ fn start_reanalysis_if_due(
     params: &NotefyParams,
     clip_job: &Mutex<Option<ClipAnalysisJob>>,
     reanalysis_job: &Mutex<bool>,
-    pipeline: &UiPipeline,
+    pipeline: &mut UiPipeline,
     now: Instant,
     ctx: &egui::Context,
 ) -> bool {
@@ -343,8 +344,11 @@ fn drain_clip_job(job: &ClipAnalysisJob, pipeline: &mut UiPipeline, reanalysis: 
             }
         }
     };
-    if !reanalysis {
-        if let Some((progress, events, analyzed_sec)) = latest {
+    if let Some((progress, events, analyzed_sec)) = latest {
+        if reanalysis {
+            // Keep the board (and manual edits) while the spinner advances.
+            pipeline.set_loading_progress(progress);
+        } else {
             pipeline.apply_clip_progress(progress, events, analyzed_sec);
         }
     }
@@ -592,7 +596,7 @@ pub fn create(
                         &state.params,
                         &state.clip_job,
                         &state.reanalysis_job,
-                        &pipeline,
+                        &mut pipeline,
                         Instant::now(),
                         ctx,
                     );
@@ -1157,7 +1161,7 @@ mod tests {
             &state.params,
             &state.clip_job,
             &state.reanalysis_job,
-            &pipeline,
+            &mut pipeline,
             now + Duration::from_millis(149),
             &egui::Context::default(),
         ));
@@ -1167,14 +1171,22 @@ mod tests {
             &state.params,
             &state.clip_job,
             &state.reanalysis_job,
-            &pipeline,
+            &mut pipeline,
             now + Duration::from_millis(150),
             &ctx,
         ));
         assert!(*state.reanalysis_job.lock());
+        {
+            let snap = pipeline.snapshot();
+            let loading = snap.loading.clone().expect("reanalysis loading indicator");
+            assert_eq!(loading.label, "recording.wav");
+            assert_eq!(loading.progress, None);
+            assert!(!snap.events.is_empty(), "reanalysis keeps the board");
+        }
         wait_for_reanalysis(&state, &mut pipeline);
         assert_eq!(pipeline.loaded_clip().unwrap() as *const _, loaded_clip);
         assert!(!pipeline.snapshot().events.is_empty());
+        assert!(pipeline.snapshot().loading.is_none());
     }
 
     #[test]
@@ -1218,6 +1230,7 @@ mod tests {
         assert!(!state.reanalysis_pending_confirm);
         assert!(!pipeline.has_manual_edits());
         assert!(state.clip_job.lock().is_some());
+        assert!(pipeline.snapshot().loading.is_some());
         wait_for_reanalysis(&state, &mut pipeline);
     }
 

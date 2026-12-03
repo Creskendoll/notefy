@@ -1032,6 +1032,43 @@ fn voiced_input_stops_playback_and_starts_recording() {
 }
 
 #[test]
+fn reanalysis_loading_indicator_tracks_progress_and_keeps_board() {
+    let (_prod, _shared, mut pipe) = make_pipeline();
+    pipe.load_midi_events(vec![NoteEvent {
+        id: 1,
+        midi: 60,
+        start_sec: 0.0,
+        end_sec: 1.0,
+        avg_cents: 0.0,
+        confidence: 1.0,
+        is_active: false,
+    }]);
+    assert!(pipe.snapshot().loading.is_none());
+
+    pipe.begin_reanalysis_load("Recorded Audio".to_owned());
+    {
+        let snap = pipe.snapshot();
+        let loading = snap.loading.clone().expect("loading indicator");
+        assert_eq!(loading.label, "Recorded Audio");
+        assert_eq!(loading.progress, None);
+        assert_eq!(snap.events.len(), 1, "starting reanalysis keeps notes");
+        assert_eq!(snap.now_sec, 1.0);
+    }
+
+    pipe.set_loading_progress(0.42);
+    assert_eq!(pipe.snapshot().loading.unwrap().progress, Some(0.42));
+    pipe.set_loading_progress(f32::NAN);
+    assert_eq!(pipe.snapshot().loading.unwrap().progress, Some(0.0));
+
+    pipe.finish_reanalysis_clip(analyzed_a4_clip(), true);
+    assert!(pipe.snapshot().loading.is_none());
+
+    pipe.begin_reanalysis_load("bad.wav".to_owned());
+    pipe.fail_clip_load();
+    assert!(pipe.snapshot().loading.is_none());
+}
+
+#[test]
 fn pipeline_manual_edit_sets_flag_and_updates_history() {
     let (_prod, _shared, mut pipe) = make_pipeline();
     let created = pipe

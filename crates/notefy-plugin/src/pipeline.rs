@@ -612,6 +612,26 @@ impl UiPipeline {
         })
     }
 
+    /// Show the top-right loading indicator while re-analysis keeps the current board.
+    pub fn begin_reanalysis_load(&mut self, label: String) {
+        self.loading = Some(LoadingProgress {
+            label,
+            progress: None,
+        });
+    }
+
+    /// Advance the loading indicator without touching recorded events or the playhead.
+    pub fn set_loading_progress(&mut self, progress: f32) {
+        let clamped = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(loading) = &mut self.loading {
+            loading.progress = Some(clamped);
+        }
+    }
+
     pub fn finish_reanalysis_clip(&mut self, analyzed: AnalyzedClip, keep_live_audio: bool) {
         self.history.reset();
         for ev in analyzed.events {
