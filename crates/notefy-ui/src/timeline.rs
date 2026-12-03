@@ -160,6 +160,15 @@ fn synthetic_note(id: u64, midi: u8, start_sec: f64, end_sec: f64) -> NoteEvent 
 }
 const PLAYHEAD_MOVING_GRACE_SEC: f64 = 0.2;
 
+/// Play/Stop glyph for the ruler-corner transport button.
+fn play_icon(is_playing: bool) -> &'static str {
+    if is_playing {
+        "■"
+    } else {
+        "▶"
+    }
+}
+
 /// Fill and edge colors for an active semitone row: seek-bar accent wash.
 pub(crate) fn active_row_colors() -> (egui::Color32, egui::Color32) {
     (
@@ -294,10 +303,61 @@ fn paint_offscreen_pill(
     resp
 }
 
+/// Collapsible `Piano Roll` header, rendered under the time ruler so the ruler and its
+/// `|<` / Play buttons stay on top.
+fn draw_piano_header(
+    ui: &mut egui::Ui,
+    state: &mut NotefyViewState,
+    actions: &mut crate::UiActions,
+) {
+    let width = ui.available_width();
+    if width <= 0.0 || ui.available_height() <= 0.0 {
+        #[cfg(test)]
+        {
+            state.last_piano_toggle_rect = Rect::NOTHING;
+        }
+        return;
+    }
+
+    let (header_rect, _) = ui.allocate_exact_size(
+        egui::vec2(width, theme::PIANO_HEADER_HEIGHT),
+        Sense::hover(),
+    );
+    let painter = ui.painter_at(header_rect);
+    painter.rect_filled(header_rect, CornerRadius::ZERO, theme::PANEL_BG);
+    painter.line_segment(
+        [
+            Pos2::new(header_rect.left(), header_rect.bottom() - 0.5),
+            Pos2::new(header_rect.right(), header_rect.bottom() - 0.5),
+        ],
+        Stroke::new(1.0_f32, theme::GRID),
+    );
+
+    let mut toggle_rect = Rect::NOTHING;
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 1.0))),
+        |ui| {
+            let header = egui::CollapsingHeader::new("Piano Roll")
+                .id_salt("notefy_piano_roll")
+                .open(Some(state.show_piano))
+                .show(ui, |_| {});
+            let resp = crate::with_hand_cursor(ui, header.header_response);
+            toggle_rect = resp.rect;
+            if resp.clicked() {
+                actions.toggle_piano = true;
+            }
+        },
+    );
+
+    #[cfg(test)]
+    {
+        state.last_piano_toggle_rect = toggle_rect;
+    }
+}
+
 // ---- main widget ------------------------------------------------------------
 
-/// Render the scrolling piano-roll timeline (ruler/seek bar + gutter + grid + blocks + playhead +
-/// hover tooltip + scrollbar). Emits the auditioned note and the seek request via `actions`.
+/// Render the full scrolling timeline body followed by its horizontal scrollbar.
 pub(crate) fn show(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
@@ -306,6 +366,41 @@ pub(crate) fn show(
     dt: f32,
     actions: &mut crate::UiActions,
 ) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let avail = ui.available_size();
+    if avail.x <= 0.0 || avail.y <= 1.0 {
+        return;
+    }
+
+    let scrollbar_h = theme::SCROLLBAR_HEIGHT.min(avail.y.max(0.0));
+    let body_rect = Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(avail.x, (avail.y - scrollbar_h).max(0.0)),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+        show_without_scrollbar(ui, snapshot, state, render_now, dt, actions);
+    });
+    let scrollbar_rect =
+        Rect::from_min_size(body_rect.left_bottom(), egui::vec2(avail.x, scrollbar_h));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(scrollbar_rect), |ui| {
+        show_scrollbar(ui, snapshot, state);
+    });
+}
+
+/// Render the time ruler (`|<` / Play/Stop), the `Piano Roll` header, and, when expanded, the
+/// pitch gutter + note-grid canvas. Does not allocate or paint the horizontal scrollbar.
+pub(crate) fn show_without_scrollbar(
+    ui: &mut egui::Ui,
+    snapshot: &VisualizerSnapshot<'_>,
+    state: &mut NotefyViewState,
+    render_now: f64,
+    dt: f32,
+    actions: &mut crate::UiActions,
+) {
+    // Ruler and header must consume their exact allocated height, so no inter-widget spacing
+    // may eat into it.
+    ui.spacing_mut().item_spacing.y = 0.0;
+
     let avail = ui.available_size();
     if avail.x <= 0.0 || avail.y <= 1.0 {
         return;
@@ -315,41 +410,52 @@ pub(crate) fn show(
     let ruler_h = theme::RULER_HEIGHT.min((avail.y - 1.0).max(0.0));
     let (ruler_rect, ruler_resp) =
         ui.allocate_exact_size(egui::vec2(avail.x, ruler_h), Sense::click_and_drag());
+    let ruler_canvas = Rect::from_min_max(
+        Pos2::new(ruler_rect.left() + theme::GUTTER_WIDTH, ruler_rect.top()),
+        Pos2::new(ruler_rect.right(), ruler_rect.bottom()),
+    );
+    #[cfg(test)]
+    {
+        state.last_ruler_rect = ruler_canvas;
+    }
+
+    draw_piano_header(ui, state, actions);
 
     let avail = ui.available_size();
     if avail.x <= 0.0 || avail.y <= 1.0 {
         return;
     }
 
-    // Reserve bottom strip for the horizontal scrollbar.
-    let scrollbar_h = theme::SCROLLBAR_HEIGHT.min((avail.y - 1.0).max(0.0));
-    let canvas_h = (avail.y - scrollbar_h).max(1.0);
-
-    let (full_rect, response) =
-        ui.allocate_exact_size(egui::vec2(avail.x, canvas_h), Sense::click_and_drag());
-    if full_rect.width() <= theme::GUTTER_WIDTH + 1.0 || full_rect.height() <= 1.0 {
-        // still allocate scrollbar space to keep layout stable
-        ui.allocate_exact_size(egui::vec2(avail.x, scrollbar_h), Sense::hover());
-        return;
-    }
-
-    let gutter_rect = Rect::from_min_size(
-        full_rect.min,
-        egui::vec2(theme::GUTTER_WIDTH, full_rect.height()),
-    );
-    let canvas_rect = Rect::from_min_max(
-        Pos2::new(gutter_rect.right(), full_rect.top()),
-        full_rect.max,
-    );
-    let ruler_canvas = Rect::from_min_max(
-        Pos2::new(gutter_rect.right(), ruler_rect.top()),
-        Pos2::new(ruler_rect.right(), ruler_rect.bottom()),
-    );
-    #[cfg(test)]
-    {
-        state.last_canvas_rect = canvas_rect;
-        state.last_ruler_rect = ruler_canvas;
-    }
+    // The pitch gutter and note grid only exist while the Piano Roll is expanded; the ruler
+    // and header stay visible when it is collapsed.
+    let canvas = if state.show_piano {
+        let canvas_h = avail.y.max(1.0);
+        let (full_rect, response) =
+            ui.allocate_exact_size(egui::vec2(avail.x, canvas_h), Sense::click_and_drag());
+        if full_rect.width() <= theme::GUTTER_WIDTH + 1.0 || full_rect.height() <= 1.0 {
+            return;
+        }
+        let gutter_rect = Rect::from_min_size(
+            full_rect.min,
+            egui::vec2(theme::GUTTER_WIDTH, full_rect.height()),
+        );
+        let canvas_rect = Rect::from_min_max(
+            Pos2::new(gutter_rect.right(), full_rect.top()),
+            full_rect.max,
+        );
+        #[cfg(test)]
+        {
+            state.last_canvas_rect = canvas_rect;
+        }
+        Some((response, gutter_rect, canvas_rect))
+    } else {
+        #[cfg(test)]
+        {
+            state.last_canvas_rect = Rect::NOTHING;
+            state.last_offscreen_rects = OffscreenIndicatorRects::default();
+        }
+        None
+    };
 
     state.view_span_sec = clamp_span(state.view_span_sec);
 
@@ -363,16 +469,18 @@ pub(crate) fn show(
     // --- FL Studio input handling ---
     let canvas_or_window_focused = !ui.ctx().wants_keyboard_input();
 
-    handle_canvas_gestures(
-        ui,
-        &response,
-        state,
-        snapshot.events,
-        canvas_rect,
-        render_now_safe,
-        max_ev_end,
-        true,
-    );
+    if let Some((response, _, canvas_rect)) = &canvas {
+        handle_canvas_gestures(
+            ui,
+            response,
+            state,
+            snapshot.events,
+            *canvas_rect,
+            render_now_safe,
+            max_ev_end,
+            true,
+        );
+    }
 
     // Keyboard
     if canvas_or_window_focused {
@@ -414,38 +522,6 @@ pub(crate) fn show(
     state.view_start_sec = clamp_view_start(state.view_start_sec, span, total_duration_sec);
     let view_start_sec = state.view_start_sec;
     let view_end_sec = view_start_sec + span as f64;
-
-    // --- vertical framing ---
-    if response.double_clicked()
-        && response
-            .interact_pointer_pos()
-            .is_some_and(|p| gutter_rect.contains(p))
-    {
-        state.manual_view = false;
-    }
-    let (lo, hi) = {
-        if !state.manual_view {
-            state.view = auto_frame(state.view, snapshot.events, view_end_sec, span, dt);
-        }
-        sanitize_range(state.view.0, state.view.1)
-    };
-    let row_h = row_height(lo, hi, canvas_rect);
-    let vis = visible_events(snapshot.events, view_end_sec, span);
-
-    // FL Studio: plain right-click (or right-drag) deletes the completed note under the pointer.
-    // Ctrl + right-click stays zoom-to-fit and is handled above.
-    let right_held =
-        response.hovered() && ui.input(|i| i.pointer.secondary_down() && !i.modifiers.ctrl);
-    if right_held {
-        if let Some(ev) = hover_pos
-            .and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect))
-        {
-            actions.delete_note_id = Some(ev.id);
-        }
-    }
-
-    let gutter_painter = ui.painter_at(gutter_rect);
-    let painter = ui.painter_at(canvas_rect);
 
     // --- top ruler / seek bar ---
     let playhead_sec = render_now_safe;
@@ -534,527 +610,654 @@ pub(crate) fn show(
         }
     }
 
-    gutter_painter.rect_filled(gutter_rect, CornerRadius::ZERO, theme::PANEL_BG);
-    painter.rect_filled(canvas_rect, CornerRadius::ZERO, theme::BG);
+    if let Some((response, gutter_rect, canvas_rect)) = &canvas {
+        let gutter_rect = *gutter_rect;
+        let canvas_rect = *canvas_rect;
 
-    // Semitone rows, black-key shading, horizontal grid, and pitch-axis gutter labels
-    let min_midi = (lo.floor() as i32).clamp(theme::MIDI_MIN as i32, theme::MIDI_MAX as i32);
-    let max_midi = (hi.ceil() as i32).clamp(theme::MIDI_MIN as i32, theme::MIDI_MAX as i32);
-    let show_all_labels = row_h >= 11.0;
-
-    for midi in min_midi..=max_midi {
-        let y_top = midi_to_y(midi as f32 + 0.5, lo, hi, canvas_rect);
-        let y_bot = midi_to_y(midi as f32 - 0.5, lo, hi, canvas_rect);
-        let y_mid = midi_to_y(midi as f32, lo, hi, canvas_rect);
-
-        if is_black_key(midi) {
-            let row_rect = Rect::from_min_max(
-                Pos2::new(canvas_rect.left(), y_top),
-                Pos2::new(canvas_rect.right(), y_bot),
-            );
-            painter.rect_filled(row_rect, CornerRadius::ZERO, theme::BLACK_KEY_ROW);
+        // --- vertical framing ---
+        if response.double_clicked()
+            && response
+                .interact_pointer_pos()
+                .is_some_and(|p| gutter_rect.contains(p))
+        {
+            state.manual_view = false;
         }
-
-        let is_c = midi.rem_euclid(12) == 0;
-        let line_stroke = if is_c {
-            Stroke::new(1.5_f32, theme::OCTAVE_LINE)
-        } else {
-            Stroke::new(1.0_f32, theme::GRID)
+        let (lo, hi) = {
+            if !state.manual_view {
+                state.view = auto_frame(state.view, snapshot.events, view_end_sec, span, dt);
+            }
+            sanitize_range(state.view.0, state.view.1)
         };
-        painter.line_segment(
-            [
-                Pos2::new(canvas_rect.left(), y_bot),
-                Pos2::new(canvas_rect.right(), y_bot),
-            ],
-            line_stroke,
-        );
+        let row_h = row_height(lo, hi, canvas_rect);
+        let vis = visible_events(snapshot.events, view_end_sec, span);
 
-        if is_c || show_all_labels {
-            let label = midi_to_label(midi as u8, snapshot.accidental_style);
-            let font_size = if is_c { 11.5 } else { 10.0 };
-            let color = if is_c { theme::TEXT } else { theme::TEXT_MUTED };
-            gutter_painter.text(
-                Pos2::new(gutter_rect.right() - 6.0, y_mid),
-                Align2::RIGHT_CENTER,
-                label,
-                FontId::monospace(font_size),
-                color,
-            );
+        // FL Studio: plain right-click (or right-drag) deletes the completed note under the pointer.
+        // Ctrl + right-click stays zoom-to-fit and is handled above.
+        let right_held =
+            response.hovered() && ui.input(|i| i.pointer.secondary_down() && !i.modifiers.ctrl);
+        if right_held {
+            if let Some(ev) = hover_pos
+                .and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect))
+            {
+                actions.delete_note_id = Some(ev.id);
+            }
         }
-    }
 
-    // Gutter separator line
-    gutter_painter.line_segment(
-        [
-            Pos2::new(gutter_rect.right() - 0.5, gutter_rect.top()),
-            Pos2::new(gutter_rect.right() - 0.5, gutter_rect.bottom()),
-        ],
-        Stroke::new(1.0_f32, theme::OCTAVE_LINE),
-    );
+        let gutter_painter = ui.painter_at(gutter_rect);
+        let painter = ui.painter_at(canvas_rect);
 
-    // Subtle vertical time grid lines every 1 or 2 seconds
-    if view_end_sec.is_finite() {
-        let step = if span > 15.0 { 2.0 } else { 1.0 };
-        let first_tick = (view_start_sec / step).ceil() * step;
-        let mut t = first_tick;
-        let tick_stroke = Stroke::new(1.0_f32, theme::GRID.gamma_multiply(0.55));
-        let mut guard = 0;
-        while t < view_end_sec && guard < 256 {
-            let x = time_to_x(t, view_end_sec, span, canvas_rect);
+        gutter_painter.rect_filled(gutter_rect, CornerRadius::ZERO, theme::PANEL_BG);
+        painter.rect_filled(canvas_rect, CornerRadius::ZERO, theme::BG);
+
+        // Semitone rows, black-key shading, horizontal grid, and pitch-axis gutter labels
+        let min_midi = (lo.floor() as i32).clamp(theme::MIDI_MIN as i32, theme::MIDI_MAX as i32);
+        let max_midi = (hi.ceil() as i32).clamp(theme::MIDI_MIN as i32, theme::MIDI_MAX as i32);
+        let show_all_labels = row_h >= 11.0;
+
+        for midi in min_midi..=max_midi {
+            let y_top = midi_to_y(midi as f32 + 0.5, lo, hi, canvas_rect);
+            let y_bot = midi_to_y(midi as f32 - 0.5, lo, hi, canvas_rect);
+            let y_mid = midi_to_y(midi as f32, lo, hi, canvas_rect);
+
+            if is_black_key(midi) {
+                let row_rect = Rect::from_min_max(
+                    Pos2::new(canvas_rect.left(), y_top),
+                    Pos2::new(canvas_rect.right(), y_bot),
+                );
+                painter.rect_filled(row_rect, CornerRadius::ZERO, theme::BLACK_KEY_ROW);
+            }
+
+            let is_c = midi.rem_euclid(12) == 0;
+            let line_stroke = if is_c {
+                Stroke::new(1.5_f32, theme::OCTAVE_LINE)
+            } else {
+                Stroke::new(1.0_f32, theme::GRID)
+            };
             painter.line_segment(
                 [
-                    Pos2::new(x, canvas_rect.top()),
-                    Pos2::new(x, canvas_rect.bottom()),
+                    Pos2::new(canvas_rect.left(), y_bot),
+                    Pos2::new(canvas_rect.right(), y_bot),
                 ],
-                tick_stroke,
+                line_stroke,
             );
-            t += step;
-            guard += 1;
+
+            if is_c || show_all_labels {
+                let label = midi_to_label(midi as u8, snapshot.accidental_style);
+                let font_size = if is_c { 11.5 } else { 10.0 };
+                let color = if is_c { theme::TEXT } else { theme::TEXT_MUTED };
+                gutter_painter.text(
+                    Pos2::new(gutter_rect.right() - 6.0, y_mid),
+                    Align2::RIGHT_CENTER,
+                    label,
+                    FontId::monospace(font_size),
+                    color,
+                );
+            }
         }
-    }
 
-    // Every sounding note highlights its whole semitone row; each block also grows from
-    // `start_sec` to its live `end_sec`.
-    for midi in active_row_midis(snapshot.active_notes, snapshot.active_note) {
-        paint_active_row(&painter, midi, lo, hi, canvas_rect);
-    }
+        // Gutter separator line
+        gutter_painter.line_segment(
+            [
+                Pos2::new(gutter_rect.right() - 0.5, gutter_rect.top()),
+                Pos2::new(gutter_rect.right() - 0.5, gutter_rect.bottom()),
+            ],
+            Stroke::new(1.0_f32, theme::OCTAVE_LINE),
+        );
 
-    // Visible note blocks (completed notes + the note being recorded)
-    let block_rounding = CornerRadius::same(theme::BLOCK_ROUNDING);
-
-    // Hover cursor + primary-click audition, using the same block geometry as painting.
-    let hovered_note = if response.hovered() {
-        hover_pos.and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect))
-    } else {
-        None
-    };
-    let hover_zone = match (hover_pos, hovered_note) {
-        (Some(pos), Some(ev)) => event_rect(&ev, view_end_sec, span, lo, hi, canvas_rect)
-            .and_then(|r| hit_test_note_zone(pos, r)),
-        _ => None,
-    };
-    match hover_zone {
-        Some(NoteHitZone::LeftEdge) | Some(NoteHitZone::RightEdge) => {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        // Subtle vertical time grid lines every 1 or 2 seconds
+        if view_end_sec.is_finite() {
+            let step = if span > 15.0 { 2.0 } else { 1.0 };
+            let first_tick = (view_start_sec / step).ceil() * step;
+            let mut t = first_tick;
+            let tick_stroke = Stroke::new(1.0_f32, theme::GRID.gamma_multiply(0.55));
+            let mut guard = 0;
+            while t < view_end_sec && guard < 256 {
+                let x = time_to_x(t, view_end_sec, span, canvas_rect);
+                painter.line_segment(
+                    [
+                        Pos2::new(x, canvas_rect.top()),
+                        Pos2::new(x, canvas_rect.bottom()),
+                    ],
+                    tick_stroke,
+                );
+                t += step;
+                guard += 1;
+            }
         }
-        Some(_) => ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand),
-        None => {}
-    }
 
-    // Piano-roll note editing: create / move / resize via primary drag.
-    let pointer_pos = ui.input(|i| {
-        i.pointer
-            .interact_pos()
-            .or_else(|| i.pointer.latest_pos())
-            .or_else(|| i.pointer.hover_pos())
-    });
-    let primary_down = ui.input(|i| i.pointer.primary_down());
-    let mut drag = get_piano_drag(ui.ctx());
-    let mut drag_finished = false;
-    if drag.is_none() && response.drag_started_by(PointerButton::Primary) {
-        let start_pos = ui.input(|i| i.pointer.press_origin()).or(pointer_pos);
-        if let Some(pos) = start_pos {
-            if canvas_rect.contains(pos) {
-                let t = x_to_time(pos.x, view_start_sec, span, canvas_rect);
-                if let Some(idx) = hit_test(vis, pos, view_end_sec, span, lo, hi, canvas_rect) {
-                    let ev = vis[idx];
-                    if !ev.is_active {
-                        let zone = event_rect(&ev, view_end_sec, span, lo, hi, canvas_rect)
-                            .and_then(|r| hit_test_note_zone(pos, r))
-                            .unwrap_or(NoteHitZone::Body);
-                        let kind = match zone {
-                            NoteHitZone::LeftEdge => PianoDragKind::ResizeLeft {
-                                id: ev.id,
-                                midi: ev.midi,
-                                orig_end: ev.end_sec,
-                            },
-                            NoteHitZone::RightEdge => PianoDragKind::ResizeRight {
-                                id: ev.id,
-                                midi: ev.midi,
-                                orig_start: ev.start_sec,
-                            },
-                            NoteHitZone::Body => PianoDragKind::Move {
-                                id: ev.id,
-                                orig_midi: ev.midi,
-                                orig_start: ev.start_sec,
-                                orig_end: ev.end_sec,
-                                grab_offset_sec: t - ev.start_sec,
-                            },
-                        };
+        // Every sounding note highlights its whole semitone row; each block also grows from
+        // `start_sec` to its live `end_sec`.
+        for midi in active_row_midis(snapshot.active_notes, snapshot.active_note) {
+            paint_active_row(&painter, midi, lo, hi, canvas_rect);
+        }
+
+        // Visible note blocks (completed notes + the note being recorded)
+        let block_rounding = CornerRadius::same(theme::BLOCK_ROUNDING);
+
+        // Hover cursor + primary-click audition, using the same block geometry as painting.
+        let hovered_note = if response.hovered() {
+            hover_pos
+                .and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect))
+        } else {
+            None
+        };
+        let hover_zone = match (hover_pos, hovered_note) {
+            (Some(pos), Some(ev)) => event_rect(&ev, view_end_sec, span, lo, hi, canvas_rect)
+                .and_then(|r| hit_test_note_zone(pos, r)),
+            _ => None,
+        };
+        match hover_zone {
+            Some(NoteHitZone::LeftEdge) | Some(NoteHitZone::RightEdge) => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            Some(_) => ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand),
+            None => {}
+        }
+
+        // Piano-roll note editing: create / move / resize via primary drag.
+        let pointer_pos = ui.input(|i| {
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.latest_pos())
+                .or_else(|| i.pointer.hover_pos())
+        });
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let mut drag = get_piano_drag(ui.ctx());
+        let mut drag_finished = false;
+        if drag.is_none() && response.drag_started_by(PointerButton::Primary) {
+            let start_pos = ui.input(|i| i.pointer.press_origin()).or(pointer_pos);
+            if let Some(pos) = start_pos {
+                if canvas_rect.contains(pos) {
+                    let t = x_to_time(pos.x, view_start_sec, span, canvas_rect);
+                    if let Some(idx) = hit_test(vis, pos, view_end_sec, span, lo, hi, canvas_rect) {
+                        let ev = vis[idx];
+                        if !ev.is_active {
+                            let zone = event_rect(&ev, view_end_sec, span, lo, hi, canvas_rect)
+                                .and_then(|r| hit_test_note_zone(pos, r))
+                                .unwrap_or(NoteHitZone::Body);
+                            let kind = match zone {
+                                NoteHitZone::LeftEdge => PianoDragKind::ResizeLeft {
+                                    id: ev.id,
+                                    midi: ev.midi,
+                                    orig_end: ev.end_sec,
+                                },
+                                NoteHitZone::RightEdge => PianoDragKind::ResizeRight {
+                                    id: ev.id,
+                                    midi: ev.midi,
+                                    orig_start: ev.start_sec,
+                                },
+                                NoteHitZone::Body => PianoDragKind::Move {
+                                    id: ev.id,
+                                    orig_midi: ev.midi,
+                                    orig_start: ev.start_sec,
+                                    orig_end: ev.end_sec,
+                                    grab_offset_sec: t - ev.start_sec,
+                                },
+                            };
+                            drag = Some(PianoDragState {
+                                kind,
+                                current_midi: ev.midi,
+                                current_start: ev.start_sec,
+                                current_end: ev.end_sec,
+                                origin_pos: pos,
+                                moved: false,
+                            });
+                        }
+                    } else {
+                        let midi = y_to_midi(pos.y, canvas_rect, lo, hi);
                         drag = Some(PianoDragState {
-                            kind,
-                            current_midi: ev.midi,
-                            current_start: ev.start_sec,
-                            current_end: ev.end_sec,
+                            kind: PianoDragKind::Create {
+                                anchor_sec: t,
+                                midi,
+                            },
+                            current_midi: midi,
+                            current_start: t,
+                            current_end: t + DEFAULT_NEW_NOTE_SEC,
                             origin_pos: pos,
                             moved: false,
                         });
                     }
-                } else {
-                    let midi = y_to_midi(pos.y, canvas_rect, lo, hi);
-                    drag = Some(PianoDragState {
-                        kind: PianoDragKind::Create {
-                            anchor_sec: t,
-                            midi,
-                        },
-                        current_midi: midi,
-                        current_start: t,
-                        current_end: t + DEFAULT_NEW_NOTE_SEC,
-                        origin_pos: pos,
-                        moved: false,
-                    });
                 }
             }
         }
-    }
-    if let Some(mut d) = drag {
-        if let Some(pos) = pointer_pos {
-            if pos.distance(d.origin_pos) >= DRAG_THRESHOLD_PX {
-                d.moved = true;
+        if let Some(mut d) = drag {
+            if let Some(pos) = pointer_pos {
+                if pos.distance(d.origin_pos) >= DRAG_THRESHOLD_PX {
+                    d.moved = true;
+                }
+                let t = x_to_time(pos.x, view_start_sec, span, canvas_rect);
+                match d.kind {
+                    PianoDragKind::Create { anchor_sec, .. } => {
+                        let raw_start = anchor_sec.min(t);
+                        let raw_end = anchor_sec.max(t);
+                        let dur = (raw_end - raw_start).max(DEFAULT_NEW_NOTE_SEC);
+                        d.current_start = raw_start.max(0.0);
+                        d.current_end = d.current_start + dur;
+                        d.current_midi = y_to_midi(pos.y, canvas_rect, lo, hi);
+                    }
+                    PianoDragKind::Move {
+                        orig_start,
+                        orig_end,
+                        grab_offset_sec,
+                        ..
+                    } => {
+                        let orig_dur = (orig_end - orig_start).max(MIN_EDIT_NOTE_SEC);
+                        let s = (t - grab_offset_sec).max(0.0);
+                        d.current_start = s;
+                        d.current_end = s + orig_dur;
+                        d.current_midi = y_to_midi(pos.y, canvas_rect, lo, hi);
+                    }
+                    PianoDragKind::ResizeLeft { orig_end, .. } => {
+                        d.current_start = t.clamp(0.0, (orig_end - MIN_EDIT_NOTE_SEC).max(0.0));
+                        d.current_end = orig_end;
+                    }
+                    PianoDragKind::ResizeRight { orig_start, .. } => {
+                        d.current_start = orig_start;
+                        d.current_end = t.max(orig_start + MIN_EDIT_NOTE_SEC);
+                    }
+                }
             }
-            let t = x_to_time(pos.x, view_start_sec, span, canvas_rect);
-            match d.kind {
-                PianoDragKind::Create { anchor_sec, .. } => {
-                    let raw_start = anchor_sec.min(t);
-                    let raw_end = anchor_sec.max(t);
-                    let dur = (raw_end - raw_start).max(DEFAULT_NEW_NOTE_SEC);
-                    d.current_start = raw_start.max(0.0);
-                    d.current_end = d.current_start + dur;
-                    d.current_midi = y_to_midi(pos.y, canvas_rect, lo, hi);
-                }
-                PianoDragKind::Move {
-                    orig_start,
-                    orig_end,
-                    grab_offset_sec,
-                    ..
-                } => {
-                    let orig_dur = (orig_end - orig_start).max(MIN_EDIT_NOTE_SEC);
-                    let s = (t - grab_offset_sec).max(0.0);
-                    d.current_start = s;
-                    d.current_end = s + orig_dur;
-                    d.current_midi = y_to_midi(pos.y, canvas_rect, lo, hi);
-                }
-                PianoDragKind::ResizeLeft { orig_end, .. } => {
-                    d.current_start = t.clamp(0.0, (orig_end - MIN_EDIT_NOTE_SEC).max(0.0));
-                    d.current_end = orig_end;
-                }
-                PianoDragKind::ResizeRight { orig_start, .. } => {
-                    d.current_start = orig_start;
-                    d.current_end = t.max(orig_start + MIN_EDIT_NOTE_SEC);
-                }
-            }
-        }
-        let released = !primary_down || response.drag_stopped_by(PointerButton::Primary);
-        if released {
-            drag_finished = true;
-            match d.kind {
-                PianoDragKind::Create { .. } => {
-                    actions.note_edit = Some(NoteEditAction::Create {
-                        midi: d.current_midi,
-                        start_sec: d.current_start,
-                        end_sec: d.current_end,
-                    });
-                    actions.audition_note = Some(synthetic_note(
-                        0,
-                        d.current_midi,
-                        d.current_start,
-                        d.current_end,
-                    ));
-                }
-                PianoDragKind::Move { id, .. }
-                | PianoDragKind::ResizeLeft { id, .. }
-                | PianoDragKind::ResizeRight { id, .. } => {
-                    if d.moved {
-                        actions.note_edit = Some(NoteEditAction::Update {
-                            id,
+            let released = !primary_down || response.drag_stopped_by(PointerButton::Primary);
+            if released {
+                drag_finished = true;
+                match d.kind {
+                    PianoDragKind::Create { .. } => {
+                        actions.note_edit = Some(NoteEditAction::Create {
                             midi: d.current_midi,
                             start_sec: d.current_start,
                             end_sec: d.current_end,
                         });
                         actions.audition_note = Some(synthetic_note(
-                            id,
+                            0,
                             d.current_midi,
                             d.current_start,
                             d.current_end,
                         ));
-                        state.last_clicked = Some((id, Instant::now()));
-                    } else if let Some(ev) = snapshot.events.iter().find(|e| e.id == id) {
-                        state.last_clicked = Some((id, Instant::now()));
-                        actions.audition_note = Some(*ev);
+                    }
+                    PianoDragKind::Move { id, .. }
+                    | PianoDragKind::ResizeLeft { id, .. }
+                    | PianoDragKind::ResizeRight { id, .. } => {
+                        if d.moved {
+                            actions.note_edit = Some(NoteEditAction::Update {
+                                id,
+                                midi: d.current_midi,
+                                start_sec: d.current_start,
+                                end_sec: d.current_end,
+                            });
+                            actions.audition_note = Some(synthetic_note(
+                                id,
+                                d.current_midi,
+                                d.current_start,
+                                d.current_end,
+                            ));
+                            state.last_clicked = Some((id, Instant::now()));
+                        } else if let Some(ev) = snapshot.events.iter().find(|e| e.id == id) {
+                            state.last_clicked = Some((id, Instant::now()));
+                            actions.audition_note = Some(*ev);
+                        }
+                    }
+                }
+                drag = None;
+            } else {
+                if matches!(
+                    d.kind,
+                    PianoDragKind::ResizeLeft { .. } | PianoDragKind::ResizeRight { .. }
+                ) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                drag = Some(d);
+            }
+        }
+        set_piano_drag(ui.ctx(), drag);
+        let active_drag = drag;
+
+        if !drag_finished {
+            let clicked_note = response
+                .clicked_by(PointerButton::Primary)
+                .then(|| response.interact_pointer_pos())
+                .flatten()
+                .and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect));
+            if let Some(ev) = clicked_note {
+                state.last_clicked = Some((ev.id, Instant::now()));
+                actions.audition_note = Some(ev);
+            } else if response.clicked_by(PointerButton::Primary) {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    if canvas_rect.contains(pos) {
+                        let t = x_to_time(pos.x, view_start_sec, span, canvas_rect);
+                        let midi = y_to_midi(pos.y, canvas_rect, lo, hi);
+                        actions.note_edit = Some(NoteEditAction::Create {
+                            midi,
+                            start_sec: t,
+                            end_sec: t + DEFAULT_NEW_NOTE_SEC,
+                        });
+                        actions.audition_note =
+                            Some(synthetic_note(0, midi, t, t + DEFAULT_NEW_NOTE_SEC));
                     }
                 }
             }
-            drag = None;
-        } else {
-            if matches!(
-                d.kind,
-                PianoDragKind::ResizeLeft { .. } | PianoDragKind::ResizeRight { .. }
-            ) {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            }
-            drag = Some(d);
         }
-    }
-    set_piano_drag(ui.ctx(), drag);
-    let active_drag = drag;
 
-    if !drag_finished {
-        let clicked_note = response
-            .clicked_by(PointerButton::Primary)
-            .then(|| response.interact_pointer_pos())
-            .flatten()
-            .and_then(|pos| hit_test_note(vis, pos, view_end_sec, span, lo, hi, canvas_rect));
-        if let Some(ev) = clicked_note {
-            state.last_clicked = Some((ev.id, Instant::now()));
-            actions.audition_note = Some(ev);
-        } else if response.clicked_by(PointerButton::Primary) {
-            if let Some(pos) = response.interact_pointer_pos() {
-                if canvas_rect.contains(pos) {
-                    let t = x_to_time(pos.x, view_start_sec, span, canvas_rect);
-                    let midi = y_to_midi(pos.y, canvas_rect, lo, hi);
-                    actions.note_edit = Some(NoteEditAction::Create {
-                        midi,
-                        start_sec: t,
-                        end_sec: t + DEFAULT_NEW_NOTE_SEC,
-                    });
-                    actions.audition_note =
-                        Some(synthetic_note(0, midi, t, t + DEFAULT_NEW_NOTE_SEC));
+        for ev in vis {
+            if let Some(d) = active_drag {
+                let drag_id = match d.kind {
+                    PianoDragKind::Move { id, .. }
+                    | PianoDragKind::ResizeLeft { id, .. }
+                    | PianoDragKind::ResizeRight { id, .. } => Some(id),
+                    PianoDragKind::Create { .. } => None,
+                };
+                if drag_id == Some(ev.id) {
+                    continue;
                 }
             }
-        }
-    }
-
-    for ev in vis {
-        if let Some(d) = active_drag {
-            let drag_id = match d.kind {
-                PianoDragKind::Move { id, .. }
-                | PianoDragKind::ResizeLeft { id, .. }
-                | PianoDragKind::ResizeRight { id, .. } => Some(id),
-                PianoDragKind::Create { .. } => None,
-            };
-            if drag_id == Some(ev.id) {
+            let Some(block) = event_rect(ev, view_end_sec, span, lo, hi, canvas_rect) else {
                 continue;
+            };
+            let color = if ev.is_active {
+                theme::ACTIVE_NOTE
+            } else {
+                theme::pitch_class_color(ev.midi)
+            };
+            painter.rect_filled(block, block_rounding, color);
+
+            // 200 ms click highlight on the auditioned block.
+            if state
+                .last_clicked
+                .is_some_and(|(id, at)| id == ev.id && at.elapsed() < CLICK_HIGHLIGHT)
+            {
+                painter.rect_stroke(
+                    block,
+                    block_rounding,
+                    Stroke::new(1.5_f32, theme::ACCENT),
+                    StrokeKind::Inside,
+                );
+                ui.ctx().request_repaint();
+            }
+
+            if block.width() >= theme::MIN_LABEL_WIDTH && block.height() >= 9.0 {
+                let label = midi_to_label(ev.midi, snapshot.accidental_style);
+                let font_size = (block.height() * 0.68).clamp(9.0, 13.0);
+                let clipped = painter.with_clip_rect(block.intersect(canvas_rect));
+                clipped.text(
+                    Pos2::new(block.left() + 4.0, block.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::monospace(font_size),
+                    theme::BLOCK_LABEL_TEXT,
+                );
             }
         }
-        let Some(block) = event_rect(ev, view_end_sec, span, lo, hi, canvas_rect) else {
-            continue;
-        };
-        let color = if ev.is_active {
-            theme::ACTIVE_NOTE
-        } else {
-            theme::pitch_class_color(ev.midi)
-        };
-        painter.rect_filled(block, block_rounding, color);
 
-        // 200 ms click highlight on the auditioned block.
-        if state
-            .last_clicked
-            .is_some_and(|(id, at)| id == ev.id && at.elapsed() < CLICK_HIGHLIGHT)
-        {
+        if let Some(d) = active_drag {
+            let x0 = time_to_x(d.current_start, view_end_sec, span, canvas_rect)
+                .clamp(canvas_rect.left(), canvas_rect.right());
+            let mut x1 = time_to_x(d.current_end, view_end_sec, span, canvas_rect)
+                .clamp(canvas_rect.left(), canvas_rect.right());
+            if x1 - x0 < theme::MIN_BLOCK_WIDTH {
+                x1 = (x0 + theme::MIN_BLOCK_WIDTH).min(canvas_rect.right());
+            }
+            let y_center = midi_to_y(d.current_midi as f32, lo, hi, canvas_rect);
+            let half_h = (0.5 * row_h * theme::BLOCK_HEIGHT_FRAC).max(1.0);
+            let preview = Rect::from_min_max(
+                Pos2::new(x0, y_center - half_h),
+                Pos2::new(x1, y_center + half_h),
+            );
+            painter.rect_filled(
+                preview,
+                block_rounding,
+                theme::pitch_class_color(d.current_midi),
+            );
             painter.rect_stroke(
-                block,
+                preview,
                 block_rounding,
                 Stroke::new(1.5_f32, theme::ACCENT),
                 StrokeKind::Inside,
             );
-            ui.ctx().request_repaint();
         }
 
-        if block.width() >= theme::MIN_LABEL_WIDTH && block.height() >= 9.0 {
-            let label = midi_to_label(ev.midi, snapshot.accidental_style);
-            let font_size = (block.height() * 0.68).clamp(9.0, 13.0);
-            let clipped = painter.with_clip_rect(block.intersect(canvas_rect));
-            clipped.text(
-                Pos2::new(block.left() + 4.0, block.center().y),
+        // Vertical playhead at the actual audio time (not the right edge).
+        if playhead_visible {
+            let px = time_to_x(playhead_sec, view_end_sec, span, canvas_rect);
+            if (canvas_rect.left()..=canvas_rect.right()).contains(&px) {
+                painter.line_segment(
+                    [
+                        Pos2::new(px, canvas_rect.top()),
+                        Pos2::new(px, canvas_rect.bottom()),
+                    ],
+                    Stroke::new(2.0_f32, theme::ACCENT),
+                );
+            }
+        }
+
+        // Directional edge badges for active notes outside the visible viewport.
+        let offscreen = compute_offscreen(
+            snapshot.active_notes,
+            snapshot.active_note,
+            lo,
+            hi,
+            playhead_sec,
+            view_start_sec,
+            view_end_sec,
+        );
+        #[cfg(test)]
+        let mut indicator_rects = OffscreenIndicatorRects::default();
+        if !offscreen.above.is_empty() {
+            let lead = midi_to_label(*offscreen.above.last().unwrap(), snapshot.accidental_style);
+            let text = if offscreen.above.len() > 1 {
+                format!("▲ {lead} +{}", offscreen.above.len() - 1)
+            } else {
+                format!("▲ {lead}")
+            };
+            let resp = paint_offscreen_pill(
+                ui,
+                &painter,
+                Pos2::new(canvas_rect.center().x, canvas_rect.top() + 6.0),
+                Align2::CENTER_TOP,
+                &text,
+                "notefy_offscreen_above",
+            );
+            #[cfg(test)]
+            {
+                indicator_rects.above = resp.rect;
+            }
+            if resp.clicked() {
+                let (cur_lo, cur_hi) = sanitize_range(state.view.0, state.view.1);
+                let span_v = cur_hi - cur_lo;
+                let top = *offscreen.above.last().unwrap() as f32 + theme::AUTO_FRAME_PAD;
+                let new_hi = top.max(cur_hi).min(theme::MIDI_MAX);
+                state.view = ((new_hi - span_v).max(theme::MIDI_MIN), new_hi);
+                state.manual_view = true;
+            }
+        }
+        if !offscreen.below.is_empty() {
+            let lead = midi_to_label(*offscreen.below.first().unwrap(), snapshot.accidental_style);
+            let text = if offscreen.below.len() > 1 {
+                format!("▼ {lead} +{}", offscreen.below.len() - 1)
+            } else {
+                format!("▼ {lead}")
+            };
+            let resp = paint_offscreen_pill(
+                ui,
+                &painter,
+                Pos2::new(canvas_rect.center().x, canvas_rect.bottom() - 6.0),
+                Align2::CENTER_BOTTOM,
+                &text,
+                "notefy_offscreen_below",
+            );
+            #[cfg(test)]
+            {
+                indicator_rects.below = resp.rect;
+            }
+            if resp.clicked() {
+                let (cur_lo, cur_hi) = sanitize_range(state.view.0, state.view.1);
+                let span_v = cur_hi - cur_lo;
+                let bottom = *offscreen.below.first().unwrap() as f32 - theme::AUTO_FRAME_PAD;
+                let new_lo = bottom.min(cur_lo).max(theme::MIDI_MIN);
+                state.view = (new_lo, (new_lo + span_v).min(theme::MIDI_MAX));
+                state.manual_view = true;
+            }
+        }
+        if playhead_is_moving && offscreen.left {
+            let resp = paint_offscreen_pill(
+                ui,
+                &painter,
+                Pos2::new(canvas_rect.left() + 6.0, canvas_rect.center().y),
                 Align2::LEFT_CENTER,
-                label,
-                FontId::monospace(font_size),
-                theme::BLOCK_LABEL_TEXT,
+                "◀ Live",
+                "notefy_offscreen_left",
+            );
+            #[cfg(test)]
+            {
+                indicator_rects.left = resp.rect;
+            }
+            if resp.clicked() {
+                state.follow_live = true;
+                apply_follow_playhead(state, playhead_sec, span);
+            }
+        }
+        if playhead_is_moving && offscreen.right {
+            let resp = paint_offscreen_pill(
+                ui,
+                &painter,
+                Pos2::new(canvas_rect.right() - 6.0, canvas_rect.center().y),
+                Align2::RIGHT_CENTER,
+                "Live ▶",
+                "notefy_offscreen_right",
+            );
+            #[cfg(test)]
+            {
+                indicator_rects.right = resp.rect;
+            }
+            if resp.clicked() {
+                state.follow_live = true;
+                apply_follow_playhead(state, playhead_sec, span);
+            }
+        }
+        #[cfg(test)]
+        {
+            state.last_offscreen_rects = indicator_rects;
+        }
+
+        // Drop-zone overlay while files are dragged over the window
+        let hovering_file =
+            snapshot.external_file_hovering || ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        paint_drop_overlay(&painter, canvas_rect, hovering_file);
+
+        // Hover tooltip inspection
+        if let Some(ev) = &hovered_note {
+            let text = note_hover_text(
+                &midi_to_label(ev.midi, snapshot.accidental_style),
+                ev.avg_cents,
+                ev.confidence,
+            );
+
+            egui::show_tooltip_at_pointer(
+                ui.ctx(),
+                ui.layer_id(),
+                Id::new("notefy_note_tooltip"),
+                |ui| {
+                    ui.label(text);
+                },
             );
         }
     }
 
-    if let Some(d) = active_drag {
-        let x0 = time_to_x(d.current_start, view_end_sec, span, canvas_rect)
-            .clamp(canvas_rect.left(), canvas_rect.right());
-        let mut x1 = time_to_x(d.current_end, view_end_sec, span, canvas_rect)
-            .clamp(canvas_rect.left(), canvas_rect.right());
-        if x1 - x0 < theme::MIN_BLOCK_WIDTH {
-            x1 = (x0 + theme::MIN_BLOCK_WIDTH).min(canvas_rect.right());
-        }
-        let y_center = midi_to_y(d.current_midi as f32, lo, hi, canvas_rect);
-        let half_h = (0.5 * row_h * theme::BLOCK_HEIGHT_FRAC).max(1.0);
-        let preview = Rect::from_min_max(
-            Pos2::new(x0, y_center - half_h),
-            Pos2::new(x1, y_center + half_h),
+    // Ruler gutter corner: reset-to-start and Play/Stop icon buttons. Last, because its
+    // out-of-flow scope rewinds the layout cursor to the scope rect (egui 0.31), which would
+    // leave a gap above the tab panel and misplace the scrollbar.
+    if ruler_h > 0.0 {
+        let corner_rect =
+            Rect::from_min_size(ruler_rect.min, egui::vec2(theme::GUTTER_WIDTH, ruler_h));
+        ui.painter_at(corner_rect)
+            .rect_filled(corner_rect, CornerRadius::ZERO, theme::PANEL_BG);
+        let inner = corner_rect.shrink(3.0);
+        let btn_h = (ruler_h - 6.0).max(12.0);
+        let btn_w = 24.0;
+        let gap = 2.0;
+        let reset_rect = Rect::from_min_size(inner.min, egui::vec2(btn_w, btn_h));
+        let play_rect = Rect::from_min_size(
+            Pos2::new(inner.left() + btn_w + gap, inner.top()),
+            egui::vec2(btn_w, btn_h),
         );
-        painter.rect_filled(
-            preview,
-            block_rounding,
-            theme::pitch_class_color(d.current_midi),
-        );
-        painter.rect_stroke(
-            preview,
-            block_rounding,
-            Stroke::new(1.5_f32, theme::ACCENT),
-            StrokeKind::Inside,
-        );
-    }
-
-    // Vertical playhead at the actual audio time (not the right edge).
-    if playhead_visible {
-        let px = time_to_x(playhead_sec, view_end_sec, span, canvas_rect);
-        if (canvas_rect.left()..=canvas_rect.right()).contains(&px) {
-            painter.line_segment(
-                [
-                    Pos2::new(px, canvas_rect.top()),
-                    Pos2::new(px, canvas_rect.bottom()),
-                ],
-                Stroke::new(2.0_f32, theme::ACCENT),
-            );
-        }
-    }
-
-    // Directional edge badges for active notes outside the visible viewport.
-    let offscreen = compute_offscreen(
-        snapshot.active_notes,
-        snapshot.active_note,
-        lo,
-        hi,
-        playhead_sec,
-        view_start_sec,
-        view_end_sec,
-    );
-    #[cfg(test)]
-    let mut indicator_rects = OffscreenIndicatorRects::default();
-    if !offscreen.above.is_empty() {
-        let lead = midi_to_label(*offscreen.above.last().unwrap(), snapshot.accidental_style);
-        let text = if offscreen.above.len() > 1 {
-            format!("▲ {lead} +{}", offscreen.above.len() - 1)
-        } else {
-            format!("▲ {lead}")
-        };
-        let resp = paint_offscreen_pill(
-            ui,
-            &painter,
-            Pos2::new(canvas_rect.center().x, canvas_rect.top() + 6.0),
-            Align2::CENTER_TOP,
-            &text,
-            "notefy_offscreen_above",
-        );
+        let (reset_resp, play_resp) = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                // Tighter padding keeps the hover highlight inside each icon slot.
+                ui.spacing_mut().button_padding = egui::vec2(2.0, 0.0);
+                ui.spacing_mut().interact_size = egui::vec2(btn_w, btn_h);
+                let reset = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(reset_rect), |ui| {
+                        ui.add_sized(
+                            [btn_w, btn_h],
+                            egui::Button::new(egui::RichText::new("|<").monospace().size(10.5)),
+                        )
+                    })
+                    .inner
+                    .on_hover_text("Reset seek bar to start (0:00)");
+                let reset = crate::with_hand_cursor(ui, reset);
+                let play = ui
+                    .add_enabled_ui(!snapshot.events.is_empty(), |ui| {
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
+                            ui.add_sized(
+                                [btn_w, btn_h],
+                                egui::Button::new(
+                                    egui::RichText::new(play_icon(snapshot.is_playing)).size(11.0),
+                                ),
+                            )
+                        })
+                        .inner
+                    })
+                    .inner
+                    .on_hover_text(if snapshot.is_playing {
+                        "Stop playback (Space)"
+                    } else {
+                        "Play notes (Space)"
+                    });
+                let play = crate::with_hand_cursor(ui, play);
+                (reset, play)
+            })
+            .inner;
         #[cfg(test)]
         {
-            indicator_rects.above = resp.rect;
+            state.last_reset_seek_rect = reset_resp.rect;
+            state.last_play_rect = play_resp.rect;
         }
-        if resp.clicked() {
-            let (cur_lo, cur_hi) = sanitize_range(state.view.0, state.view.1);
-            let span_v = cur_hi - cur_lo;
-            let top = *offscreen.above.last().unwrap() as f32 + theme::AUTO_FRAME_PAD;
-            let new_hi = top.max(cur_hi).min(theme::MIDI_MAX);
-            state.view = ((new_hi - span_v).max(theme::MIDI_MIN), new_hi);
-            state.manual_view = true;
-        }
-    }
-    if !offscreen.below.is_empty() {
-        let lead = midi_to_label(*offscreen.below.first().unwrap(), snapshot.accidental_style);
-        let text = if offscreen.below.len() > 1 {
-            format!("▼ {lead} +{}", offscreen.below.len() - 1)
-        } else {
-            format!("▼ {lead}")
-        };
-        let resp = paint_offscreen_pill(
-            ui,
-            &painter,
-            Pos2::new(canvas_rect.center().x, canvas_rect.bottom() - 6.0),
-            Align2::CENTER_BOTTOM,
-            &text,
-            "notefy_offscreen_below",
-        );
-        #[cfg(test)]
-        {
-            indicator_rects.below = resp.rect;
-        }
-        if resp.clicked() {
-            let (cur_lo, cur_hi) = sanitize_range(state.view.0, state.view.1);
-            let span_v = cur_hi - cur_lo;
-            let bottom = *offscreen.below.first().unwrap() as f32 - theme::AUTO_FRAME_PAD;
-            let new_lo = bottom.min(cur_lo).max(theme::MIDI_MIN);
-            state.view = (new_lo, (new_lo + span_v).min(theme::MIDI_MAX));
-            state.manual_view = true;
-        }
-    }
-    if playhead_is_moving && offscreen.left {
-        let resp = paint_offscreen_pill(
-            ui,
-            &painter,
-            Pos2::new(canvas_rect.left() + 6.0, canvas_rect.center().y),
-            Align2::LEFT_CENTER,
-            "◀ Live",
-            "notefy_offscreen_left",
-        );
-        #[cfg(test)]
-        {
-            indicator_rects.left = resp.rect;
-        }
-        if resp.clicked() {
+        if reset_resp.clicked() {
+            actions.seek_to_sec = Some(0.0);
+            state.view_start_sec = 0.0;
             state.follow_live = true;
-            apply_follow_playhead(state, playhead_sec, span);
+            state.dragging_ruler = false;
+        }
+        if play_resp.clicked() {
+            actions.toggle_playback = true;
         }
     }
-    if playhead_is_moving && offscreen.right {
-        let resp = paint_offscreen_pill(
-            ui,
-            &painter,
-            Pos2::new(canvas_rect.right() - 6.0, canvas_rect.center().y),
-            Align2::RIGHT_CENTER,
-            "Live ▶",
-            "notefy_offscreen_right",
-        );
-        #[cfg(test)]
-        {
-            indicator_rects.right = resp.rect;
-        }
-        if resp.clicked() {
-            state.follow_live = true;
-            apply_follow_playhead(state, playhead_sec, span);
-        }
+}
+
+/// Render the horizontal timeline scrollbar in its own allocated strip (callers place it under
+/// the Guitar Tab panel). Handles thumb dragging and track scrubbing.
+pub(crate) fn show_scrollbar(
+    ui: &mut egui::Ui,
+    snapshot: &VisualizerSnapshot<'_>,
+    state: &mut NotefyViewState,
+) {
+    let avail = ui.available_size();
+    if avail.x <= 0.0 || avail.y <= 0.0 {
+        return;
     }
-    #[cfg(test)]
-    {
-        state.last_offscreen_rects = indicator_rects;
-    }
-
-    // Drop-zone overlay while files are dragged over the window
-    let hovering_file =
-        snapshot.external_file_hovering || ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-    paint_drop_overlay(&painter, canvas_rect, hovering_file);
-
-    // Hover tooltip inspection
-    if let Some(ev) = &hovered_note {
-        let text = note_hover_text(
-            &midi_to_label(ev.midi, snapshot.accidental_style),
-            ev.avg_cents,
-            ev.confidence,
-        );
-
-        egui::show_tooltip_at_pointer(
-            ui.ctx(),
-            ui.layer_id(),
-            Id::new("notefy_note_tooltip"),
-            |ui| {
-                ui.label(text);
-            },
-        );
-    }
-
-    // --- bottom horizontal scrollbar ---
-    let scrollbar_outer_h = scrollbar_h;
+    let scrollbar_h = theme::SCROLLBAR_HEIGHT.min(avail.y.max(0.0));
     let (scrollbar_rect, scrollbar_resp) =
-        ui.allocate_exact_size(egui::vec2(avail.x, scrollbar_outer_h), Sense::drag());
+        ui.allocate_exact_size(egui::vec2(avail.x, scrollbar_h), Sense::drag());
     #[cfg(test)]
     {
         state.last_scrollbar_rect = scrollbar_rect;
     }
+
+    state.view_span_sec = clamp_span(state.view_span_sec);
+    let span = state.view_span_sec;
+    let view_start_sec = state.view_start_sec;
+    let render_now_safe = finite_or(snapshot.now_sec, 0.0);
+    let max_ev_end = max_event_end(snapshot.events, render_now_safe);
+    let total_duration_sec = total_duration_sec(render_now_safe, max_ev_end, span);
+
     // scrollbar track aligns with canvas (after gutter)
     let track = Rect::from_min_max(
         Pos2::new(
@@ -1096,40 +1299,6 @@ pub(crate) fn show(
                 state.follow_live = false;
                 state.auto_focus = false;
             }
-        }
-    }
-
-    // Ruler gutter corner: reset-to-start button. Last, because its out-of-flow scope rewinds
-    // the layout cursor to the scope rect (egui 0.31), which would leave a gap above the tab
-    // panel and misplace the scrollbar.
-    if ruler_h > 0.0 {
-        let reset_rect =
-            Rect::from_min_size(ruler_rect.min, egui::vec2(theme::GUTTER_WIDTH, ruler_h));
-        ui.painter_at(reset_rect)
-            .rect_filled(reset_rect, CornerRadius::ZERO, theme::PANEL_BG);
-        let reset_resp = ui
-            .scope_builder(
-                egui::UiBuilder::new().max_rect(reset_rect.shrink(3.0)),
-                |ui| {
-                    // Tighter padding keeps the hover highlight inside the gutter corner.
-                    ui.spacing_mut().button_padding = egui::vec2(4.0, 0.0);
-                    ui.add_sized(
-                        [theme::GUTTER_WIDTH - 6.0, (ruler_h - 6.0).max(12.0)],
-                        egui::Button::new(egui::RichText::new("|<").monospace().size(11.0)),
-                    )
-                    .on_hover_text("Reset seek bar to start (0:00)")
-                },
-            )
-            .inner;
-        #[cfg(test)]
-        {
-            state.last_reset_seek_rect = reset_resp.rect;
-        }
-        if reset_resp.clicked() {
-            actions.seek_to_sec = Some(0.0);
-            state.view_start_sec = 0.0;
-            state.follow_live = true;
-            state.dragging_ruler = false;
         }
     }
 }

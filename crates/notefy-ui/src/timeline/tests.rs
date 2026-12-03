@@ -1286,3 +1286,299 @@ fn piano_simple_click_still_auditions() {
     );
     assert_eq!(act.audition_note.map(|e| e.id), Some(1));
 }
+
+// ---- Ruler-corner Play/Stop icon & collapsed Piano Roll ----
+
+fn corner_snapshot(events: &[NoteEvent], is_playing: bool) -> crate::VisualizerSnapshot<'_> {
+    crate::VisualizerSnapshot {
+        current_pitch: None,
+        active_note: None,
+        active_notes: &[],
+        events,
+        now_sec: 20.0,
+        accidental_style: notefy_dsp::AccidentalStyle::Sharps,
+        record_armed: true,
+        loading: None,
+        is_playing,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
+    }
+}
+
+fn cursor_at(
+    ctx: &egui::Context,
+    ui_state: &mut crate::NotefyUi,
+    snapshot: &crate::VisualizerSnapshot<'_>,
+    screen: Rect,
+    pos: Pos2,
+) -> egui::CursorIcon {
+    let mut cursor = egui::CursorIcon::Default;
+    for events in [vec![egui::Event::PointerMoved(pos)], Vec::new()] {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let _ = ui_state.show(ui, snapshot);
+                });
+        });
+        cursor = out.platform_output.cursor_icon;
+    }
+    cursor
+}
+
+#[test]
+fn ruler_corner_renders_reset_and_play_icon_buttons_without_overlap() {
+    let ctx = egui::Context::default();
+    let mut ui = crate::NotefyUi::new();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let events = [mk_event(1, 60, 0.0, 2.0, false)];
+    let snapshot = |playing| corner_snapshot(&events, playing);
+
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot(false), screen, vec![], Some(0.0));
+    let ruler = ui.state.last_ruler_rect;
+    let reset = ui.state.last_reset_seek_rect;
+    let play = ui.state.last_play_rect;
+    assert!(ruler.width() > 0.0, "ruler canvas: {ruler:?}");
+
+    // 3 px pad + 24 px reset + 2 px gap + 24 px play + 3 px pad = 56 px gutter.
+    let gutter_left = ruler.left() - theme::GUTTER_WIDTH;
+    assert!((reset.left() - gutter_left - 3.0).abs() <= 0.5);
+    assert!((reset.width() - 24.0).abs() <= 0.5);
+    assert!(
+        (reset.height() - 16.0).abs() <= 0.5,
+        "reset={reset:?} play={play:?}"
+    );
+    assert!((play.left() - reset.right() - 2.0).abs() <= 0.5);
+    assert!((play.width() - 24.0).abs() <= 0.5);
+    assert!((gutter_left + 53.0 - play.right()).abs() <= 0.5);
+    assert!(!reset.intersects(play), "reset={reset:?} play={play:?}");
+
+    assert_eq!(play_icon(false), "▶");
+    assert_eq!(play_icon(true), "■");
+
+    let act = crate::tests::click_at(&ctx, &mut ui, &snapshot(false), screen, play.center());
+    assert!(act.toggle_playback, "play click must toggle playback");
+
+    // Stop glyph + pointing-hand cursor while playing.
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot(true), screen, vec![], Some(0.1));
+    let play = ui.state.last_play_rect;
+    assert_eq!(
+        cursor_at(&ctx, &mut ui, &snapshot(true), screen, play.center()),
+        egui::CursorIcon::PointingHand
+    );
+
+    // Disabled with an empty board: no action and no pointing-hand cursor.
+    let empty: [NoteEvent; 0] = [];
+    let empty_snapshot = corner_snapshot(&empty, false);
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &empty_snapshot, screen, vec![], Some(0.2));
+    let play = ui.state.last_play_rect;
+    let act = crate::tests::click_at(&ctx, &mut ui, &empty_snapshot, screen, play.center());
+    assert!(
+        !act.toggle_playback,
+        "disabled play button must not toggle playback"
+    );
+    assert_ne!(
+        cursor_at(&ctx, &mut ui, &empty_snapshot, screen, play.center()),
+        egui::CursorIcon::PointingHand
+    );
+}
+
+#[test]
+fn collapsed_piano_keeps_ruler_play_button_and_scrollbar_visible() {
+    let ctx = egui::Context::default();
+    let mut ui = crate::NotefyUi::new();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let events = [
+        mk_event(1, 60, 0.0, 10.0, false),
+        mk_event(2, 64, 10.0, 20.0, false),
+    ];
+    let snapshot = corner_snapshot(&events, false);
+
+    ui.set_show_piano(false);
+    ui.set_show_tab(true);
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.0));
+    ui.state.auto_focus = false;
+    ui.state.follow_live = false;
+    ui.state.view_start_sec = 0.0;
+    ui.state.view_span_sec = 10.0;
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.1));
+
+    assert_eq!(ui.state.last_canvas_rect, Rect::NOTHING);
+    assert_eq!(ui.state.last_offscreen_rects.above, Rect::NOTHING);
+    assert_eq!(ui.state.last_offscreen_rects.below, Rect::NOTHING);
+    assert_eq!(ui.state.last_offscreen_rects.left, Rect::NOTHING);
+    assert_eq!(ui.state.last_offscreen_rects.right, Rect::NOTHING);
+
+    let ruler = ui.state.last_ruler_rect;
+    let header = ui.state.last_piano_toggle_rect;
+    let play = ui.state.last_play_rect;
+    let scrollbar = ui.state.last_scrollbar_rect;
+    assert!((ruler.height() - theme::RULER_HEIGHT).abs() <= 0.5);
+    assert!(
+        header.width() > 0.0 && header.height() > 0.0,
+        "piano header={header:?}"
+    );
+    assert!(
+        ruler.bottom() <= header.top(),
+        "ruler must sit above the Piano Roll header: ruler={ruler:?} header={header:?}"
+    );
+    assert!(play.width() > 0.0 && play.height() > 0.0, "play={play:?}");
+    assert!(scrollbar.width() > 0.0, "scrollbar={scrollbar:?}");
+    assert!((scrollbar.height() - theme::SCROLLBAR_HEIGHT).abs() <= 0.5);
+
+    let act = crate::tests::click_at(&ctx, &mut ui, &snapshot, screen, ruler.center());
+    assert!(
+        act.seek_to_sec.is_some(),
+        "collapsed ruler must stay seekable"
+    );
+}
+
+#[test]
+fn collapsed_timeline_fits_exact_ruler_plus_scrollbar_height() {
+    let ctx = egui::Context::default();
+    let events = [mk_event(1, 60, 0.0, 10.0, false)];
+    let snapshot = corner_snapshot(&events, false);
+    let mut state = test_state();
+    state.show_piano = false;
+    let mut actions = crate::UiActions::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+    let raw = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                // Wave 1C allocates exactly ruler + Piano Roll header + scrollbar when collapsed.
+                let timeline_rect = Rect::from_min_size(
+                    ui.min_rect().min,
+                    egui::vec2(
+                        screen.width(),
+                        theme::RULER_HEIGHT + theme::PIANO_HEADER_HEIGHT + theme::SCROLLBAR_HEIGHT,
+                    ),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(timeline_rect), |ui| {
+                    super::show(ui, &snapshot, &mut state, 20.0, 1.0 / 60.0, &mut actions);
+                });
+            });
+    });
+
+    assert_eq!(state.last_canvas_rect, Rect::NOTHING);
+    assert!(
+        (state.last_ruler_rect.height() - theme::RULER_HEIGHT).abs() <= 0.5,
+        "ruler={:?}",
+        state.last_ruler_rect
+    );
+    assert!(
+        state.last_piano_toggle_rect.width() > 0.0 && state.last_piano_toggle_rect.height() > 0.0,
+        "piano header={:?}",
+        state.last_piano_toggle_rect
+    );
+    assert!(
+        state.last_ruler_rect.bottom() <= state.last_piano_toggle_rect.top(),
+        "ruler={:?} header={:?}",
+        state.last_ruler_rect,
+        state.last_piano_toggle_rect
+    );
+    assert!(
+        (state.last_scrollbar_rect.height() - theme::SCROLLBAR_HEIGHT).abs() <= 0.5,
+        "scrollbar={:?}",
+        state.last_scrollbar_rect
+    );
+}
+
+#[test]
+fn show_without_scrollbar_and_show_scrollbar_render_separately() {
+    let ctx = egui::Context::default();
+    let events = [mk_event(1, 60, 0.0, 10.0, false)];
+    let snapshot = corner_snapshot(&events, false);
+    let mut state = test_state();
+    let mut actions = crate::UiActions::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let mut body_rect = Rect::NOTHING;
+
+    let raw = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                // Wave 1C renders the body above the Guitar Tab and the scrollbar below it.
+                body_rect =
+                    Rect::from_min_size(ui.min_rect().min, egui::vec2(screen.width(), 200.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+                    super::show_without_scrollbar(
+                        ui,
+                        &snapshot,
+                        &mut state,
+                        20.0,
+                        1.0 / 60.0,
+                        &mut actions,
+                    );
+                });
+                let bar_rect = Rect::from_min_size(
+                    body_rect.left_bottom(),
+                    egui::vec2(screen.width(), theme::SCROLLBAR_HEIGHT),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+                    super::show_scrollbar(ui, &snapshot, &mut state);
+                });
+            });
+    });
+
+    assert!(
+        (state.last_ruler_rect.height() - theme::RULER_HEIGHT).abs() <= 0.5,
+        "ruler={:?}",
+        state.last_ruler_rect
+    );
+    assert!(
+        state.last_ruler_rect.bottom() <= state.last_piano_toggle_rect.top(),
+        "ruler={:?} header={:?}",
+        state.last_ruler_rect,
+        state.last_piano_toggle_rect
+    );
+    assert!(
+        state.last_canvas_rect.height() > 0.0,
+        "canvas={:?}",
+        state.last_canvas_rect
+    );
+    assert!(
+        (state.last_canvas_rect.bottom() - body_rect.bottom()).abs() <= 0.5,
+        "canvas={:?} body={body_rect:?}",
+        state.last_canvas_rect
+    );
+    assert!(
+        (state.last_scrollbar_rect.height() - theme::SCROLLBAR_HEIGHT).abs() <= 0.5,
+        "scrollbar={:?}",
+        state.last_scrollbar_rect
+    );
+    assert!(
+        (state.last_scrollbar_rect.top() - body_rect.bottom()).abs() <= 0.5,
+        "scrollbar must start below the body: scrollbar={:?} body={body_rect:?}",
+        state.last_scrollbar_rect
+    );
+}
+
+#[test]
+fn collapsed_piano_tiny_viewport_does_not_panic() {
+    let ctx = egui::Context::default();
+    let mut ui = crate::NotefyUi::new();
+    let empty: [NoteEvent; 0] = [];
+    let snapshot = corner_snapshot(&empty, false);
+    ui.set_show_piano(false);
+
+    for (w, h) in [(900.0, 90.0), (120.0, 80.0), (56.0, 60.0)] {
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
+        let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.0));
+        let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.1));
+    }
+}
