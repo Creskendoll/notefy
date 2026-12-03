@@ -614,7 +614,8 @@ fn load_analyzed_clip_clears_previous_notes() {
         Some("clip.wav")
     );
 
-    // Live playback must not append to the clip's board.
+    // Audio loads disarm `Record`, so live playback must not append to the clip's board.
+    pipe.set_record_armed(false, &shared);
     push_note(&mut prod, 57, 21, 20);
     pipe.pump_at(&shared, t0 + Duration::from_millis(16));
     let snap = pipe.snapshot();
@@ -622,6 +623,10 @@ fn load_analyzed_clip_clears_previous_notes() {
     assert_eq!(snap.events[0].midi, 69);
     assert!(snap.current_pitch.is_none());
     assert_eq!(snap.now_sec, 0.0);
+    assert!(
+        pipe.loaded_clip().is_some(),
+        "disarmed live audio keeps the clip"
+    );
 
     // Clear drops the clip and live notes appear again.
     pipe.apply_actions(
@@ -633,6 +638,56 @@ fn load_analyzed_clip_clears_previous_notes() {
     );
     assert!(pipe.loaded_clip().is_none());
     assert!(pipe.snapshot().events.is_empty());
+}
+
+#[test]
+fn rearmed_record_overwrites_loaded_clip_from_playhead() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.finish_clip_load(analyzed_a4_clip());
+    assert_eq!(pipe.snapshot().events.len(), 1);
+    assert!(pipe.pending_punch_in, "finish must arm punch-in");
+
+    // Audio loads disarm Record; the user re-arms it and seeks first.
+    pipe.set_record_armed(false, &shared);
+    pipe.set_record_armed(true, &shared);
+    pipe.seek_to(0.5, &shared);
+
+    push_note(&mut prod, 72, 1, 20);
+    pipe.pump_at(&shared, Instant::now());
+
+    assert!(
+        pipe.loaded_clip().is_none(),
+        "live recording must replace the clip"
+    );
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 2, "{:?}", snap.events);
+    let (a4, c5) = (snap.events[0], snap.events[1]);
+    assert_eq!(a4.midi, 69);
+    assert!((a4.end_sec - 0.5).abs() < 1e-9, "clip trimmed at seek");
+    assert_eq!(c5.midi, 72);
+    assert!(
+        (c5.start_sec - 0.5).abs() < 0.05,
+        "recording started at {}",
+        c5.start_sec
+    );
+}
+
+#[test]
+fn rearmed_record_without_seek_overwrites_from_current_playhead() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.finish_clip_load(analyzed_a4_clip());
+    assert_eq!(pipe.snapshot().now_sec, 0.0);
+
+    pipe.set_record_armed(false, &shared);
+    pipe.set_record_armed(true, &shared);
+    push_note(&mut prod, 72, 1, 20);
+    pipe.pump_at(&shared, Instant::now());
+
+    assert!(pipe.loaded_clip().is_none());
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 1, "{:?}", snap.events);
+    assert_eq!(snap.events[0].midi, 72);
+    assert!(snap.events[0].start_sec < 0.1);
 }
 
 #[test]

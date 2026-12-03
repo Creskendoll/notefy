@@ -232,9 +232,9 @@ impl UiPipeline {
             self.last_rx = now;
         }
 
-        // A loaded clip replaces the live board: keep the ring drained so playback
-        // cannot append to the clip's notes.
-        if self.loaded_clip.is_some() || self.loading.is_some() {
+        // Active loading/re-analysis replaces the live board: keep the rings drained.
+        // A merely loaded clip is not blocking: re-armed `Record` records over it.
+        if self.loading.is_some() {
             while self.consumer.pop().is_ok() {}
             if let Some(rx) = &mut self.audio_capture_rx {
                 while rx.pop().is_ok() {}
@@ -269,6 +269,10 @@ impl UiPipeline {
                 // Live sound while a sequence plays hands over from playback to recording.
                 if self.is_playing() {
                     self.stop_playback(shared);
+                }
+                // Re-armed `Record` records over the loaded clip from the playhead.
+                if self.loaded_clip.take().is_some() {
+                    self.live_audio.clear();
                 }
                 self.auto_recording = true;
                 self.record_anchor_raw_samples = None;
@@ -435,9 +439,11 @@ impl UiPipeline {
     }
 
     /// Finalize clip loading: install the completed events and `LoadedClip`, clear loading.
+    /// The next recording punches in at the playhead, overwriting clip notes.
     pub fn finish_clip_load(&mut self, analyzed: AnalyzedClip) {
         self.loading = None;
         self.load_analyzed_clip(analyzed);
+        self.pending_punch_in = true;
     }
 
     /// Abort/fail clip loading and clear the loading indicator.

@@ -22,7 +22,7 @@ The top menu bar in plugin (non-standalone) mode SHALL display a selectable togg
 - **THEN** no `"Record"` button is displayed in the top menu bar
 
 ### Requirement: Sound-triggered auto-recording while Record is active
-When `"Record"` is `true` and no offline clip is loading or loaded, the plugin SHALL capture audio regardless of DAW `host_playing`. Pre-note silence MUST NOT advance the playhead. Any voiced frame (`voice_count > 0`) SHALL start recording at the playhead and auto-stop after continuous silence `>= silence_stop_sec` (default `2.0 s`, range `0.5..=10.0 s`, clamped `0.1..=60.0 s`), rewinding the playhead to the last active note within `<= 10.7 ms` at 48,000 Hz.
+When `"Record"` is `true` and no offline clip is loading, the plugin SHALL capture audio regardless of DAW `host_playing`. Pre-note silence MUST NOT advance the playhead. Any voiced frame (`voice_count > 0`) SHALL start recording at the playhead and auto-stop after continuous silence `>= silence_stop_sec` (default `2.0 s`, range `0.5..=10.0 s`, clamped `0.1..=60.0 s`), rewinding the playhead to the last active note within `<= 10.7 ms` at 48,000 Hz.
 
 #### Scenario: Voiced input triggers recording while DAW transport is stopped
 - **WHEN** `"Record"` is `true`, DAW transport `host_playing` is `false`, and a 440 Hz note is played for 400 ms at 48,000 Hz followed by 3.2 s of silence with `Silence Auto-Stop` at 2.0 s
@@ -32,9 +32,24 @@ When `"Record"` is `true` and no offline clip is loading or loaded, the plugin S
 - **WHEN** `"Record"` is `true` and 2.0 s of unvoiced silence is processed at 48,000 Hz before any voiced note
 - **THEN** the playhead remains at `0.0 s` and no live audio samples are appended to the re-analysis buffer
 
-#### Scenario: Loaded clip suppresses live recording while Record is active
-- **WHEN** `"Record"` is `true` and an offline audio clip is currently loaded or loading
-- **THEN** incoming live frames and audio samples are drained and ignored without modifying the clip's notes or playhead
+#### Scenario: Active clip loading suppresses live recording
+- **WHEN** `"Record"` is `true` and an offline audio clip is still decoding/loading
+- **THEN** incoming live frames and audio samples are drained and ignored without modifying the clip or playhead
+
+### Requirement: Opening audio disarms Record and re-arming overwrites the clip
+Opening or dropping an audio file SHALL set `"Record"` (`sync_transport`) to `false` and disarm live capture immediately. Manually re-enabling `"Record"` afterward SHALL record incoming voiced audio starting at the current playhead (`playhead_sec`), overwriting loaded clip notes from that position. If no seek occurs after loading, overwriting starts at the clip's playhead (`0.0 s`).
+
+#### Scenario: Opening an audio file disarms Record
+- **WHEN** an audio file is opened or dropped while `"Record"` is `true`
+- **THEN** `"Record"` becomes `false`, live capture stops immediately, and the loaded clip's notes remain on the board
+
+#### Scenario: Re-armed Record overwrites from the seek bar
+- **WHEN** a loaded clip exists and the user re-enables `"Record"` and seeks to 0.5 s
+- **THEN** incoming voiced audio records from 0.5 s, clip notes at or after 0.5 s are overwritten, and earlier clip notes remain
+
+#### Scenario: Re-armed Record without seeking overwrites from the clip start
+- **WHEN** a loaded clip exists, no seek occurs, and the user re-enables `"Record"` and plays
+- **THEN** recording starts at the clip's playhead (`0.0 s`) and replaces the clip's notes
 
 ### Requirement: Silence Auto-Stop setting is always enabled in plugin mode
 In the Settings panel in plugin (non-standalone) mode, the `"Silence Auto-Stop"` label and slider (`0.5..=10.0 s`, step `0.1 s`, default `2.0 s`) SHALL remain enabled and interactive whether `"Record"` is `true` or `false`. In standalone mode, `"Silence Auto-Stop"` MUST remain hidden.
