@@ -111,7 +111,6 @@ impl TabCache {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn profile(&self) -> &InstrumentProfile {
         &self.profile
     }
@@ -243,11 +242,23 @@ fn badge_tooltip_text(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn show(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
     state: &mut NotefyViewState,
     actions: &mut UiActions,
+) {
+    let max_ev_end = timeline::max_event_end(snapshot.events, snapshot.now_sec);
+    show_with_max_ev_end(ui, snapshot, state, actions, max_ev_end);
+}
+
+pub(crate) fn show_with_max_ev_end(
+    ui: &mut egui::Ui,
+    snapshot: &VisualizerSnapshot<'_>,
+    state: &mut NotefyViewState,
+    actions: &mut UiActions,
+    max_ev_end: f64,
 ) {
     let panel = ui.available_rect_before_wrap();
     #[cfg(test)]
@@ -488,7 +499,7 @@ pub(crate) fn show(
         snapshot.events,
         canvas_rect,
         render_now_safe,
-        timeline::max_event_end(snapshot.events, render_now_safe),
+        max_ev_end,
         false,
     );
     let arrangement = &state.tab_cache.arrangement;

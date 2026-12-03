@@ -567,4 +567,57 @@ mod tests {
         assert!((cents_to_frac(f32::NEG_INFINITY) - 0.0).abs() < 1e-6);
         assert!((cents_to_frac(f32::INFINITY) - 1.0).abs() < 1e-6);
     }
+
+    fn frame_texts(snapshot: &VisualizerSnapshot<'_>) -> Vec<String> {
+        fn walk(shape: egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut ui_state = crate::NotefyUi::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = ui_state.show(ui, snapshot);
+                    });
+            },
+        );
+        let mut texts = Vec::new();
+        for clipped in out.shapes {
+            walk(clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn hud_survives_nan_frequency_and_cents() {
+        let notes = [note(60, "C", 4, f32::INFINITY)];
+        let mut snapshot = snapshot(&notes);
+        snapshot.current_pitch = Some(PitchEstimate {
+            frequency_hz: f32::NAN,
+            confidence: 0.8,
+            rms_db: -18.0,
+            is_voiced: true,
+            timestamp_samples: 0,
+        });
+
+        let texts = frame_texts(&snapshot);
+        assert!(!texts.is_empty(), "expected HUD text shapes");
+        for text in &texts {
+            assert!(
+                !text.contains("NaN") && !text.contains("inf"),
+                "HUD leaked a non-finite value: {text:?}"
+            );
+        }
+    }
 }

@@ -1472,6 +1472,7 @@ fn collapsed_timeline_fits_exact_ruler_plus_scrollbar_height() {
                         &mut state,
                         20.0,
                         1.0 / 60.0,
+                        max_event_end(snapshot.events, snapshot.now_sec),
                         &mut actions,
                     );
                 });
@@ -1480,7 +1481,12 @@ fn collapsed_timeline_fits_exact_ruler_plus_scrollbar_height() {
                     egui::vec2(screen.width(), theme::SCROLLBAR_HEIGHT),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(scrollbar_rect), |ui| {
-                    super::show_scrollbar(ui, &snapshot, &mut state);
+                    super::show_scrollbar(
+                        ui,
+                        &snapshot,
+                        &mut state,
+                        max_event_end(snapshot.events, snapshot.now_sec),
+                    );
                 });
             });
     });
@@ -1537,6 +1543,7 @@ fn show_without_scrollbar_and_show_scrollbar_render_separately() {
                         &mut state,
                         20.0,
                         1.0 / 60.0,
+                        max_event_end(snapshot.events, snapshot.now_sec),
                         &mut actions,
                     );
                 });
@@ -1545,7 +1552,12 @@ fn show_without_scrollbar_and_show_scrollbar_render_separately() {
                     egui::vec2(screen.width(), theme::SCROLLBAR_HEIGHT),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
-                    super::show_scrollbar(ui, &snapshot, &mut state);
+                    super::show_scrollbar(
+                        ui,
+                        &snapshot,
+                        &mut state,
+                        max_event_end(snapshot.events, snapshot.now_sec),
+                    );
                 });
             });
     });
@@ -1596,4 +1608,149 @@ fn collapsed_piano_tiny_viewport_does_not_panic() {
         let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.0));
         let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.1));
     }
+}
+
+// ---- Timeline edge cases: tiny height, long span, active-note delete guard ----
+
+fn render_shapes(
+    ctx: &egui::Context,
+    ui_state: &mut crate::NotefyUi,
+    snapshot: &crate::VisualizerSnapshot<'_>,
+    screen: Rect,
+) -> Vec<egui::Shape> {
+    fn flatten(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| flatten(s, out)),
+            other => out.push(other),
+        }
+    }
+    let raw = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let out = ctx.run(raw, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let _ = ui_state.show(ui, snapshot);
+            });
+    });
+    let mut shapes = Vec::new();
+    for clipped in out.shapes {
+        flatten(clipped.shape, &mut shapes);
+    }
+    shapes
+}
+
+#[test]
+fn tiny_height_with_show_piano_keeps_ruler_and_play_button() {
+    let ctx = egui::Context::default();
+    let events = [mk_event(1, 60, 0.0, 10.0, false)];
+    let snapshot = corner_snapshot(&events, false);
+    let mut state = test_state();
+    let mut actions = crate::UiActions::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+    let raw = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                // Exactly one ruler height plus 1 px: no room left for the piano canvas.
+                let timeline_rect = Rect::from_min_size(ui.min_rect().min, egui::vec2(900.0, 23.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(timeline_rect), |ui| {
+                    super::show_without_scrollbar(
+                        ui,
+                        &snapshot,
+                        &mut state,
+                        20.0,
+                        1.0 / 60.0,
+                        max_event_end(snapshot.events, snapshot.now_sec),
+                        &mut actions,
+                    );
+                });
+            });
+    });
+
+    assert!(
+        (state.last_ruler_rect.height() - theme::RULER_HEIGHT).abs() <= 0.5,
+        "ruler={:?}",
+        state.last_ruler_rect
+    );
+    assert!(
+        state.last_play_rect.width() > 0.0 && state.last_play_rect.height() > 0.0,
+        "play={:?}",
+        state.last_play_rect
+    );
+    assert_eq!(state.last_canvas_rect, Rect::NOTHING);
+}
+
+#[test]
+fn long_span_1000s_renders_grid_lines_past_512s() {
+    let ctx = egui::Context::default();
+    let mut ui = crate::NotefyUi::new();
+    let events = [mk_event(1, 60, 0.0, 10.0, false)];
+    let snapshot = corner_snapshot(&events, false);
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.0));
+    ui.state.auto_focus = false;
+    ui.state.follow_live = false;
+    ui.state.view_start_sec = 0.0;
+    ui.state.view_span_sec = 1000.0;
+    let shapes = render_shapes(&ctx, &mut ui, &snapshot, screen);
+
+    let canvas = ui.state.last_canvas_rect;
+    assert!(canvas.width() > 0.0, "canvas={canvas:?}");
+    let past_512 = time_to_x(512.0, 1000.0, 1000.0, canvas);
+    let grid_past_512 = shapes.iter().any(|shape| match shape {
+        egui::Shape::LineSegment { points, .. } => {
+            let [a, b] = points;
+            (a.x - b.x).abs() < 0.5
+                && a.x > past_512
+                && a.y <= canvas.top() + 1.0
+                && b.y >= canvas.bottom() - 1.0
+        }
+        _ => false,
+    });
+    assert!(
+        grid_past_512,
+        "expected a vertical grid line past 512 s on a 1000 s span"
+    );
+}
+
+#[test]
+fn right_click_active_note_does_not_delete() {
+    let events = [mk_event(1, 60, 2.0, 4.0, true)];
+    let (ctx, mut ui, screen, snapshot) = piano_setup(&events);
+    let pos = piano_pos(ui.state.last_canvas_rect, 3.0, 60);
+    let secondary = |pressed| egui::Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    let pressed_act = crate::tests::run_frame_at(
+        &ctx,
+        &mut ui,
+        &snapshot,
+        screen,
+        vec![egui::Event::PointerMoved(pos), secondary(true)],
+        Some(1.0),
+    );
+    let released_act = crate::tests::run_frame_at(
+        &ctx,
+        &mut ui,
+        &snapshot,
+        screen,
+        vec![secondary(false)],
+        Some(1.1),
+    );
+
+    assert_eq!(pressed_act.delete_note_id, None);
+    assert_eq!(released_act.delete_note_id, None);
 }
