@@ -1020,7 +1020,8 @@ mod tests {
                 name: "recording.wav".to_owned(),
                 sample_rate: 48_000.0,
                 samples,
-            },
+            }
+            .into(),
             events: vec![notefy_dsp::NoteEvent {
                 id: 1,
                 midi: 69,

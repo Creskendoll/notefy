@@ -20,13 +20,19 @@ pub const AUDIO_CAPTURE_RING_CAPACITY: usize = 65_536;
 pub const MAX_LIVE_AUDIO_SEC: f64 = 600.0;
 const STALL_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Sample count for `sec` at `sample_rate`, sanitized for non-finite or negative input.
+fn clip_samples_at(sec: f64, sample_rate: f32) -> usize {
+    if !sec.is_finite() {
+        return 0;
+    }
+    (sec * f64::from(sample_rate)).round().max(0.0) as usize
+}
+
 /// Atomics shared between the audio thread and editor thread (no locks).
 pub struct AudioShared {
     pub sample_rate_bits: AtomicU32,
     pub reset_epoch: AtomicU32,
     pub dropped_frames: AtomicU32,
-    /// Host transport state, written every `process()` call.
-    pub host_playing: AtomicBool,
     /// Bumped by the UI thread when the audition ring must be drained.
     pub audition_flush_epoch: AtomicU32,
     /// Audio-thread acknowledgment after draining the requested flush epoch.
@@ -40,7 +46,6 @@ impl AudioShared {
             sample_rate_bits: AtomicU32::new(initial_sample_rate.to_bits()),
             reset_epoch: AtomicU32::new(0),
             dropped_frames: AtomicU32::new(0),
-            host_playing: AtomicBool::new(true),
             audition_flush_epoch: AtomicU32::new(0),
             audition_flush_ack_epoch: AtomicU32::new(0),
             is_standalone: AtomicBool::new(false),
@@ -88,14 +93,6 @@ impl AudioShared {
 
     pub fn dropped_frames(&self) -> u32 {
         self.dropped_frames.load(Ordering::Relaxed)
-    }
-
-    pub fn host_playing(&self) -> bool {
-        self.host_playing.load(Ordering::Acquire)
-    }
-
-    pub fn set_host_playing(&self, playing: bool) {
-        self.host_playing.store(playing, Ordering::Release);
     }
 
     pub fn is_standalone(&self) -> bool {
@@ -281,6 +278,10 @@ impl UiPipeline {
             }
             if std::mem::take(&mut self.pending_punch_in) {
                 self.history.truncate_from(self.playhead_sec);
+                self.live_audio.truncate(clip_samples_at(
+                    self.playhead_sec,
+                    self.live_audio_sample_rate,
+                ));
             }
             if self.record_anchor_raw_samples.is_none() {
                 self.record_anchor_raw_samples = Some(frame.timestamp_samples);
@@ -308,6 +309,10 @@ impl UiPipeline {
                         self.active_notes.clear();
                         self.current_pitch = None;
                         self.playhead_sec = self.last_active_playhead_sec;
+                        self.live_audio.truncate(clip_samples_at(
+                            self.last_active_playhead_sec,
+                            self.live_audio_sample_rate,
+                        ));
                         self.record_anchor_raw_samples = None;
                         self.auto_recording = false;
                         self.silence_since_sec = None;
@@ -426,11 +431,11 @@ impl UiPipeline {
         }
         self.history.reset();
         for ev in events {
-            let is_active = ev.is_active;
-            let end_sec = ev.end_sec;
+            let closed = (!ev.is_active).then_some((ev.id, ev.end_sec));
             self.history.begin_event(ev);
-            if !is_active {
-                self.history.close_active(end_sec);
+            // Close only the event itself; a sibling active polyphonic voice must stay open.
+            if let Some((id, end_sec)) = closed {
+                self.history.close_event(id, end_sec);
             }
         }
         if analyzed_sec.is_finite() {
@@ -471,7 +476,7 @@ impl UiPipeline {
             self.history.begin_event(ev);
             self.history.close_active(end_sec);
         }
-        self.loaded_clip = Some(Arc::new(analyzed.clip));
+        self.loaded_clip = Some(analyzed.clip);
     }
 
     /// Replace the board with MIDI-imported notes (UI thread only).
@@ -718,6 +723,8 @@ impl UiPipeline {
             self.has_manual_edits |= removed;
             // The tracker would otherwise keep updating the deleted event.
             if was_active {
+                // Close sibling voices cleanly before resetting the tracker.
+                self.tracker.finish(&mut self.history);
                 self.tracker.reset();
                 self.active_notes.clear();
             }

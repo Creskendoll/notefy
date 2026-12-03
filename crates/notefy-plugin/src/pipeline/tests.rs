@@ -406,14 +406,6 @@ fn pipeline_retains_notes_past_60_seconds() {
 }
 
 #[test]
-fn host_playing_defaults_true_and_roundtrips() {
-    let shared = AudioShared::new(SR);
-    assert!(shared.host_playing());
-    shared.set_host_playing(false);
-    assert!(!shared.host_playing());
-}
-
-#[test]
 fn standalone_defaults_false_and_roundtrips() {
     let shared = AudioShared::new(SR);
     assert!(!shared.is_standalone());
@@ -576,11 +568,11 @@ fn delete_note_removes_target_from_events() {
 
 fn analyzed_a4_clip() -> AnalyzedClip {
     AnalyzedClip {
-        clip: LoadedClip {
+        clip: Arc::new(LoadedClip {
             name: "clip.wav".to_owned(),
             sample_rate: SR,
             samples: vec![0.0; 8],
-        },
+        }),
         events: vec![NoteEvent {
             id: 1,
             midi: 69,
@@ -959,6 +951,96 @@ fn pipeline_live_audio_respects_cap_and_resets() {
 }
 
 #[test]
+fn auto_stop_trims_live_audio_to_last_active_playhead() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.live_audio = vec![0.25; 120_000]; // 2.5 s of trailing silence at 48 kHz
+
+    let note = frame_count(0.5);
+    let mut frames = frames_of(Some(69), 0, note);
+    frames.extend(frames_of(None, note, frame_count(3.2)));
+    pump_frames(&mut pipe, &mut prod, &shared, frames);
+
+    assert!(!pipe.auto_recording, "silence must auto-stop the take");
+    let expected = (pipe.last_active_playhead_sec * f64::from(SR)).round() as usize;
+    assert_eq!(pipe.live_audio.len(), expected);
+    assert!(
+        pipe.live_audio.len() < 120_000,
+        "trailing silence must be gone"
+    );
+}
+
+#[test]
+fn punch_in_truncates_live_audio_at_seek_position() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.live_audio = vec![0.5; 96_000]; // 2.0 s of previous audio
+
+    pipe.seek_to(0.5, &shared);
+    push_note(&mut prod, 72, 1, 20);
+    pipe.pump_at(&shared, Instant::now());
+
+    assert_eq!(pipe.live_audio.len(), 24_000);
+}
+
+#[test]
+fn apply_clip_progress_preserves_sibling_active_voice() {
+    let (_prod, _shared, mut pipe) = make_pipeline();
+    pipe.begin_clip_load("poly.wav".to_owned());
+
+    let ev = |id, midi, start_sec, end_sec, is_active| NoteEvent {
+        id,
+        midi,
+        start_sec,
+        end_sec,
+        avg_cents: 0.0,
+        confidence: 0.9,
+        is_active,
+    };
+    pipe.apply_clip_progress(
+        0.5,
+        vec![ev(1, 60, 0.0, 0.5, true), ev(2, 64, 1.0, 1.5, false)],
+        1.5,
+    );
+
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 2);
+    assert!(snap.events[0].is_active, "active sibling must stay open");
+    assert!(!snap.events[1].is_active, "closed note stays closed");
+}
+
+#[test]
+fn delete_active_poly_note_closes_sibling_voices() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    pipe.set_config(TrackerConfig {
+        max_voices: 4,
+        ..TrackerConfig::default()
+    });
+
+    for i in 1..=20 {
+        prod.push(chord(&[60, 64], i)).unwrap();
+    }
+    pipe.pump_at(&shared, Instant::now());
+
+    let (first, sibling) = {
+        let snap = pipe.snapshot();
+        assert_eq!(snap.events.len(), 2, "{:?}", snap.events);
+        (snap.events[0].id, snap.events[1].id)
+    };
+    pipe.apply_actions(
+        UiActions {
+            delete_note_id: Some(first),
+            ..Default::default()
+        },
+        &shared,
+    );
+
+    let snap = pipe.snapshot();
+    assert_eq!(snap.events.len(), 1);
+    assert_eq!(snap.events[0].id, sibling);
+    assert!(!snap.events[0].is_active, "sibling voice must close");
+    assert!(snap.events[0].end_sec.is_finite());
+}
+
+#[test]
 fn record_armed_allows_playback_toggle() {
     let (_prod, shared, mut pipe) = make_pipeline();
     let (audition_tx, mut audition_rx) =
@@ -1161,7 +1243,7 @@ fn pipeline_reanalysis_source_prefers_loaded_clip_then_live_audio() {
         samples: vec![0.25; 32],
     };
     pipe.load_analyzed_clip(AnalyzedClip {
-        clip,
+        clip: std::sync::Arc::new(clip),
         events: Vec::new(),
         duration_sec: 32.0 / f64::from(SR),
     });
