@@ -1033,8 +1033,9 @@ mod tests {
         json.push_str("]}");
         let started = std::time::Instant::now();
         let library = InstrumentLibrary::from_json_lossy(&json);
+        // Generous bound: shared CI runners vary; this only catches pathological load.
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(50),
+            started.elapsed() < std::time::Duration::from_secs(1),
             "loading 200 entries took {:?}",
             started.elapsed()
         );

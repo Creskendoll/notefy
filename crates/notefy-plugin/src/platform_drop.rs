@@ -338,6 +338,9 @@ pub mod mac_drop {
         perform: HashMap<usize, Option<Imp>>,
     }
 
+    // Method IMPs are immutable code addresses; the map is only reached under its mutex.
+    unsafe impl Send for Originals {}
+
     fn states() -> &'static Mutex<HashMap<usize, Arc<DropState>>> {
         static STATES: OnceLock<Mutex<HashMap<usize, Arc<DropState>>>> = OnceLock::new();
         STATES.get_or_init(Mutex::default)
