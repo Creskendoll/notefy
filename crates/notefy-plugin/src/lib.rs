@@ -14,6 +14,7 @@ pub mod editor;
 pub mod instruments;
 pub mod params;
 pub mod pipeline;
+pub mod platform_drop;
 pub mod settings;
 
 use audition::AUDITION_RING_CAPACITY;
@@ -156,6 +157,7 @@ impl NotefyPlugin {
         if epoch != self.last_audition_flush_epoch {
             self.last_audition_flush_epoch = epoch;
             while self.audition_rx.pop().is_ok() {}
+            self.shared.acknowledge_audition_flush(epoch);
         }
         let n = channels.first().map_or(0, |channel| channel.len());
         for i in 0..n {
@@ -221,11 +223,13 @@ impl Plugin for NotefyPlugin {
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         let consumer = self.consumer.take()?;
         let audition_tx = self.take_audition_tx()?;
+        let audio_capture_rx = self.take_audio_capture_rx()?;
         editor::create(
             self.params.clone(),
             self.shared.clone(),
             consumer,
             audition_tx,
+            audio_capture_rx,
         )
     }
 
@@ -741,12 +745,18 @@ mod tests {
                     duration_sec: 1.0,
                 });
             }
-            pipe.trigger_audition(event);
-            pipe.pump_audition();
+            pipe.trigger_audition(event, &plugin.shared);
+            assert!(pipe.pump_audition(&plugin.shared));
 
             let mut l = vec![0.0f32; BLOCK];
             let mut r = vec![0.0f32; BLOCK];
-            // Editor closed and transport paused: audition audio must still mix in.
+            // Audio thread acknowledges stale-ring drain before new samples are queued.
+            plugin.process_channels(&mut [&mut l, &mut r], false, false);
+            assert_eq!(l, vec![0.0; BLOCK]);
+            pipe.pump_audition(&plugin.shared);
+            l.fill(0.0);
+            r.fill(0.0);
+            // Editor closed and transport paused: audition audio still mixes in.
             plugin.process_channels(&mut [&mut l, &mut r], false, false);
             (l, r)
         }

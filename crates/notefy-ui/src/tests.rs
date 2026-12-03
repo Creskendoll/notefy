@@ -158,7 +158,7 @@ fn hover_cursor(
     cursor
 }
 
-fn base_snapshot(now_sec: f64) -> VisualizerSnapshot<'static> {
+fn base_snapshot<'a>(now_sec: f64) -> VisualizerSnapshot<'a> {
     VisualizerSnapshot {
         current_pitch: Some(PitchEstimate {
             frequency_hz: 440.76,
@@ -2513,4 +2513,185 @@ fn tab_cache_skips_recompute_when_unchanged_or_live_note_sustains() {
     let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
     let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
     assert_eq!(ui.state.tab_cache.recompute_count(), 1);
+}
+
+fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+#[test]
+fn shortcuts_ctrl_s_and_ctrl_o_and_space_work_and_respect_focus() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = NotefyUi::new();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let event = NoteEvent {
+        id: 1,
+        midi: 69,
+        start_sec: 0.0,
+        end_sec: 1.0,
+        avg_cents: 0.0,
+        confidence: 1.0,
+        is_active: false,
+    };
+    let mut snapshot = base_snapshot(0.0);
+    snapshot.events = std::slice::from_ref(&event);
+    snapshot.follow_host = false;
+
+    let space = run_frame(
+        &ctx,
+        &mut ui,
+        &snapshot,
+        rect,
+        vec![key_event(egui::Key::Space, egui::Modifiers::NONE)],
+    );
+    assert!(space.toggle_playback);
+
+    let mut ctrl = egui::Modifiers::NONE;
+    ctrl.ctrl = true;
+    ctrl.command = true;
+    let save = run_frame_at_mods(
+        &ctx,
+        &mut ui,
+        &snapshot,
+        rect,
+        vec![key_event(egui::Key::S, ctrl)],
+        None,
+        ctrl,
+    );
+    assert!(save.export_midi);
+    let open = run_frame_at_mods(
+        &ctx,
+        &mut ui,
+        &snapshot,
+        rect,
+        vec![key_event(egui::Key::O, ctrl)],
+        None,
+        ctrl,
+    );
+    assert!(open.open_audio);
+
+    // A focused text field owns Space; global playback must not steal it.
+    let mut text = String::new();
+    let mut notefy = NotefyUi::new();
+    let mut actions = UiActions::default();
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(20.0, 20.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(20.0, 20.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(20.0, 20.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut text));
+            });
+        },
+    );
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(20.0, 20.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(20.0, 20.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(20.0, 20.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_event(egui::Key::Space, egui::Modifiers::NONE),
+            ],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut text));
+                    actions = notefy.show(ui, &snapshot);
+                });
+        },
+    );
+    assert!(!actions.toggle_playback);
+}
+
+#[test]
+fn play_button_disabled_when_following_host_or_empty() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = NotefyUi::new();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let event = NoteEvent {
+        id: 1,
+        midi: 69,
+        start_sec: 0.0,
+        end_sec: 1.0,
+        avg_cents: 0.0,
+        confidence: 1.0,
+        is_active: false,
+    };
+    let mut snapshot = base_snapshot(0.0);
+    snapshot.events = std::slice::from_ref(&event);
+    snapshot.follow_host = true;
+    let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
+    let button = ui.last_menu_rects.playback;
+    assert!(!click_at(&ctx, &mut ui, &snapshot, rect, button.center()).toggle_playback);
+
+    snapshot.events = &[];
+    snapshot.follow_host = false;
+    let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
+    let button = ui.last_menu_rects.playback;
+    assert!(!click_at(&ctx, &mut ui, &snapshot, rect, button.center()).toggle_playback);
+
+    snapshot.events = std::slice::from_ref(&event);
+    ui.set_standalone(true);
+    let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
+    let button = ui.last_menu_rects.playback;
+    assert!(click_at(&ctx, &mut ui, &snapshot, rect, button.center()).toggle_playback);
+}
+
+#[test]
+fn reanalysis_banner_emits_confirm_and_dismiss() {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let mut snapshot = base_snapshot(0.0);
+    snapshot.reanalysis_pending_confirm = true;
+
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = NotefyUi::new();
+    let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
+    let confirm = ui.last_reanalysis_buttons.0;
+    assert!(click_at(&ctx, &mut ui, &snapshot, rect, confirm.center()).confirm_reanalysis);
+
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = NotefyUi::new();
+    let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
+    let dismiss = ui.last_reanalysis_buttons.1;
+    assert!(click_at(&ctx, &mut ui, &snapshot, rect, dismiss.center()).dismiss_reanalysis);
 }

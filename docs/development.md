@@ -7,14 +7,14 @@ Internal architecture, developer tools, platform build notes, and release workfl
 ```
 crates/
 ├── notefy-dsp     # Pure Rust (std + realfft only) — MPM + multi-F0 pitch detectors, note tracker (1–8 voices), permanent history, MIDI export, WAV CLIs
-├── notefy-ui      # egui 0.31 + notefy-dsp (no nih_plug) — dark theme, HUD, File menu, seek bar, interactive piano roll, guitar tab, preview
-└── notefy-plugin  # nih_plug + nih_plug_egui (pinned git rev) — VST3/CLAP/standalone wrapper, clip import, audition synth, params & transport sync
+├── notefy-ui      # egui 0.31 + notefy-dsp (no nih_plug) — dark theme, shortcuts, playback toolbar, editable piano roll and guitar tab
+└── notefy-plugin  # nih_plug + nih_plug_egui (pinned git rev) — VST3/CLAP/standalone wrapper, clip import/re-analysis, audition synth, params & transport sync
 xtask/             # nih_plug_xtask bundler
 ```
 
 ### Threading Model
 
-The real-time audio thread runs `PitchDetector` and the audition mixer with zero heap allocations, locks, or I/O. Pitch detection is skipped while the editor is closed and sends `PitchFrame` frames (up to 8 voices) over a lock-free `rtrb` ring buffer (capacity 256) plus atomics (`sample_rate`, `reset_epoch`) to the UI thread, which owns `NoteTracker` and `NoteHistory`.
+The real-time audio thread runs `PitchDetector`, live-audio capture, and the audition mixer with zero heap allocations, locks, or I/O. Pitch detection is skipped while the editor is closed and sends `PitchFrame` frames (up to 8 voices) over a lock-free `rtrb` ring buffer (capacity 256); captured mono samples use a second bounded ring. The UI thread owns `NoteTracker`, `NoteHistory`, playback, and debounced clip re-analysis.
 
 ### Crate Isolation
 
@@ -62,11 +62,11 @@ Run the standalone `eframe 0.31` UI preview with a scripted 16-second looping me
 ```sh
 cargo run -p notefy-ui --example preview
 
-# Show the Guitar Tab panel and save a screenshot
-cargo run -p notefy-ui --example preview -- --tab --screenshot docs/preview.png
+# Show standalone controls and Guitar Tab, then save a screenshot
+cargo run -p notefy-ui --example preview -- --tab --standalone --screenshot docs/preview.png
 
-# Show Guitar Tab with the polyphonic chord demo
-cargo run -p notefy-ui --example preview -- --tab --poly
+# Save the polyphonic Guitar Tab demo used in README
+cargo run -p notefy-ui --example preview -- --tab --poly --standalone --screenshot docs/preview-poly.png
 
 # Show Guitar Tab in standalone mode (hides DAW-specific controls such as Follow Host)
 cargo run -p notefy-ui --example preview -- --tab --standalone --screenshot docs/preview-standalone.png
@@ -75,7 +75,7 @@ cargo run -p notefy-ui --example preview -- --tab --standalone --screenshot docs
 cargo run -p notefy-ui --example preview -- --poly
 ```
 
-Preview shortcuts: `Space` silence, `L` sustained note, `E` edge-case snapshot, `C` confidence meter, `P` polyphonic demo, and `T` Guitar Tab. Pass `--screenshot <path>` to save a PNG and exit.
+Preview shortcuts: `Space` silence, `L` sustained note, `E` edge-case snapshot, `C` confidence meter, `P` polyphonic demo, and `T` Guitar Tab. The Notefy UI uses `Space` for playback in standalone mode; global shortcuts are ignored while a text field wants keyboard input. Pass `--screenshot <path>` to save a PNG and exit.
 
 ## Standalone CLI
 
