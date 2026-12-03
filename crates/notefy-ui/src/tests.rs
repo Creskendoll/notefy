@@ -2842,6 +2842,11 @@ fn piano_roll_header_toggles_and_expanded_tab_fills_freed_height() {
         header.height() <= theme::PIANO_HEADER_HEIGHT,
         "header must fit the 24 px bar: {header:?}"
     );
+    assert!(
+        ui.state.last_ruler_rect.bottom() <= header.top(),
+        "time ruler must sit above the Piano Roll header: {:?} {header:?}",
+        ui.state.last_ruler_rect
+    );
     assert_eq!(
         hover_cursor(&ctx, &mut ui, &snap, rect, header.center()),
         egui::CursorIcon::PointingHand,
@@ -2865,6 +2870,16 @@ fn piano_roll_header_toggles_and_expanded_tab_fills_freed_height() {
     let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
     let post_hud = rect.height() - ui.state.last_ruler_rect.top();
     let tab_rect = ui.state.last_tab_rect;
+    assert!(
+        ui.state.last_ruler_rect.bottom() <= ui.state.last_piano_toggle_rect.top(),
+        "ruler stays above the collapsed Piano Roll header"
+    );
+    assert!(
+        (ui.state.last_piano_toggle_rect.bottom() - ui.state.last_ruler_rect.bottom()).abs()
+            <= theme::PIANO_HEADER_HEIGHT + 1.0,
+        "collapsed header keeps its 24 px row: {:?}",
+        ui.state.last_piano_toggle_rect
+    );
     assert!(
         tab_rect.height() > post_hud * theme::TAB_MAX_HEIGHT_FRAC,
         "collapsed Piano Roll must let Tab exceed 60% of post-HUD {post_hud}: {tab_rect:?}"
@@ -2899,8 +2914,8 @@ fn piano_roll_header_toggles_and_expanded_tab_fills_freed_height() {
         "collapsed Tab is only its header: {tab_panel:?}"
     );
     assert!(
-        piano_header.bottom() <= ruler.top() && ruler.bottom() <= tab_panel.top(),
-        "headers and ruler must not overlap: {piano_header:?} {ruler:?} {tab_panel:?}"
+        ruler.bottom() <= piano_header.top() && piano_header.bottom() <= tab_panel.top(),
+        "ruler, Piano Roll header and Tab must not overlap: {ruler:?} {piano_header:?} {tab_panel:?}"
     );
     assert!(
         ui.state.last_scrollbar_rect.width() > 0.0,

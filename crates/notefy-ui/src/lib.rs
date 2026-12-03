@@ -366,8 +366,6 @@ impl NotefyUi {
                     .rect_filled(sep_rect, egui::CornerRadius::ZERO, theme::GRID);
             }
 
-            draw_piano_header(ui, &mut self.state, &mut actions);
-
             let render_now = snapshot.now_sec;
             let avail = ui.available_size();
             // The Guitar Tab header bar is always visible; expanding adds the staff body.
@@ -381,9 +379,11 @@ impl NotefyUi {
                 .min(avail.y.max(0.0));
                 ((avail.y - tab_h).max(0.0), tab_h)
             } else {
-                // Collapsed Piano Roll: only the ruler and scrollbar stay above the Tab panel.
+                // Collapsed Piano Roll: only the ruler, its header and the scrollbar stay above
+                // the Tab panel (the header is drawn inside the timeline).
                 let timeline_h =
-                    (theme::RULER_HEIGHT + theme::SCROLLBAR_HEIGHT).min(avail.y.max(0.0));
+                    (theme::RULER_HEIGHT + theme::PIANO_HEADER_HEIGHT + theme::SCROLLBAR_HEIGHT)
+                        .min(avail.y.max(0.0));
                 let tab_h = if self.state.show_tab {
                     (avail.y - timeline_h).max(0.0)
                 } else {
@@ -578,50 +578,6 @@ fn draw_reanalysis_banner(ui: &mut egui::Ui, actions: &mut UiActions) -> (egui::
         egui::Stroke::new(1.0_f32, theme::TUNE_AMBER),
     );
     banner.inner
-}
-
-/// Collapsible `"Piano Roll"` header above the ruler; emits the one-frame `toggle_piano` pulse.
-fn draw_piano_header(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mut UiActions) {
-    let width = ui.available_width();
-    if width <= 0.0 || ui.available_height() <= 0.0 {
-        return;
-    }
-    let (header_rect, _) = ui.allocate_exact_size(
-        egui::vec2(width, theme::PIANO_HEADER_HEIGHT),
-        egui::Sense::hover(),
-    );
-    let painter = ui.painter_at(header_rect);
-    painter.rect_filled(header_rect, egui::CornerRadius::ZERO, theme::PANEL_BG);
-    painter.line_segment(
-        [
-            egui::Pos2::new(header_rect.left(), header_rect.bottom() - 0.5),
-            egui::Pos2::new(header_rect.right(), header_rect.bottom() - 0.5),
-        ],
-        egui::Stroke::new(1.0_f32, theme::GRID),
-    );
-
-    let row = header_rect.shrink2(egui::vec2(8.0, 1.0));
-    let heading_width = 112.0_f32.min(row.width());
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
-            row.min,
-            egui::vec2(heading_width, row.height()),
-        )),
-        |ui| {
-            let header = egui::CollapsingHeader::new("Piano Roll")
-                .id_salt("notefy_piano_roll")
-                .open(Some(state.show_piano))
-                .show(ui, |_| {});
-            #[cfg(test)]
-            {
-                state.last_piano_toggle_rect = header.header_response.rect;
-            }
-            let header = with_hand_cursor(ui, header.header_response);
-            if header.clicked() {
-                actions.toggle_piano = true;
-            }
-        },
-    );
 }
 
 /// Slim top menu bar with the `File` submenu (`Open Audio...`, `Export MIDI...`), the
