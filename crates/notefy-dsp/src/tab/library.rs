@@ -194,6 +194,33 @@ impl InstrumentLibrary {
         }
     }
 
+    /// Insert an externally persisted custom entry, keeping its id.
+    /// Returns false when the entry is invalid, built-in, or collides with an existing one.
+    pub fn insert_custom(&mut self, entry: InstrumentEntry) -> bool {
+        if entry.is_builtin
+            || is_builtin_id(&entry.id)
+            || self.find(&entry.id).is_some()
+            || validate_instrument(
+                &entry.profile.name,
+                &entry.profile.strings,
+                entry.profile.max_fret,
+            )
+            .is_err()
+            || self.ensure_unique_name(&entry.profile.name, None).is_err()
+        {
+            return false;
+        }
+        if let Some(suffix) = entry
+            .id
+            .strip_prefix("custom:")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            self.next_custom_seq = self.next_custom_seq.max(suffix.saturating_add(1));
+        }
+        self.custom.push(entry);
+        true
+    }
+
     pub fn update_custom(
         &mut self,
         id: &str,

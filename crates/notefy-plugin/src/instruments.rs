@@ -88,7 +88,7 @@ impl InstrumentStore {
         std::fs::rename(&tmp, path)
     }
 
-    /// Import custom instruments another instance saved after this store loaded.
+    /// Reconcile custom instruments with the file another instance may have updated.
     fn merge_disk_custom_entries(&mut self, deleted_id: Option<&str>) {
         let Some(path) = &self.config_path else {
             return;
@@ -96,21 +96,41 @@ impl InstrumentStore {
         let Ok(json) = std::fs::read_to_string(path) else {
             return;
         };
+        // Unknown format: keep local state instead of rewriting it from an empty library.
+        if !json.contains("\"version\":1") {
+            return;
+        }
         let disk = InstrumentLibrary::from_json_lossy(&json);
         let active_id = self.library.active_id().to_owned();
         for entry in disk.custom_entries() {
             if deleted_id == Some(entry.id.as_str()) || self.library.find(&entry.id).is_some() {
                 continue;
             }
-            // shortcut: imported entries get a fresh local id; tunings merge, ids stay instance-local.
-            let _ = self.library.save_new(
-                &entry.profile.name,
-                entry.profile.strings.clone(),
-                entry.profile.max_fret,
-            );
+            if !self.library.insert_custom(entry.clone()) {
+                nih_plug::nih_log!("Notefy: skipped merging instrument {}", entry.id);
+            }
         }
-        // save_new selects the imported entry; keep the caller's selection.
-        self.library.select(&active_id).ok();
+        // Disk wins: drop entries another instance deleted since this store loaded.
+        let disk_ids: Vec<&str> = disk
+            .custom_entries()
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        let local_only: Vec<String> = self
+            .library
+            .custom_entries()
+            .iter()
+            .filter(|entry| !disk_ids.contains(&entry.id.as_str()))
+            .map(|entry| entry.id.clone())
+            .collect();
+        for id in local_only {
+            self.library.delete_custom(&id).ok();
+        }
+        if self.library.select(&active_id).is_err() {
+            let fallback = self.library.active_entry().id;
+            self.library.select(&fallback).ok();
+            self.working_profile = self.library.active_entry().profile;
+        }
     }
 
     pub fn apply_action(
@@ -334,6 +354,24 @@ mod tests {
             .collect()
     }
 
+    fn save_custom(
+        store: &mut InstrumentStore,
+        name: &str,
+        strings: &[u8],
+        field: &parking_lot::RwLock<String>,
+    ) {
+        store
+            .apply_action(
+                InstrumentAction::SaveAsNew {
+                    name: name.to_owned(),
+                    strings: strings.to_vec(),
+                    max_fret: 24,
+                },
+                field,
+            )
+            .unwrap();
+    }
+
     #[test]
     fn two_instances_do_not_clobber_custom_instruments() {
         let path = temp_config_path("two-instances");
@@ -372,6 +410,134 @@ mod tests {
         assert!(names.iter().any(|name| name == "Drop D"));
         assert!(names.iter().any(|name| name == "Open G"));
         assert!(tmp_files(&path).is_empty());
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn merge_after_other_instance_delete_keeps_other_ids() {
+        let path = temp_config_path("delete-gap");
+        let persisted_a = parking_lot::RwLock::new(String::new());
+        let persisted_b = parking_lot::RwLock::new(String::new());
+        let mut a = InstrumentStore::load(Some(path.clone()), "");
+        save_custom(&mut a, "X", &[64, 59, 55, 50, 45, 38], &persisted_a);
+        save_custom(&mut a, "Y", &[62, 57, 53, 48, 43, 36], &persisted_a);
+
+        // B deletes Y, leaving custom:2 free but still bumping B's sequence past it.
+        let mut b = InstrumentStore::load(Some(path.clone()), "");
+        b.apply_action(
+            InstrumentAction::DeleteCustom {
+                id: "custom:2".to_owned(),
+            },
+            &persisted_b,
+        )
+        .unwrap();
+
+        // A's next write must drop the deleted Y and skip id 2.
+        save_custom(&mut a, "Z", &[60, 55, 50, 45, 40, 35], &persisted_a);
+        // B must import Z as custom:3 and give W custom:4.
+        save_custom(&mut b, "W", &[59, 54, 49, 44, 39, 34], &persisted_b);
+
+        let reloaded = InstrumentStore::load(Some(path.clone()), "");
+        let names = entry_names(&reloaded);
+        assert!(names.iter().any(|name| name == "X"));
+        assert!(names.iter().any(|name| name == "Z"));
+        assert!(names.iter().any(|name| name == "W"));
+        assert!(!names.iter().any(|name| name == "Y"));
+        let entries = reloaded.entries();
+        let ids: Vec<(&str, &str)> = entries
+            .iter()
+            .filter(|entry| !entry.is_builtin)
+            .map(|entry| (entry.id.as_str(), entry.profile.name.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![("custom:1", "X"), ("custom:3", "Z"), ("custom:4", "W")]
+        );
+        assert!(tmp_files(&path).is_empty());
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn merge_preserves_disk_ids_when_local_sequence_has_gap() {
+        let path = temp_config_path("gap-shadow");
+        let persisted_a = parking_lot::RwLock::new(String::new());
+        let persisted_b = parking_lot::RwLock::new(String::new());
+        let mut a = InstrumentStore::load(Some(path.clone()), "");
+        save_custom(&mut a, "X", &[64, 59, 55, 50, 45, 38], &persisted_a);
+        save_custom(&mut a, "Y", &[62, 57, 53, 48, 43, 36], &persisted_a);
+
+        // B deletes Y; its next id stays 3, which a disk write can already own.
+        let mut b = InstrumentStore::load(Some(path.clone()), "");
+        b.apply_action(
+            InstrumentAction::DeleteCustom {
+                id: "custom:2".to_owned(),
+            },
+            &persisted_b,
+        )
+        .unwrap();
+        let strings = "[64,59,55,50,45,38]";
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"version\":1,\"active_id\":\"custom:1\",\"custom\":[\
+                 {{\"id\":\"custom:1\",\"name\":\"X\",\"strings\":{strings},\"max_fret\":24}},\
+                 {{\"id\":\"custom:2\",\"name\":\"Y\",\"strings\":{strings},\"max_fret\":24}},\
+                 {{\"id\":\"custom:3\",\"name\":\"Z\",\"strings\":{strings},\"max_fret\":24}}]}}"
+            ),
+        )
+        .unwrap();
+
+        // Importing Y and Z with their own ids must not let Y shadow Z.
+        save_custom(&mut b, "W", &[59, 54, 49, 44, 39, 34], &persisted_b);
+
+        let reloaded = InstrumentStore::load(Some(path.clone()), "");
+        let entries = reloaded.entries();
+        let ids: Vec<(&str, &str)> = entries
+            .iter()
+            .filter(|entry| !entry.is_builtin)
+            .map(|entry| (entry.id.as_str(), entry.profile.name.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("custom:1", "X"),
+                ("custom:2", "Y"),
+                ("custom:3", "Z"),
+                ("custom:4", "W")
+            ]
+        );
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn deleted_custom_is_not_written_back_by_other_instance() {
+        let path = temp_config_path("delete-survives");
+        let persisted_a = parking_lot::RwLock::new(String::new());
+        let persisted_b = parking_lot::RwLock::new(String::new());
+        let mut a = InstrumentStore::load(Some(path.clone()), "");
+        save_custom(&mut a, "X", &[64, 59, 55, 50, 45, 38], &persisted_a);
+        save_custom(&mut a, "Y", &[62, 57, 53, 48, 43, 36], &persisted_a);
+
+        let mut b = InstrumentStore::load(Some(path.clone()), "");
+        b.apply_action(
+            InstrumentAction::DeleteCustom {
+                id: "custom:2".to_owned(),
+            },
+            &persisted_b,
+        )
+        .unwrap();
+
+        // A still has Y in memory; its next write must not resurrect it.
+        save_custom(&mut a, "Z", &[60, 55, 50, 45, 40, 35], &persisted_a);
+
+        let reloaded = InstrumentStore::load(Some(path.clone()), "");
+        let names = entry_names(&reloaded);
+        assert!(names.iter().any(|name| name == "X"));
+        assert!(names.iter().any(|name| name == "Z"));
+        assert!(!names.iter().any(|name| name == "Y"));
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
