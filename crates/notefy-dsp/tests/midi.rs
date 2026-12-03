@@ -336,3 +336,115 @@ fn rejects_corrupt_smpte_and_format2_files() {
         "short track data"
     );
 }
+
+#[test]
+fn tick_zero_tempo_override_survives_32_changes() {
+    // Track 0 puts 250_000 µs (240 BPM) at tick 0, then 32 changes from tick 480 on.
+    let mut conductor = vec![0x00, 0xFF, 0x51, 0x03, 0x03, 0xD0, 0x90];
+    for i in 0..32u32 {
+        let mpqn = 250_000 + i * 1_000;
+        let b = mpqn.to_be_bytes();
+        conductor.extend_from_slice(&[0x83, 0x60, 0xFF, 0x51, 0x03, b[1], b[2], b[3]]);
+    }
+    conductor.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
+
+    let notes = [
+        0x00, 0x90, 60, 100, // on @ tick 0
+        0x83, 0x60, 0x80, 60, 0, // off @ tick 480
+        0x00, 0xFF, 0x2F, 0x00,
+    ];
+    let parsed = midi_bytes_to_events(&smf(1, 480, &[&conductor, &notes])).unwrap();
+    assert_eq!(parsed.len(), 1);
+    let duration = parsed[0].end_sec - parsed[0].start_sec;
+    assert!(
+        (duration - 0.25).abs() < 1e-6,
+        "tick-0 tempo must override the default, got {duration}"
+    );
+}
+
+#[test]
+fn zero_mpqn_tempo_is_ignored() {
+    let track = [
+        0x00, 0xFF, 0x51, 0x03, 0x00, 0x00, 0x00, // zero tempo: ignored
+        0x00, 0x90, 60, 100, // on @ tick 0
+        0x83, 0x60, 0x80, 60, 0, // off @ tick 480
+        0x00, 0xFF, 0x2F, 0x00,
+    ];
+    let parsed = midi_bytes_to_events(&smf(0, 480, &[&track])).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert!(parsed[0].end_sec > parsed[0].start_sec);
+    assert!(
+        (parsed[0].end_sec - 0.5).abs() < 1e-9,
+        "default 120 BPM must apply, got {}",
+        parsed[0].end_sec
+    );
+}
+
+#[test]
+fn rejects_system_realtime_0xf8_and_truncated_sysex() {
+    let realtime = [
+        0x00, 0x90, 60, 100, // on
+        0x00, 0xF8, // Timing Clock between note events
+        0x00, 0x80, 60, 0, // off
+        0x00, 0xFF, 0x2F, 0x00,
+    ];
+    let err = midi_bytes_to_events(&smf(0, 480, &[&realtime])).unwrap_err();
+    assert!(
+        err.contains("unsupported MIDI status byte"),
+        "unexpected error: {err}"
+    );
+
+    // Sysex declares 16 payload bytes but the track chunk ends first.
+    let truncated = [0x00, 0xF0, 0x10];
+    assert!(midi_bytes_to_events(&smf(0, 480, &[&truncated])).is_err());
+}
+
+#[test]
+fn extreme_timestamps_and_max_ticks_do_not_panic() {
+    // Export clamps start_tick so NoteOn stays strictly before its NoteOff.
+    let bytes = events_to_midi_bytes(&[note(60, 1e18, 1e18 + 1.0)], 120.0);
+    let (msgs, _) = parse(&bytes);
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].1, 0x90);
+    assert_eq!(msgs[1].1, 0x80);
+    assert!(msgs[0].0 < msgs[1].0, "NoteOn must precede NoteOff");
+
+    // Maximal 28-bit delta ticks accumulate without overflow panic.
+    let track = [
+        0xFF, 0xFF, 0xFF, 0x7F, 0x90, 60, 100, // on @ max delta
+        0xFF, 0xFF, 0xFF, 0x7F, 0x80, 60, 0, // off @ another max delta
+        0x00, 0xFF, 0x2F, 0x00,
+    ];
+    let parsed = midi_bytes_to_events(&smf(0, 480, &[&track])).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert!(parsed[0].start_sec.is_finite());
+    assert!(parsed[0].end_sec.is_finite());
+}
+
+#[test]
+fn large_midi_10k_notes_5k_tempos_parses_fast() {
+    let mut track = Vec::new();
+    for i in 0..5_000u32 {
+        let mpqn = 250_000 + (i % 500) * 1_000;
+        let b = mpqn.to_be_bytes();
+        track.extend_from_slice(&[0x00, 0xFF, 0x51, 0x03, b[1], b[2], b[3]]);
+        let key = (i % 128) as u8;
+        track.extend_from_slice(&[0x00, 0x90, key, 100]);
+        track.extend_from_slice(&[0x01, 0x80, key, 0]);
+        let key = ((i + 64) % 128) as u8;
+        track.extend_from_slice(&[0x00, 0x90, key, 100]);
+        track.extend_from_slice(&[0x01, 0x80, key, 0]);
+    }
+    track.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
+    let bytes = smf(0, 480, &[&track]);
+
+    let started = std::time::Instant::now();
+    let parsed = midi_bytes_to_events(&bytes).unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(parsed.len(), 10_000);
+    assert!(parsed
+        .iter()
+        .all(|e| e.start_sec.is_finite() && e.end_sec > e.start_sec));
+    assert!(elapsed.as_millis() < 250, "took {elapsed:?}");
+}
