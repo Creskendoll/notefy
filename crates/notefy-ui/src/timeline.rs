@@ -357,9 +357,7 @@ fn draw_piano_header(
 
 // ---- main widget ------------------------------------------------------------
 
-/// Render the scrolling piano-roll timeline (ruler/seek bar + header + gutter + grid + blocks +
-/// playhead + hover tooltip + scrollbar). Emits the auditioned note and the seek request via
-/// `actions`.
+/// Render the full scrolling timeline body followed by its horizontal scrollbar.
 pub(crate) fn show(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
@@ -368,8 +366,39 @@ pub(crate) fn show(
     dt: f32,
     actions: &mut crate::UiActions,
 ) {
-    // Ruler and scrollbar must consume the exact allocated height when the Piano Roll is
-    // collapsed (34 px), so no inter-widget spacing may eat into it.
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let avail = ui.available_size();
+    if avail.x <= 0.0 || avail.y <= 1.0 {
+        return;
+    }
+
+    let scrollbar_h = theme::SCROLLBAR_HEIGHT.min(avail.y.max(0.0));
+    let body_rect = Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(avail.x, (avail.y - scrollbar_h).max(0.0)),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+        show_without_scrollbar(ui, snapshot, state, render_now, dt, actions);
+    });
+    let scrollbar_rect =
+        Rect::from_min_size(body_rect.left_bottom(), egui::vec2(avail.x, scrollbar_h));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(scrollbar_rect), |ui| {
+        show_scrollbar(ui, snapshot, state);
+    });
+}
+
+/// Render the time ruler (`|<` / Play/Stop), the `Piano Roll` header, and, when expanded, the
+/// pitch gutter + note-grid canvas. Does not allocate or paint the horizontal scrollbar.
+pub(crate) fn show_without_scrollbar(
+    ui: &mut egui::Ui,
+    snapshot: &VisualizerSnapshot<'_>,
+    state: &mut NotefyViewState,
+    render_now: f64,
+    dt: f32,
+    actions: &mut crate::UiActions,
+) {
+    // Ruler and header must consume their exact allocated height, so no inter-widget spacing
+    // may eat into it.
     ui.spacing_mut().item_spacing.y = 0.0;
 
     let avail = ui.available_size();
@@ -397,23 +426,13 @@ pub(crate) fn show(
         return;
     }
 
-    // Reserve bottom strip for the horizontal scrollbar. Collapsed mode is handed exactly
-    // `RULER_HEIGHT + SCROLLBAR_HEIGHT`, so it must not leave a padding row behind.
-    let scrollbar_h = if state.show_piano {
-        theme::SCROLLBAR_HEIGHT.min((avail.y - 1.0).max(0.0))
-    } else {
-        theme::SCROLLBAR_HEIGHT.min(avail.y.max(0.0))
-    };
-
     // The pitch gutter and note grid only exist while the Piano Roll is expanded; the ruler
-    // and scrollbar stay visible when it is collapsed.
+    // and header stay visible when it is collapsed.
     let canvas = if state.show_piano {
-        let canvas_h = (avail.y - scrollbar_h).max(1.0);
+        let canvas_h = avail.y.max(1.0);
         let (full_rect, response) =
             ui.allocate_exact_size(egui::vec2(avail.x, canvas_h), Sense::click_and_drag());
         if full_rect.width() <= theme::GUTTER_WIDTH + 1.0 || full_rect.height() <= 1.0 {
-            // still allocate scrollbar space to keep layout stable
-            ui.allocate_exact_size(egui::vec2(avail.x, scrollbar_h), Sense::hover());
             return;
         }
         let gutter_rect = Rect::from_min_size(
@@ -1142,58 +1161,6 @@ pub(crate) fn show(
         }
     }
 
-    // --- bottom horizontal scrollbar ---
-    let scrollbar_outer_h = scrollbar_h;
-    let (scrollbar_rect, scrollbar_resp) =
-        ui.allocate_exact_size(egui::vec2(avail.x, scrollbar_outer_h), Sense::drag());
-    #[cfg(test)]
-    {
-        state.last_scrollbar_rect = scrollbar_rect;
-    }
-    // scrollbar track aligns with canvas (after gutter)
-    let track = Rect::from_min_max(
-        Pos2::new(
-            scrollbar_rect.left() + theme::GUTTER_WIDTH,
-            scrollbar_rect.top(),
-        ),
-        scrollbar_rect.max,
-    );
-    if scrollbar_h > 0.0 && track.width() > 0.0 {
-        let scrollbar_painter = ui.painter_at(scrollbar_rect);
-        scrollbar_painter.rect_filled(scrollbar_rect, CornerRadius::ZERO, theme::PANEL_BG);
-        scrollbar_painter.rect_filled(
-            Rect::from_min_size(
-                Pos2::new(scrollbar_rect.left(), scrollbar_rect.top()),
-                egui::vec2(track.left() - scrollbar_rect.left(), scrollbar_h),
-            ),
-            CornerRadius::ZERO,
-            theme::PANEL_BG,
-        );
-        // track
-        scrollbar_painter.rect_filled(track, CornerRadius::same(2), theme::BG);
-        let thumb = scrollbar_thumb_rect(track, view_start_sec, span, total_duration_sec);
-        let thumb_color = if scrollbar_resp.dragged() || scrollbar_resp.hovered() {
-            theme::ACCENT.gamma_multiply(0.8)
-        } else {
-            theme::GRID
-        };
-        scrollbar_painter.rect_filled(thumb, CornerRadius::same(2), thumb_color);
-
-        // drag thumb / track to scrub time
-        if scrollbar_resp.dragged_by(PointerButton::Primary) {
-            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                let max_start = max_start_sec(span, total_duration_sec);
-                let track_w = track.width().max(1.0);
-                let thumb_w = thumb.width().min(track_w);
-                let denom = (track_w - thumb_w).max(1.0);
-                let frac = ((pos.x - track.left() - thumb_w * 0.5) / denom).clamp(0.0, 1.0);
-                state.view_start_sec = pan_horizontal(0.0, frac as f64 * max_start, max_start);
-                state.follow_live = false;
-                state.auto_focus = false;
-            }
-        }
-    }
-
     // Ruler gutter corner: reset-to-start and Play/Stop icon buttons. Last, because its
     // out-of-flow scope rewinds the layout cursor to the scope rect (egui 0.31), which would
     // leave a gap above the tab panel and misplace the scrollbar.
@@ -1261,6 +1228,77 @@ pub(crate) fn show(
         }
         if play_resp.clicked() {
             actions.toggle_playback = true;
+        }
+    }
+}
+
+/// Render the horizontal timeline scrollbar in its own allocated strip (callers place it under
+/// the Guitar Tab panel). Handles thumb dragging and track scrubbing.
+pub(crate) fn show_scrollbar(
+    ui: &mut egui::Ui,
+    snapshot: &VisualizerSnapshot<'_>,
+    state: &mut NotefyViewState,
+) {
+    let avail = ui.available_size();
+    if avail.x <= 0.0 || avail.y <= 0.0 {
+        return;
+    }
+    let scrollbar_h = theme::SCROLLBAR_HEIGHT.min(avail.y.max(0.0));
+    let (scrollbar_rect, scrollbar_resp) =
+        ui.allocate_exact_size(egui::vec2(avail.x, scrollbar_h), Sense::drag());
+    #[cfg(test)]
+    {
+        state.last_scrollbar_rect = scrollbar_rect;
+    }
+
+    state.view_span_sec = clamp_span(state.view_span_sec);
+    let span = state.view_span_sec;
+    let view_start_sec = state.view_start_sec;
+    let render_now_safe = finite_or(snapshot.now_sec, 0.0);
+    let max_ev_end = max_event_end(snapshot.events, render_now_safe);
+    let total_duration_sec = total_duration_sec(render_now_safe, max_ev_end, span);
+
+    // scrollbar track aligns with canvas (after gutter)
+    let track = Rect::from_min_max(
+        Pos2::new(
+            scrollbar_rect.left() + theme::GUTTER_WIDTH,
+            scrollbar_rect.top(),
+        ),
+        scrollbar_rect.max,
+    );
+    if scrollbar_h > 0.0 && track.width() > 0.0 {
+        let scrollbar_painter = ui.painter_at(scrollbar_rect);
+        scrollbar_painter.rect_filled(scrollbar_rect, CornerRadius::ZERO, theme::PANEL_BG);
+        scrollbar_painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(scrollbar_rect.left(), scrollbar_rect.top()),
+                egui::vec2(track.left() - scrollbar_rect.left(), scrollbar_h),
+            ),
+            CornerRadius::ZERO,
+            theme::PANEL_BG,
+        );
+        // track
+        scrollbar_painter.rect_filled(track, CornerRadius::same(2), theme::BG);
+        let thumb = scrollbar_thumb_rect(track, view_start_sec, span, total_duration_sec);
+        let thumb_color = if scrollbar_resp.dragged() || scrollbar_resp.hovered() {
+            theme::ACCENT.gamma_multiply(0.8)
+        } else {
+            theme::GRID
+        };
+        scrollbar_painter.rect_filled(thumb, CornerRadius::same(2), thumb_color);
+
+        // drag thumb / track to scrub time
+        if scrollbar_resp.dragged_by(PointerButton::Primary) {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                let max_start = max_start_sec(span, total_duration_sec);
+                let track_w = track.width().max(1.0);
+                let thumb_w = thumb.width().min(track_w);
+                let denom = (track_w - thumb_w).max(1.0);
+                let frac = ((pos.x - track.left() - thumb_w * 0.5) / denom).clamp(0.0, 1.0);
+                state.view_start_sec = pan_horizontal(0.0, frac as f64 * max_start, max_start);
+                state.follow_live = false;
+                state.auto_focus = false;
+            }
         }
     }
 }

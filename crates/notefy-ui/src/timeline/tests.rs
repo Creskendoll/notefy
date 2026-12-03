@@ -1495,6 +1495,80 @@ fn collapsed_timeline_fits_exact_ruler_plus_scrollbar_height() {
 }
 
 #[test]
+fn show_without_scrollbar_and_show_scrollbar_render_separately() {
+    let ctx = egui::Context::default();
+    let events = [mk_event(1, 60, 0.0, 10.0, false)];
+    let snapshot = corner_snapshot(&events, false);
+    let mut state = test_state();
+    let mut actions = crate::UiActions::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let mut body_rect = Rect::NOTHING;
+
+    let raw = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                // Wave 1C renders the body above the Guitar Tab and the scrollbar below it.
+                body_rect =
+                    Rect::from_min_size(ui.min_rect().min, egui::vec2(screen.width(), 200.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+                    super::show_without_scrollbar(
+                        ui,
+                        &snapshot,
+                        &mut state,
+                        20.0,
+                        1.0 / 60.0,
+                        &mut actions,
+                    );
+                });
+                let bar_rect = Rect::from_min_size(
+                    body_rect.left_bottom(),
+                    egui::vec2(screen.width(), theme::SCROLLBAR_HEIGHT),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+                    super::show_scrollbar(ui, &snapshot, &mut state);
+                });
+            });
+    });
+
+    assert!(
+        (state.last_ruler_rect.height() - theme::RULER_HEIGHT).abs() <= 0.5,
+        "ruler={:?}",
+        state.last_ruler_rect
+    );
+    assert!(
+        state.last_ruler_rect.bottom() <= state.last_piano_toggle_rect.top(),
+        "ruler={:?} header={:?}",
+        state.last_ruler_rect,
+        state.last_piano_toggle_rect
+    );
+    assert!(
+        state.last_canvas_rect.height() > 0.0,
+        "canvas={:?}",
+        state.last_canvas_rect
+    );
+    assert!(
+        (state.last_canvas_rect.bottom() - body_rect.bottom()).abs() <= 0.5,
+        "canvas={:?} body={body_rect:?}",
+        state.last_canvas_rect
+    );
+    assert!(
+        (state.last_scrollbar_rect.height() - theme::SCROLLBAR_HEIGHT).abs() <= 0.5,
+        "scrollbar={:?}",
+        state.last_scrollbar_rect
+    );
+    assert!(
+        (state.last_scrollbar_rect.top() - body_rect.bottom()).abs() <= 0.5,
+        "scrollbar must start below the body: scrollbar={:?} body={body_rect:?}",
+        state.last_scrollbar_rect
+    );
+}
+
+#[test]
 fn collapsed_piano_tiny_viewport_does_not_panic() {
     let ctx = egui::Context::default();
     let mut ui = crate::NotefyUi::new();
