@@ -249,8 +249,15 @@ impl AuditionPlayer {
                 .copied()
                 .filter(|n| n.end_sec > win_start),
         );
+        // Cap this call to the window just built: `tx.slots()` drops as the
+        // audio thread drains, so without this a preemption could push past it
+        // and skip note attacks missing from `active_buf`.
+        let window_end = self.sequence.cursor + lookahead;
 
         while self.sequence.active {
+            if self.sequence.cursor >= window_end {
+                break;
+            }
             let occupied = capacity - tx.slots();
             if occupied >= lookahead {
                 break;
@@ -736,6 +743,31 @@ mod tests {
         );
         assert!(chunk.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         assert!(peak(&chunk) > 0.05, "silent first chunk");
+    }
+
+    #[test]
+    fn pump_sequence_caps_one_call_to_built_window() {
+        let (mut tx, mut rx) = rtrb::RingBuffer::new(AUDITION_RING_CAPACITY);
+        let mut player = AuditionPlayer::new();
+        assert!(player.start_sequence(&[note(0.0, 0.1), note(0.2, 0.3)], 0.0, SR, 440.0));
+
+        // A live consumer is what made `tx.slots()` fall mid-call; the window
+        // cap must hold no matter how fast the ring drains.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drain_stop = std::sync::Arc::clone(&stop);
+        let drainer = std::thread::spawn(move || {
+            while !drain_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                while rx.pop().is_ok() {}
+            }
+        });
+
+        player.pump(&mut tx);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drainer.join().unwrap();
+
+        let lookahead = (PLAYBACK_LOOKAHEAD_SEC * f64::from(SR)) as usize;
+        assert_eq!(player.sequence.cursor, lookahead);
+        assert!(player.is_sequence_playing());
     }
 
     #[test]
