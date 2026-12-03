@@ -177,7 +177,7 @@ fn base_snapshot<'a>(now_sec: f64) -> VisualizerSnapshot<'a> {
         events: &[],
         now_sec,
         accidental_style: AccidentalStyle::Sharps,
-        follow_host: true,
+        record_armed: true,
         loading: None,
         is_playing: false,
         reanalysis_pending_confirm: false,
@@ -207,7 +207,7 @@ fn double_click_restores_auto_framing() {
         events: &events,
         now_sec: 10.0,
         accidental_style: AccidentalStyle::Sharps,
-        follow_host: true,
+        record_armed: true,
         loading: None,
         is_playing: false,
         reanalysis_pending_confirm: false,
@@ -295,7 +295,7 @@ fn ctrl_wheel_compresses_and_zooms_horizontal_timeline() {
         events: &events,
         now_sec: 100.0,
         accidental_style: AccidentalStyle::Sharps,
-        follow_host: true,
+        record_armed: true,
         loading: None,
         is_playing: false,
         reanalysis_pending_confirm: false,
@@ -479,14 +479,14 @@ fn follow_host_button_emits_one_frame_toggle_pulse() {
     let snap = base_snapshot(5.0);
 
     let _ = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
-    let follow_host = ui_state.last_menu_rects.follow_host;
-    assert!(follow_host.width() > 0.0, "Follow Host button must exist");
+    let record = ui_state.last_menu_rects.record;
+    assert!(record.width() > 0.0, "Record button must exist");
 
-    let act = click_at(&ctx, &mut ui_state, &snap, rect, follow_host.center());
-    assert!(act.toggle_follow_host);
+    let act = click_at(&ctx, &mut ui_state, &snap, rect, record.center());
+    assert!(act.toggle_record);
 
     let next = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
-    assert!(!next.toggle_follow_host, "toggle is a one-frame pulse");
+    assert!(!next.toggle_record, "toggle is a one-frame pulse");
 }
 
 #[test]
@@ -499,8 +499,8 @@ fn standalone_hides_follow_host_button() {
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
     let actions = run_frame(&ctx, &mut ui_state, &base_snapshot(5.0), rect, vec![]);
 
-    assert_eq!(ui_state.last_menu_rects.follow_host, egui::Rect::NOTHING);
-    assert!(!actions.toggle_follow_host);
+    assert_eq!(ui_state.last_menu_rects.record, egui::Rect::NOTHING);
+    assert!(!actions.toggle_record);
 }
 
 #[test]
@@ -513,7 +513,7 @@ fn daw_mode_shows_follow_host_button() {
 
     let _ = run_frame(&ctx, &mut ui_state, &base_snapshot(5.0), rect, vec![]);
 
-    assert!(ui_state.last_menu_rects.follow_host.width() > 0.0);
+    assert!(ui_state.last_menu_rects.record.width() > 0.0);
 }
 
 #[test]
@@ -733,7 +733,7 @@ fn menu_bar_has_dividers_between_all_buttons() {
     let r = ui_state.last_menu_rects;
     let buttons = [
         ("File", r.file),
-        ("Follow Host", r.follow_host),
+        ("Record", r.record),
         ("Auto-Focus", r.auto_focus),
         ("Clear", r.clear),
         ("#/b", r.accidental),
@@ -771,7 +771,7 @@ fn hovering_top_bar_buttons_sets_pointing_hand() {
     let r = ui_state.last_menu_rects;
     let buttons = [
         ("File", r.file),
-        ("Follow Host", r.follow_host),
+        ("Record", r.record),
         ("Auto-Focus", r.auto_focus),
         ("Clear", r.clear),
         ("#/b", r.accidental),
@@ -919,7 +919,7 @@ fn note_snapshot(events: &[NoteEvent]) -> VisualizerSnapshot<'_> {
         events,
         now_sec: 10.0,
         accidental_style: AccidentalStyle::Sharps,
-        follow_host: true,
+        record_armed: true,
         loading: None,
         is_playing: false,
         reanalysis_pending_confirm: false,
@@ -1267,7 +1267,7 @@ fn show_survives_hostile_snapshots() {
         events: &[],
         now_sec: 0.0,
         accidental_style: AccidentalStyle::Sharps,
-        follow_host: true,
+        record_armed: true,
         loading: None,
         is_playing: false,
         reanalysis_pending_confirm: false,
@@ -1324,7 +1324,7 @@ fn show_survives_hostile_snapshots() {
         events: &hostile_events,
         now_sec: f64::NAN,
         accidental_style: AccidentalStyle::Flats,
-        follow_host: true,
+        record_armed: true,
         loading: None,
         is_playing: false,
         reanalysis_pending_confirm: false,
@@ -1353,7 +1353,7 @@ fn show_survives_hostile_snapshots() {
         events: &huge,
         now_sec: 25_000.0,
         accidental_style: AccidentalStyle::Sharps,
-        follow_host: true,
+        record_armed: true,
         loading: None,
         is_playing: false,
         reanalysis_pending_confirm: false,
@@ -1794,7 +1794,7 @@ fn tab_snapshot(events: &[NoteEvent]) -> VisualizerSnapshot<'_> {
         events,
         now_sec: 10.0,
         accidental_style: AccidentalStyle::Sharps,
-        follow_host: true,
+        record_armed: true,
         loading: None,
         is_playing: false,
         reanalysis_pending_confirm: false,
@@ -2542,7 +2542,7 @@ fn shortcuts_ctrl_s_and_ctrl_o_and_space_work_and_respect_focus() {
     };
     let mut snapshot = base_snapshot(0.0);
     snapshot.events = std::slice::from_ref(&event);
-    snapshot.follow_host = false;
+    snapshot.record_armed = false;
 
     let space = run_frame(
         &ctx,
@@ -2638,41 +2638,6 @@ fn shortcuts_ctrl_s_and_ctrl_o_and_space_work_and_respect_focus() {
         },
     );
     assert!(!actions.toggle_playback);
-}
-
-#[test]
-fn play_button_disabled_when_following_host_or_empty() {
-    let ctx = egui::Context::default();
-    apply_theme(&ctx);
-    let mut ui = NotefyUi::new();
-    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
-    let event = NoteEvent {
-        id: 1,
-        midi: 69,
-        start_sec: 0.0,
-        end_sec: 1.0,
-        avg_cents: 0.0,
-        confidence: 1.0,
-        is_active: false,
-    };
-    let mut snapshot = base_snapshot(0.0);
-    snapshot.events = std::slice::from_ref(&event);
-    snapshot.follow_host = true;
-    let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
-    let button = ui.last_menu_rects.playback;
-    assert!(!click_at(&ctx, &mut ui, &snapshot, rect, button.center()).toggle_playback);
-
-    snapshot.events = &[];
-    snapshot.follow_host = false;
-    let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
-    let button = ui.last_menu_rects.playback;
-    assert!(!click_at(&ctx, &mut ui, &snapshot, rect, button.center()).toggle_playback);
-
-    snapshot.events = std::slice::from_ref(&event);
-    ui.set_standalone(true);
-    let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
-    let button = ui.last_menu_rects.playback;
-    assert!(click_at(&ctx, &mut ui, &snapshot, rect, button.center()).toggle_playback);
 }
 
 #[test]

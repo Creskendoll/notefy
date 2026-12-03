@@ -10,8 +10,8 @@
 
 ## 1. Wave 0: Shared Contracts, Theme, and Host Parameters (Sequential Prerequisite)
 
-- [ ] 1.1 Update theme constants in `crates/notefy-ui/src/theme.rs`: widen `GUTTER_WIDTH` from `48.0` to `56.0`, add `pub const PIANO_HEADER_HEIGHT: f32 = 24.0;`, and add `pub const WARNING_BANNER_BG: Color32 = Color32::from_rgb(0x3B, 0x2F, 0x17);`. Verify with `cargo check -p notefy-ui`.
-- [ ] 1.2 Update shared UI contracts and menu bar in `crates/notefy-ui/src/lib.rs` and `crates/notefy-ui/src/tab/editor.rs`:
+- [x] 1.1 Update theme constants in `crates/notefy-ui/src/theme.rs`: widen `GUTTER_WIDTH` from `48.0` to `56.0`, add `pub const PIANO_HEADER_HEIGHT: f32 = 24.0;`, and add `pub const WARNING_BANNER_BG: Color32 = Color32::from_rgb(0x3B, 0x2F, 0x17);`. Verify with `cargo check -p notefy-ui`.
+- [x] 1.2 Update shared UI contracts and menu bar in `crates/notefy-ui/src/lib.rs` and `crates/notefy-ui/src/tab/editor.rs`:
   - Rename `VisualizerSnapshot::follow_host` → `record_armed`, `UiActions::toggle_follow_host` → `toggle_record`, and `MenuRects::follow_host` → `record`; remove `MenuRects::playback`.
   - Add `UiActions::toggle_piano: bool`, `NotefyViewState::show_piano: bool` (default `true`), test-only `last_play_rect` and `last_piano_toggle_rect`, and `NotefyUi::set_show_piano` / `show_piano` accessors.
   - Promote `primary_button`, `destructive_button`, and `with_hand_cursor` to `pub(crate)` in `crates/notefy-ui/src/lib.rs` and import them in `crates/notefy-ui/src/tab/editor.rs`.
@@ -19,7 +19,7 @@
   - In `NotefyUi::show()`, remove the `(self.state.standalone || !snapshot.follow_host)` guard from the `Space` shortcut so `Space` toggles playback whenever `!snapshot.events.is_empty()`.
   - Update snapshot literals in `crates/notefy-ui/src/hud.rs` and `crates/notefy-ui/examples/preview.rs`.
   - Verify with `cargo check -p notefy-ui --all-targets`.
-- [ ] 1.3 Update host parameters and editor wiring in `crates/notefy-plugin/src/params.rs` and `crates/notefy-plugin/src/editor.rs`:
+- [x] 1.3 Update host parameters and editor wiring in `crates/notefy-plugin/src/params.rs` and `crates/notefy-plugin/src/editor.rs`:
   - In `crates/notefy-plugin/src/params.rs`, keep `#[id = "sync_transport"]` and change its display name from `"Follow Host"` to `"Record"` (default `true`); add `#[id = "show_piano"] pub show_piano: BoolParam` (`BoolParam::new("Show Piano Roll", true)`).
   - Update `param_ids_defaults_ranges_are_stable` (expect 12 params, `"Record"` display name, `"show_piano"` default `1.0`) and `params_state_roundtrip` in `crates/notefy-plugin/src/params.rs`.
   - In `crates/notefy-plugin/src/editor.rs`, wire `state.ui.set_show_piano(state.params.show_piano.value())`, `actions.toggle_record` (flipping `sync_transport`), and `actions.toggle_piano` (flipping `show_piano`).

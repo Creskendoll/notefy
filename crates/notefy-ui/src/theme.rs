@@ -20,6 +20,8 @@ pub const TUNE_RED: Color32 = Color32::from_rgb(0xEF, 0x53, 0x50);
 /// Button fills: `ACCENT` / `TUNE_RED` blended (35%) into the inactive button bg.
 pub const BTN_PRIMARY_BG: Color32 = Color32::from_rgb(0x32, 0x5E, 0x76);
 pub const BTN_DESTRUCTIVE_BG: Color32 = Color32::from_rgb(0x6A, 0x36, 0x3B);
+/// Dark amber tint behind the pending re-analysis warning banner.
+pub const WARNING_BANNER_BG: Color32 = Color32::from_rgb(0x3B, 0x2F, 0x17);
 /// Translucent drop-zone overlay tint (premultiplied accent @ 16% alpha).
 pub const DROP_OVERLAY: Color32 = Color32::from_rgba_premultiplied(0x0C, 0x1E, 0x27, 0x28);
 
@@ -27,7 +29,8 @@ pub const DROP_OVERLAY: Color32 = Color32::from_rgba_premultiplied(0x0C, 0x1E, 0
 pub const MENU_BAR_HEIGHT: f32 = 24.0;
 pub const RULER_HEIGHT: f32 = 22.0;
 pub const HUD_HEIGHT: f32 = 120.0;
-pub const GUTTER_WIDTH: f32 = 48.0;
+pub const GUTTER_WIDTH: f32 = 56.0;
+pub const PIANO_HEADER_HEIGHT: f32 = 24.0;
 pub const BLOCK_ROUNDING: u8 = 3;
 pub const BLOCK_HEIGHT_FRAC: f32 = 0.8;
 pub const MIN_BLOCK_WIDTH: f32 = 2.0;
