@@ -50,9 +50,31 @@ pub fn is_supported_drop_path(path: &Path) -> bool {
         })
 }
 
+/// Teardown handle for the platform file-drop hooks; keep it alive while the editor lives.
+pub struct DropGuard {
+    #[cfg(target_os = "windows")]
+    hwnds: Vec<isize>,
+    #[cfg(target_os = "macos")]
+    ns_view_key: usize,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        win_drop::release(&self.hwnds);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        mac_drop::release(self.ns_view_key);
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub mod win_drop {
-    use super::{is_supported_drop_path, DropState};
+    use super::{is_supported_drop_path, DropGuard, DropState};
     use parking_lot::Mutex;
     use std::collections::HashMap;
     use std::ffi::OsString;
@@ -83,6 +105,7 @@ pub mod win_drop {
         fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
         fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
+        fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
     }
 
@@ -106,6 +129,22 @@ pub mod win_drop {
     fn subclasses() -> &'static Mutex<HashMap<isize, Subclass>> {
         static SUBCLASSES: OnceLock<Mutex<HashMap<isize, Subclass>>> = OnceLock::new();
         SUBCLASSES.get_or_init(Mutex::default)
+    }
+
+    #[cfg(test)]
+    pub(super) fn track_for_test(hwnd: isize) {
+        subclasses().lock().insert(
+            hwnd,
+            Subclass {
+                old_proc: DefWindowProcW,
+                drop_state: Arc::new(DropState::default()),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_tracked(hwnd: isize) -> bool {
+        subclasses().lock().contains_key(&hwnd)
     }
 
     fn class_name(hwnd: Hwnd) -> String {
@@ -132,7 +171,15 @@ pub mod win_drop {
     ///
     /// # Safety
     /// `parent` must be a live Win32 window handle.
-    pub unsafe fn install(parent: Hwnd, drop_state: Arc<DropState>, is_standalone: bool) {
+    pub unsafe fn install(
+        parent: Hwnd,
+        drop_state: Arc<DropState>,
+        is_standalone: bool,
+    ) -> DropGuard {
+        if parent.is_null() {
+            return DropGuard { hwnds: Vec::new() };
+        }
+        let mut hwnds = Vec::new();
         let parent_is_baseview = class_name(parent).starts_with("Baseview-");
         let child = find_baseview_child(parent);
 
@@ -140,38 +187,62 @@ pub mod win_drop {
             unsafe {
                 RevokeDragDrop(parent);
                 DragAcceptFiles(parent, 1);
-                subclass(parent, drop_state.clone());
+                hwnds.extend(subclass(parent, drop_state.clone()));
             }
         } else if child.is_null() {
             nih_plug::nih_log!("Notefy: baseview child window not found; file drops disabled");
-            return;
+            return DropGuard { hwnds };
         }
 
         if !child.is_null() && child != parent {
             unsafe {
                 RevokeDragDrop(child);
                 DragAcceptFiles(child, 1);
-                subclass(child, drop_state);
+                hwnds.extend(subclass(child, drop_state));
+            }
+        }
+        DropGuard { hwnds }
+    }
+
+    /// Undoes `subclass` for every window this guard installed on.
+    pub(super) fn release(hwnds: &[isize]) {
+        for &key in hwnds {
+            let Some(entry) = subclasses().lock().remove(&key) else {
+                continue;
+            };
+            let hwnd = key as Hwnd;
+            let current = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+            if current == wnd_proc as *const () as usize as isize {
+                unsafe {
+                    SetWindowLongPtrW(
+                        hwnd,
+                        GWLP_WNDPROC,
+                        entry.old_proc as *const () as usize as isize,
+                    );
+                }
             }
         }
     }
 
-    unsafe fn subclass(hwnd: Hwnd, drop_state: Arc<DropState>) {
-        if subclasses().lock().contains_key(&(hwnd as isize)) {
-            return;
+    unsafe fn subclass(hwnd: Hwnd, drop_state: Arc<DropState>) -> Option<isize> {
+        let key = hwnd as isize;
+        if subclasses().lock().contains_key(&key) {
+            return None;
         }
         let old = unsafe {
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as *const () as usize as isize)
         };
-        if old != 0 {
-            subclasses().lock().insert(
-                hwnd as isize,
-                Subclass {
-                    old_proc: unsafe { std::mem::transmute::<isize, WndProc>(old) },
-                    drop_state,
-                },
-            );
+        if old == 0 {
+            return None;
         }
+        subclasses().lock().insert(
+            key,
+            Subclass {
+                old_proc: unsafe { std::mem::transmute::<isize, WndProc>(old) },
+                drop_state,
+            },
+        );
+        Some(key)
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -191,12 +262,15 @@ pub mod win_drop {
         if msg == WM_DROPFILES {
             let hdrop = wparam as Hdrop;
             let count = unsafe { DragQueryFileW(hdrop, u32::MAX, ptr::null_mut(), 0) };
-            let mut paths = Vec::with_capacity(count as usize);
+            let mut paths = Vec::with_capacity(1);
             for index in 0..count {
                 let len = unsafe { DragQueryFileW(hdrop, index, ptr::null_mut(), 0) } as usize;
                 let mut buf = vec![0u16; len + 1];
-                if unsafe { DragQueryFileW(hdrop, index, buf.as_mut_ptr(), buf.len() as u32) } > 0 {
-                    buf.truncate(len);
+                let written =
+                    unsafe { DragQueryFileW(hdrop, index, buf.as_mut_ptr(), buf.len() as u32) }
+                        as usize;
+                if written > 0 {
+                    buf.truncate(written.min(len));
                     let path = PathBuf::from(OsString::from_wide(&buf));
                     if is_supported_drop_path(&path) {
                         paths.push(path);
@@ -220,7 +294,7 @@ pub mod win_drop {
 
 #[cfg(target_os = "macos")]
 pub mod mac_drop {
-    use super::{is_supported_drop_path, DropState};
+    use super::{is_supported_drop_path, DropGuard, DropState};
     use parking_lot::Mutex;
     use std::collections::HashMap;
     use std::ffi::{c_char, c_void, CStr};
@@ -319,13 +393,17 @@ pub mod mac_drop {
 
     /// # Safety
     /// `ns_view` must be a live AppKit `NSView` object.
-    pub unsafe fn install(ns_view: *mut c_void, drop_state: Arc<DropState>, is_standalone: bool) {
+    pub unsafe fn install(
+        ns_view: *mut c_void,
+        drop_state: Arc<DropState>,
+        is_standalone: bool,
+    ) -> DropGuard {
         if !is_standalone || ns_view.is_null() {
-            return;
+            return DropGuard { ns_view_key: 0 };
         }
         let class = unsafe { object_getClass(ns_view) };
         if class.is_null() {
-            return;
+            return DropGuard { ns_view_key: 0 };
         }
         let class_key = class as usize;
         let enter = selector(c"draggingEntered:");
@@ -372,6 +450,24 @@ pub mod mac_drop {
                 std::mem::transmute(objc_msgSend as *const ());
             register(ns_view, selector(c"registerForDraggedTypes:"), types);
         }
+        DropGuard {
+            ns_view_key: ns_view as usize,
+        }
+    }
+
+    /// Removes `ns_view`'s drop state when the editor closes.
+    pub(super) fn release(ns_view_key: usize) {
+        states().lock().remove(&ns_view_key);
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_state_for_test(ns_view_key: usize, state: Arc<DropState>) {
+        states().lock().insert(ns_view_key, state);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_tracked(ns_view_key: usize) -> bool {
+        states().lock().contains_key(&ns_view_key)
     }
 
     unsafe extern "C" fn dragging_entered(view: Id, sel: Sel, sender: Id) -> usize {
@@ -512,6 +608,40 @@ mod tests {
         }
         for path in ["image.png", "notes.txt", "no-extension"] {
             assert!(!is_supported_drop_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win_drop_null_parent_is_noop() {
+        let state = std::sync::Arc::new(DropState::default());
+        let guard = unsafe { win_drop::install(std::ptr::null_mut(), state.clone(), true) };
+        assert!(!win_drop::is_tracked(0));
+        drop(guard);
+        assert_eq!(std::sync::Arc::strong_count(&state), 1);
+    }
+
+    #[test]
+    fn drop_guard_is_send_and_cleans_up() {
+        fn assert_send<T: Send>() {}
+        assert_send::<DropGuard>();
+
+        #[cfg(target_os = "windows")]
+        {
+            win_drop::track_for_test(7);
+            assert!(win_drop::is_tracked(7));
+            drop(DropGuard { hwnds: vec![7] });
+            assert!(!win_drop::is_tracked(7));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let state = std::sync::Arc::new(DropState::default());
+            mac_drop::insert_state_for_test(7, state.clone());
+            assert!(mac_drop::is_tracked(7));
+            drop(DropGuard { ns_view_key: 7 });
+            assert!(!mac_drop::is_tracked(7));
+            assert_eq!(std::sync::Arc::strong_count(&state), 1);
         }
     }
 }
