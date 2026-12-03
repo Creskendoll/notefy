@@ -1,0 +1,517 @@
+use parking_lot::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const SUPPORTED_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "mid", "midi"];
+
+#[derive(Default)]
+pub struct DropState {
+    pub paths: Mutex<Vec<PathBuf>>,
+    pub hovering: AtomicBool,
+    pub repaint_ctx: Mutex<Option<nih_plug_egui::egui::Context>>,
+}
+
+impl DropState {
+    pub fn push_paths(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.paths.lock().extend(paths);
+    }
+
+    pub fn take_paths(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut *self.paths.lock())
+    }
+
+    pub fn set_hovering(&self, hovering: bool) {
+        self.hovering.store(hovering, Ordering::Release);
+    }
+
+    pub fn is_hovering(&self) -> bool {
+        self.hovering.load(Ordering::Acquire)
+    }
+
+    pub fn set_ctx(&self, ctx: nih_plug_egui::egui::Context) {
+        *self.repaint_ctx.lock() = Some(ctx);
+    }
+
+    pub fn request_repaint(&self) {
+        let ctx = self.repaint_ctx.lock().clone();
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    }
+}
+
+pub fn is_supported_drop_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            SUPPORTED_EXTENSIONS
+                .iter()
+                .any(|supported| ext.eq_ignore_ascii_case(supported))
+        })
+}
+
+#[cfg(target_os = "windows")]
+pub mod win_drop {
+    use super::{is_supported_drop_path, DropState};
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+    use std::ptr;
+    use std::sync::{Arc, OnceLock};
+
+    type Hwnd = *mut core::ffi::c_void;
+    type Hdrop = *mut core::ffi::c_void;
+    type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
+
+    const WM_NCDESTROY: u32 = 0x0082;
+    const WM_DROPFILES: u32 = 0x0233;
+    const GW_CHILD: u32 = 5;
+    const GW_HWNDNEXT: u32 = 2;
+    const GWLP_WNDPROC: i32 = -4;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn CallWindowProcW(
+            prev: WndProc,
+            hwnd: Hwnd,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
+        fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
+        fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn DragAcceptFiles(hwnd: Hwnd, accept: i32);
+        fn DragFinish(hdrop: Hdrop);
+        fn DragQueryFileW(hdrop: Hdrop, index: u32, buf: *mut u16, max: u32) -> u32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn RevokeDragDrop(hwnd: Hwnd) -> i32;
+    }
+
+    struct Subclass {
+        old_proc: WndProc,
+        drop_state: Arc<DropState>,
+    }
+
+    fn subclasses() -> &'static Mutex<HashMap<isize, Subclass>> {
+        static SUBCLASSES: OnceLock<Mutex<HashMap<isize, Subclass>>> = OnceLock::new();
+        SUBCLASSES.get_or_init(Mutex::default)
+    }
+
+    fn class_name(hwnd: Hwnd) -> String {
+        let mut buf = [0u16; 64];
+        let len =
+            unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    /// The baseview window is a direct child of the host's window and is named
+    /// `Baseview-<guid>`.
+    fn find_baseview_child(parent: Hwnd) -> Hwnd {
+        let mut child = unsafe { GetWindow(parent, GW_CHILD) };
+        while !child.is_null() {
+            if class_name(child).starts_with("Baseview-") {
+                return child;
+            }
+            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+        }
+        ptr::null_mut()
+    }
+
+    /// The baseview window is created synchronously by the editor's `spawn`.
+    ///
+    /// # Safety
+    /// `parent` must be a live Win32 window handle.
+    pub unsafe fn install(parent: Hwnd, drop_state: Arc<DropState>, is_standalone: bool) {
+        let parent_is_baseview = class_name(parent).starts_with("Baseview-");
+        let child = find_baseview_child(parent);
+
+        if is_standalone || parent_is_baseview {
+            unsafe {
+                RevokeDragDrop(parent);
+                DragAcceptFiles(parent, 1);
+                subclass(parent, drop_state.clone());
+            }
+        } else if child.is_null() {
+            nih_plug::nih_log!("Notefy: baseview child window not found; file drops disabled");
+            return;
+        }
+
+        if !child.is_null() && child != parent {
+            unsafe {
+                RevokeDragDrop(child);
+                DragAcceptFiles(child, 1);
+                subclass(child, drop_state);
+            }
+        }
+    }
+
+    unsafe fn subclass(hwnd: Hwnd, drop_state: Arc<DropState>) {
+        if subclasses().lock().contains_key(&(hwnd as isize)) {
+            return;
+        }
+        let old = unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as *const () as usize as isize)
+        };
+        if old != 0 {
+            subclasses().lock().insert(
+                hwnd as isize,
+                Subclass {
+                    old_proc: unsafe { std::mem::transmute::<isize, WndProc>(old) },
+                    drop_state,
+                },
+            );
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        let entry = subclasses()
+            .lock()
+            .get(&(hwnd as isize))
+            .map(|entry| (entry.old_proc, entry.drop_state.clone()));
+        let Some((old_proc, drop_state)) = entry else {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        };
+
+        if msg == WM_DROPFILES {
+            let hdrop = wparam as Hdrop;
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, ptr::null_mut(), 0) };
+            let mut paths = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                let len = unsafe { DragQueryFileW(hdrop, index, ptr::null_mut(), 0) } as usize;
+                let mut buf = vec![0u16; len + 1];
+                if unsafe { DragQueryFileW(hdrop, index, buf.as_mut_ptr(), buf.len() as u32) } > 0 {
+                    buf.truncate(len);
+                    let path = PathBuf::from(OsString::from_wide(&buf));
+                    if is_supported_drop_path(&path) {
+                        paths.push(path);
+                        break;
+                    }
+                }
+            }
+            unsafe { DragFinish(hdrop) };
+            drop_state.push_paths(paths);
+            drop_state.set_hovering(false);
+            drop_state.request_repaint();
+            return 0;
+        }
+
+        if msg == WM_NCDESTROY {
+            subclasses().lock().remove(&(hwnd as isize));
+        }
+        unsafe { CallWindowProcW(old_proc, hwnd, msg, wparam, lparam) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub mod mac_drop {
+    use super::{is_supported_drop_path, DropState};
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::ffi::{c_char, c_void, CStr};
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock};
+
+    type Id = *mut c_void;
+    type Class = *mut c_void;
+    type Sel = *mut c_void;
+    type Imp = *const c_void;
+    type DraggingEntered = unsafe extern "C" fn(Id, Sel, Id) -> usize;
+    type DraggingExited = unsafe extern "C" fn(Id, Sel, Id);
+    type PerformDragOperation = unsafe extern "C" fn(Id, Sel, Id) -> i8;
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Class;
+        fn objc_msgSend();
+        fn object_getClass(object: Id) -> Class;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn class_getInstanceMethod(class: Class, selector: Sel) -> Id;
+        fn method_getImplementation(method: Id) -> Imp;
+        fn class_addMethod(
+            class: Class,
+            selector: Sel,
+            implementation: Imp,
+            types: *const c_char,
+        ) -> bool;
+        fn method_setImplementation(method: Id, implementation: Imp) -> Imp;
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        static NSPasteboardTypeFileURL: Id;
+    }
+
+    #[derive(Default)]
+    struct Originals {
+        entered: HashMap<usize, Option<Imp>>,
+        exited: HashMap<usize, Option<Imp>>,
+        perform: HashMap<usize, Option<Imp>>,
+    }
+
+    fn states() -> &'static Mutex<HashMap<usize, Arc<DropState>>> {
+        static STATES: OnceLock<Mutex<HashMap<usize, Arc<DropState>>>> = OnceLock::new();
+        STATES.get_or_init(Mutex::default)
+    }
+
+    fn originals() -> &'static Mutex<Originals> {
+        static ORIGINALS: OnceLock<Mutex<Originals>> = OnceLock::new();
+        ORIGINALS.get_or_init(Mutex::default)
+    }
+
+    fn selector(name: &'static CStr) -> Sel {
+        unsafe { sel_registerName(name.as_ptr()) }
+    }
+
+    unsafe fn send0(object: Id, selector: Sel) -> Id {
+        let send: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(object, selector) }
+    }
+
+    unsafe fn send1(object: Id, selector: Sel, arg: Id) -> Id {
+        let send: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { send(object, selector, arg) }
+    }
+
+    unsafe fn install_method(
+        class: Class,
+        selector: Sel,
+        implementation: Imp,
+        encoding: &'static CStr,
+    ) -> Option<Imp> {
+        let method = unsafe { class_getInstanceMethod(class, selector) };
+        let inherited = if method.is_null() {
+            None
+        } else {
+            Some(unsafe { method_getImplementation(method) })
+        };
+        if unsafe { class_addMethod(class, selector, implementation, encoding.as_ptr()) } {
+            inherited
+        } else if method.is_null() {
+            None
+        } else {
+            let current = unsafe { method_getImplementation(method) };
+            if current == implementation {
+                None
+            } else {
+                Some(unsafe { method_setImplementation(method, implementation) })
+            }
+        }
+        .filter(|imp| !imp.is_null())
+    }
+
+    /// # Safety
+    /// `ns_view` must be a live AppKit `NSView` object.
+    pub unsafe fn install(ns_view: *mut c_void, drop_state: Arc<DropState>, is_standalone: bool) {
+        if !is_standalone || ns_view.is_null() {
+            return;
+        }
+        let class = unsafe { object_getClass(ns_view) };
+        if class.is_null() {
+            return;
+        }
+        let class_key = class as usize;
+        let enter = selector(c"draggingEntered:");
+        let exit = selector(c"draggingExited:");
+        let perform = selector(c"performDragOperation:");
+
+        {
+            let mut originals = originals().lock();
+            if !originals.entered.contains_key(&class_key) {
+                let entered = unsafe {
+                    install_method(class, enter, dragging_entered as *const () as Imp, c"Q@:@")
+                };
+                let exited = unsafe {
+                    install_method(class, exit, dragging_exited as *const () as Imp, c"v@:@")
+                };
+                let performed = unsafe {
+                    install_method(
+                        class,
+                        perform,
+                        perform_drag_operation as *const () as Imp,
+                        c"c@:@",
+                    )
+                };
+                originals.entered.insert(class_key, entered);
+                originals.exited.insert(class_key, exited);
+                originals.perform.insert(class_key, performed);
+            }
+        }
+        states().lock().insert(ns_view as usize, drop_state);
+
+        // NSArray/NSString return autoreleased objects; AppKit retains registered types.
+        unsafe {
+            let ns_array = objc_getClass(c"NSArray".as_ptr());
+            let types = {
+                let array_with_object: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                    std::mem::transmute(objc_msgSend as *const ());
+                array_with_object(
+                    ns_array,
+                    selector(c"arrayWithObject:"),
+                    NSPasteboardTypeFileURL,
+                )
+            };
+            let register: unsafe extern "C" fn(Id, Sel, Id) =
+                std::mem::transmute(objc_msgSend as *const ());
+            register(ns_view, selector(c"registerForDraggedTypes:"), types);
+        }
+    }
+
+    unsafe extern "C" fn dragging_entered(view: Id, sel: Sel, sender: Id) -> usize {
+        let state = states().lock().get(&(view as usize)).cloned();
+        if let Some(state) = state {
+            let pasteboard = unsafe { send0(sender, selector(c"draggingPasteboard")) };
+            let types = unsafe {
+                let array_class = objc_getClass(c"NSArray".as_ptr());
+                let array_with_object: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                    std::mem::transmute(objc_msgSend as *const ());
+                array_with_object(
+                    array_class,
+                    selector(c"arrayWithObject:"),
+                    NSPasteboardTypeFileURL,
+                )
+            };
+            let available =
+                unsafe { send1(pasteboard, selector(c"availableTypeFromArray:"), types) };
+            if !available.is_null() {
+                state.set_hovering(true);
+                state.request_repaint();
+                return 1;
+            }
+            state.set_hovering(false);
+            state.request_repaint();
+            return 0;
+        }
+        unsafe { call_original_entered(view, sel, sender) }
+    }
+
+    unsafe extern "C" fn dragging_exited(view: Id, sel: Sel, sender: Id) {
+        if let Some(state) = states().lock().get(&(view as usize)).cloned() {
+            state.set_hovering(false);
+            state.request_repaint();
+        } else {
+            unsafe { call_original_exited(view, sel, sender) };
+        }
+    }
+
+    unsafe extern "C" fn perform_drag_operation(view: Id, sel: Sel, sender: Id) -> i8 {
+        let Some(state) = states().lock().get(&(view as usize)).cloned() else {
+            return unsafe { call_original_perform(view, sel, sender) };
+        };
+        let pasteboard = unsafe { send0(sender, selector(c"draggingPasteboard")) };
+        let url_string = unsafe {
+            send1(
+                pasteboard,
+                selector(c"stringForType:"),
+                NSPasteboardTypeFileURL,
+            )
+        };
+        if !url_string.is_null() {
+            let ns_url = unsafe { objc_getClass(c"NSURL".as_ptr()) };
+            let url = unsafe { send1(ns_url, selector(c"URLWithString:"), url_string) };
+            let path = unsafe { send0(url, selector(c"path")) };
+            if !path.is_null() {
+                let utf8 = unsafe { send0(path, selector(c"UTF8String")) } as *const c_char;
+                if !utf8.is_null() {
+                    let path = PathBuf::from(
+                        unsafe { CStr::from_ptr(utf8) }
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                    if is_supported_drop_path(&path) {
+                        state.push_paths([path]);
+                    }
+                }
+            }
+        }
+        state.set_hovering(false);
+        state.request_repaint();
+        1
+    }
+
+    unsafe fn call_original_entered(view: Id, sel: Sel, sender: Id) -> usize {
+        let class = unsafe { object_getClass(view) } as usize;
+        let imp = originals().lock().entered.get(&class).copied().flatten();
+        imp.map_or(0, |imp| unsafe {
+            std::mem::transmute::<Imp, DraggingEntered>(imp)(view, sel, sender)
+        })
+    }
+
+    unsafe fn call_original_exited(view: Id, sel: Sel, sender: Id) {
+        let class = unsafe { object_getClass(view) } as usize;
+        let imp = originals().lock().exited.get(&class).copied().flatten();
+        if let Some(imp) = imp {
+            unsafe { std::mem::transmute::<Imp, DraggingExited>(imp)(view, sel, sender) };
+        }
+    }
+
+    unsafe fn call_original_perform(view: Id, sel: Sel, sender: Id) -> i8 {
+        let class = unsafe { object_getClass(view) } as usize;
+        let imp = originals().lock().perform.get(&class).copied().flatten();
+        imp.map_or(0, |imp| unsafe {
+            std::mem::transmute::<Imp, PerformDragOperation>(imp)(view, sel, sender)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_state_queues_and_drains_paths() {
+        let state = DropState::default();
+        state.push_paths([PathBuf::from("first.wav"), PathBuf::from("second.mid")]);
+
+        assert_eq!(
+            state.take_paths(),
+            [PathBuf::from("first.wav"), PathBuf::from("second.mid")]
+        );
+        assert!(state.take_paths().is_empty());
+    }
+
+    #[test]
+    fn drop_state_hover_flag_toggles() {
+        let state = DropState::default();
+
+        assert!(!state.is_hovering());
+        state.set_hovering(true);
+        assert!(state.is_hovering());
+        state.set_hovering(false);
+        assert!(!state.is_hovering());
+    }
+
+    #[test]
+    fn drop_state_ignores_unsupported_extensions_helper() {
+        for path in [
+            "audio.wav",
+            "audio.MP3",
+            "audio.flac",
+            "audio.ogg",
+            "notes.mid",
+            "notes.MIDI",
+        ] {
+            assert!(is_supported_drop_path(Path::new(path)), "{path}");
+        }
+        for path in ["image.png", "notes.txt", "no-extension"] {
+            assert!(!is_supported_drop_path(Path::new(path)), "{path}");
+        }
+    }
+}
