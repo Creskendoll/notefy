@@ -336,25 +336,13 @@ impl NotefyUi {
             let _ = menu_rects;
 
             if snapshot.reanalysis_pending_confirm {
-                ui.horizontal(|ui| {
-                    ui.label("Settings changed — re-analyze audio and discard manual edits?");
-                    let confirm = ui.button("Re-analyze (discard edits)");
-                    #[cfg(test)]
-                    {
-                        reanalysis_buttons.0 = confirm.rect;
-                    }
-                    if confirm.clicked() {
-                        actions.confirm_reanalysis = true;
-                    }
-                    let dismiss = ui.button("Keep edits");
-                    #[cfg(test)]
-                    {
-                        reanalysis_buttons.1 = dismiss.rect;
-                    }
-                    if dismiss.clicked() {
-                        actions.dismiss_reanalysis = true;
-                    }
-                });
+                let buttons = draw_reanalysis_banner(ui, &mut actions);
+                #[cfg(test)]
+                {
+                    reanalysis_buttons = buttons;
+                }
+                #[cfg(not(test))]
+                let _ = buttons;
             }
             #[cfg(test)]
             {
@@ -378,21 +366,34 @@ impl NotefyUi {
                     .rect_filled(sep_rect, egui::CornerRadius::ZERO, theme::GRID);
             }
 
+            draw_piano_header(ui, &mut self.state, &mut actions);
+
             let render_now = snapshot.now_sec;
             let avail = ui.available_size();
             // The Guitar Tab header bar is always visible; expanding adds the staff body.
             let collapsed_h = theme::TAB_HEADER_HEIGHT + 1.0;
-            let tab_h = if self.state.show_tab {
-                clamped_tab_height(self.state.tab_height, avail.y).max(collapsed_h)
+            let (timeline_h, tab_h) = if self.state.show_piano {
+                let tab_h = if self.state.show_tab {
+                    clamped_tab_height(self.state.tab_height, avail.y).max(collapsed_h)
+                } else {
+                    collapsed_h
+                }
+                .min(avail.y.max(0.0));
+                ((avail.y - tab_h).max(0.0), tab_h)
             } else {
-                collapsed_h
+                // Collapsed Piano Roll: only the ruler and scrollbar stay above the Tab panel.
+                let timeline_h =
+                    (theme::RULER_HEIGHT + theme::SCROLLBAR_HEIGHT).min(avail.y.max(0.0));
+                let tab_h = if self.state.show_tab {
+                    (avail.y - timeline_h).max(0.0)
+                } else {
+                    collapsed_h.min((avail.y - timeline_h).max(0.0))
+                };
+                (timeline_h, tab_h)
             };
-            let tab_h = tab_h.min(avail.y.max(0.0));
             let top_left = ui.cursor().min;
-            let timeline_rect = egui::Rect::from_min_size(
-                top_left,
-                egui::vec2(avail.x, (avail.y - tab_h).max(0.0)),
-            );
+            let timeline_rect =
+                egui::Rect::from_min_size(top_left, egui::vec2(avail.x, timeline_h.max(0.0)));
             ui.scope_builder(egui::UiBuilder::new().max_rect(timeline_rect), |ui| {
                 timeline::show(ui, snapshot, &mut self.state, render_now, dt, &mut actions);
             });
@@ -405,8 +406,9 @@ impl NotefyUi {
                     tab::show(ui, snapshot, &mut self.state, &mut actions);
                 });
 
-                // Splitter only while expanded; registered last so it owns the pointer.
-                if tab_h > collapsed_h {
+                // Splitter only while both panels are expanded; registered last so it owns the
+                // pointer.
+                if self.state.show_piano && tab_h > collapsed_h {
                     let splitter_rect = egui::Rect::from_center_size(
                         egui::pos2(tab_rect.center().x, tab_rect.top()),
                         egui::vec2(avail.x, theme::TAB_SPLITTER_HIT_HEIGHT),
@@ -535,6 +537,91 @@ fn clamped_tab_height(requested: f32, avail_y: f32) -> f32 {
         theme::TAB_PANEL_HEIGHT
     };
     requested.clamp(theme::TAB_MIN_PANEL_HEIGHT, max_h)
+}
+
+/// Yellow warning banner for a pending re-analysis; returns `(confirm, dismiss)` rects for tests.
+fn draw_reanalysis_banner(ui: &mut egui::Ui, actions: &mut UiActions) -> (egui::Rect, egui::Rect) {
+    let banner = egui::Frame::NONE
+        .fill(theme::WARNING_BANNER_BG)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Settings changed — re-analyze audio and discard manual edits?",
+                    )
+                    .color(theme::TUNE_AMBER)
+                    .strong(),
+                );
+                let confirm = ui.add(destructive_button("Re-analyze (discard edits)"));
+                let confirm = with_hand_cursor(ui, confirm);
+                if confirm.clicked() {
+                    actions.confirm_reanalysis = true;
+                }
+                let dismiss = ui.add(primary_button("Keep edits"));
+                let dismiss = with_hand_cursor(ui, dismiss);
+                if dismiss.clicked() {
+                    actions.dismiss_reanalysis = true;
+                }
+                (confirm.rect, dismiss.rect)
+            })
+            .inner
+        });
+    let rect = banner.response.rect;
+    ui.painter().line_segment(
+        [
+            egui::Pos2::new(rect.left(), rect.bottom() - 0.5),
+            egui::Pos2::new(rect.right(), rect.bottom() - 0.5),
+        ],
+        egui::Stroke::new(1.0_f32, theme::TUNE_AMBER),
+    );
+    banner.inner
+}
+
+/// Collapsible `"Piano Roll"` header above the ruler; emits the one-frame `toggle_piano` pulse.
+fn draw_piano_header(ui: &mut egui::Ui, state: &mut NotefyViewState, actions: &mut UiActions) {
+    let width = ui.available_width();
+    if width <= 0.0 || ui.available_height() <= 0.0 {
+        return;
+    }
+    let (header_rect, _) = ui.allocate_exact_size(
+        egui::vec2(width, theme::PIANO_HEADER_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(header_rect);
+    painter.rect_filled(header_rect, egui::CornerRadius::ZERO, theme::PANEL_BG);
+    painter.line_segment(
+        [
+            egui::Pos2::new(header_rect.left(), header_rect.bottom() - 0.5),
+            egui::Pos2::new(header_rect.right(), header_rect.bottom() - 0.5),
+        ],
+        egui::Stroke::new(1.0_f32, theme::GRID),
+    );
+
+    let row = header_rect.shrink2(egui::vec2(8.0, 1.0));
+    let heading_width = 112.0_f32.min(row.width());
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+            row.min,
+            egui::vec2(heading_width, row.height()),
+        )),
+        |ui| {
+            let header = egui::CollapsingHeader::new("Piano Roll")
+                .id_salt("notefy_piano_roll")
+                .open(Some(state.show_piano))
+                .show(ui, |_| {});
+            #[cfg(test)]
+            {
+                state.last_piano_toggle_rect = header.header_response.rect;
+            }
+            let header = with_hand_cursor(ui, header.header_response);
+            if header.clicked() {
+                actions.toggle_piano = true;
+            }
+        },
+    );
 }
 
 /// Slim top menu bar with the `File` submenu (`Open Audio...`, `Export MIDI...`), the

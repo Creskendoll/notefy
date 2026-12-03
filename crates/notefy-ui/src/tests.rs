@@ -158,6 +158,37 @@ fn hover_cursor(
     cursor
 }
 
+/// Flattened paint shapes of one frame, so tests can assert fill/stroke colours.
+fn frame_shapes(
+    ctx: &egui::Context,
+    ui_state: &mut NotefyUi,
+    snapshot: &VisualizerSnapshot<'_>,
+    screen_rect: egui::Rect,
+) -> Vec<egui::Shape> {
+    fn flatten(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| flatten(s, out)),
+            other => out.push(other),
+        }
+    }
+    let raw = egui::RawInput {
+        screen_rect: Some(screen_rect),
+        ..Default::default()
+    };
+    let out = ctx.run(raw, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let _ = ui_state.show(ui, snapshot);
+            });
+    });
+    let mut shapes = Vec::new();
+    for clipped in out.shapes {
+        flatten(clipped.shape, &mut shapes);
+    }
+    shapes
+}
+
 fn base_snapshot<'a>(now_sec: f64) -> VisualizerSnapshot<'a> {
     VisualizerSnapshot {
         current_pitch: Some(PitchEstimate {
@@ -471,7 +502,7 @@ fn dropped_file_populates_ui_actions() {
 }
 
 #[test]
-fn follow_host_button_emits_one_frame_toggle_pulse() {
+fn record_button_emits_one_frame_toggle_pulse() {
     let ctx = egui::Context::default();
     apply_theme(&ctx);
     let mut ui_state = NotefyUi::new();
@@ -482,15 +513,44 @@ fn follow_host_button_emits_one_frame_toggle_pulse() {
     let record = ui_state.last_menu_rects.record;
     assert!(record.width() > 0.0, "Record button must exist");
 
+    // The old top-bar Play/Stop text button is gone: nothing sits between Record and Auto-Focus.
+    let gap = ui_state.last_menu_rects.auto_focus.left() - record.right();
+    assert!(
+        gap > 0.0 && gap < 20.0,
+        "no Play/Stop text button between Record and Auto-Focus (gap {gap})"
+    );
+    let between = egui::pos2(record.right() + gap * 0.5, record.center().y);
+    let act = click_at(&ctx, &mut ui_state, &snap, rect, between);
+    assert!(
+        !act.toggle_playback,
+        "gap between Record and Auto-Focus must not hold a playback button"
+    );
+
     let act = click_at(&ctx, &mut ui_state, &snap, rect, record.center());
     assert!(act.toggle_record);
 
     let next = run_frame(&ctx, &mut ui_state, &snap, rect, vec![]);
     assert!(!next.toggle_record, "toggle is a one-frame pulse");
+
+    // Space toggles playback even while Record is armed.
+    let events = note_events();
+    let mut snap = note_snapshot(&events);
+    snap.record_armed = true;
+    let space = run_frame(
+        &ctx,
+        &mut ui_state,
+        &snap,
+        rect,
+        vec![key_event(egui::Key::Space, egui::Modifiers::NONE)],
+    );
+    assert!(
+        space.toggle_playback,
+        "Space must play while Record is armed"
+    );
 }
 
 #[test]
-fn standalone_hides_follow_host_button() {
+fn standalone_hides_record_button() {
     let ctx = egui::Context::default();
     apply_theme(&ctx);
     let mut ui_state = NotefyUi::new();
@@ -2659,4 +2719,191 @@ fn reanalysis_banner_emits_confirm_and_dismiss() {
     let _ = run_frame(&ctx, &mut ui, &snapshot, rect, vec![]);
     let dismiss = ui.last_reanalysis_buttons.1;
     assert!(click_at(&ctx, &mut ui, &snapshot, rect, dismiss.center()).dismiss_reanalysis);
+}
+
+#[test]
+fn reanalysis_warning_banner_uses_amber_styling_spacing_and_hand_cursor() {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let mut snapshot = base_snapshot(0.0);
+    snapshot.reanalysis_pending_confirm = true;
+
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = NotefyUi::new();
+    let shapes = frame_shapes(&ctx, &mut ui, &snapshot, rect);
+
+    let filled = |fill: egui::Color32| -> Vec<egui::Rect> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Banner fill and its 1 px amber bottom border.
+    let banner_fill = filled(theme::WARNING_BANNER_BG);
+    assert!(
+        banner_fill
+            .iter()
+            .any(|r| r.width() > 800.0 && r.height() > 20.0),
+        "warning banner must use WARNING_BANNER_BG across the bar: {banner_fill:?}"
+    );
+    let banner_rect = *banner_fill
+        .iter()
+        .find(|r| r.width() > 800.0 && r.height() > 20.0)
+        .expect("banner rect");
+    assert!(
+        shapes.iter().any(|s| match s {
+            egui::Shape::LineSegment { points, stroke } => {
+                stroke.color == theme::TUNE_AMBER
+                    && stroke.width == 1.0
+                    && (points[0].y - (banner_rect.bottom() - 0.5)).abs() < 0.5
+            }
+            _ => false,
+        }),
+        "banner must paint a 1 px TUNE_AMBER bottom border"
+    );
+    assert!(
+        filled(theme::TUNE_AMBER).is_empty(),
+        "text must not fill rects"
+    );
+
+    // Amber warning text.
+    assert!(
+        shapes.iter().any(|s| match s {
+            egui::Shape::Text(t) =>
+                t.galley.text().contains("Settings changed")
+                    && t.galley
+                        .job
+                        .sections
+                        .iter()
+                        .any(|sec| sec.format.color == theme::TUNE_AMBER),
+            _ => false,
+        }),
+        "warning text must render in TUNE_AMBER"
+    );
+
+    // Destructive / primary button fills.
+    assert!(
+        !filled(theme::BTN_DESTRUCTIVE_BG).is_empty(),
+        "Re-analyze button must use the destructive fill"
+    );
+    assert!(
+        !filled(theme::BTN_PRIMARY_BG).is_empty(),
+        "Keep edits button must use the primary fill"
+    );
+
+    // Spacing and hover cursors.
+    let (confirm, dismiss) = ui.last_reanalysis_buttons;
+    assert!(
+        dismiss.left() - confirm.right() >= 6.0,
+        "buttons need >= 6 px horizontal gap: {confirm:?} {dismiss:?}"
+    );
+    for pos in [confirm.center(), dismiss.center()] {
+        assert_eq!(
+            hover_cursor(&ctx, &mut ui, &snapshot, rect, pos),
+            egui::CursorIcon::PointingHand,
+            "hovering a banner button must show a pointing hand"
+        );
+    }
+
+    // Narrow viewport wraps without NaN or zero-sized buttons.
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = NotefyUi::new();
+    let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 300.0));
+    let _ = run_frame(&ctx, &mut ui, &snapshot, narrow, vec![]);
+    for r in [ui.last_reanalysis_buttons.0, ui.last_reanalysis_buttons.1] {
+        assert!(
+            r.width() > 0.0 && r.height() > 0.0 && r.min.x.is_finite() && r.min.y.is_finite(),
+            "narrow banner button must stay clickable: {r:?}"
+        );
+    }
+}
+
+#[test]
+fn piano_roll_header_toggles_and_expanded_tab_fills_freed_height() {
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+    let mut ui = tab_ui(); // Guitar Tab expanded.
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let snap = tab_snapshot(&[]);
+
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    let header = ui.state.last_piano_toggle_rect;
+    assert!(
+        header.width() > 0.0 && header.height() > 0.0,
+        "Piano Roll header must render: {header:?}"
+    );
+    assert!(ui.show_piano(), "Piano Roll defaults to expanded");
+    assert!(
+        header.height() <= theme::PIANO_HEADER_HEIGHT,
+        "header must fit the 24 px bar: {header:?}"
+    );
+    assert_eq!(
+        hover_cursor(&ctx, &mut ui, &snap, rect, header.center()),
+        egui::CursorIcon::PointingHand,
+        "Piano Roll header hover must show a pointing hand"
+    );
+    let post_hud = rect.height() - ui.state.last_ruler_rect.top();
+    assert!(
+        ui.state.last_tab_rect.height() <= post_hud * theme::TAB_MAX_HEIGHT_FRAC + 1.0,
+        "expanded Piano Roll keeps the clamped Tab height"
+    );
+
+    // Click emits a one-frame pulse; the host owns the flip.
+    let act = click_at(&ctx, &mut ui, &snap, rect, header.center());
+    assert!(act.toggle_piano);
+    assert!(ui.show_piano(), "click must not flip show_piano locally");
+    let next = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    assert!(!next.toggle_piano, "toggle is a one-frame pulse");
+
+    // Host collapses: Guitar Tab reclaims the freed height (no 60% cap, no splitter).
+    ui.set_show_piano(false);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    let post_hud = rect.height() - ui.state.last_ruler_rect.top();
+    let tab_rect = ui.state.last_tab_rect;
+    assert!(
+        tab_rect.height() > post_hud * theme::TAB_MAX_HEIGHT_FRAC,
+        "collapsed Piano Roll must let Tab exceed 60% of post-HUD {post_hud}: {tab_rect:?}"
+    );
+    assert!(
+        (tab_rect.height() - (rect.bottom() - tab_rect.top())).abs() <= 1.0,
+        "Tab must fill the remaining height: {tab_rect:?}"
+    );
+    assert_ne!(
+        hover_cursor(
+            &ctx,
+            &mut ui,
+            &snap,
+            rect,
+            egui::pos2(tab_rect.center().x, tab_rect.top())
+        ),
+        egui::CursorIcon::ResizeVertical,
+        "splitter must be inert while Piano Roll is collapsed"
+    );
+
+    // Both panels collapsed: headers, ruler and scrollbar stack without overlap.
+    ui.set_show_tab(false);
+    let _ = run_frame(&ctx, &mut ui, &snap, rect, vec![]);
+    let piano_header = ui.state.last_piano_toggle_rect;
+    let ruler = ui.state.last_ruler_rect;
+    let tab_header = ui.state.last_tab_toggle_rect;
+    let tab_panel = ui.state.last_tab_rect;
+    assert!(piano_header.width() > 0.0 && ruler.height() > 0.0);
+    assert!(tab_header.width() > 0.0 && tab_panel.height() > 0.0);
+    assert!(
+        (tab_panel.height() - (theme::TAB_HEADER_HEIGHT + 1.0)).abs() < 0.5,
+        "collapsed Tab is only its header: {tab_panel:?}"
+    );
+    assert!(
+        piano_header.bottom() <= ruler.top() && ruler.bottom() <= tab_panel.top(),
+        "headers and ruler must not overlap: {piano_header:?} {ruler:?} {tab_panel:?}"
+    );
+    assert!(
+        ui.state.last_scrollbar_rect.width() > 0.0,
+        "scrollbar stays visible when both panels are collapsed"
+    );
 }
