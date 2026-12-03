@@ -972,7 +972,7 @@ fn clicking_note_block_emits_audition_note() {
 }
 
 #[test]
-fn clicking_empty_canvas_emits_none() {
+fn clicking_empty_canvas_creates_note_and_auditions() {
     let ctx = egui::Context::default();
     apply_theme(&ctx);
     let mut ui = NotefyUi::new();
@@ -1000,7 +1000,19 @@ fn clicking_empty_canvas_emits_none() {
     );
 
     let act = click_at(&ctx, &mut ui, &snapshot, rect, pos);
-    assert!(act.audition_note.is_none());
+    match act.note_edit {
+        Some(NoteEditAction::Create {
+            midi,
+            start_sec,
+            end_sec,
+        }) => {
+            assert_eq!(midi, 69);
+            assert!((start_sec - 1.0).abs() < 0.05, "start={start_sec}");
+            assert!((end_sec - 1.25).abs() < 0.05, "end={end_sec}");
+        }
+        other => panic!("expected Create, got {other:?}"),
+    }
+    assert_eq!(act.audition_note.map(|e| e.midi), Some(69));
     assert!(ui.state.last_clicked.is_none());
 }
 

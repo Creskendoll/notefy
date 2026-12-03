@@ -7,6 +7,12 @@ use notefy_dsp::{NoteEvent, NoteInfo};
 
 use crate::{theme, NotefyViewState};
 
+pub const NOTE_EDGE_GRAB_PX: f32 = 6.0;
+pub const NOTE_MIN_RESIZE_WIDTH_PX: f32 = 14.0;
+pub const DEFAULT_NEW_NOTE_SEC: f64 = 0.25;
+pub const MIN_EDIT_NOTE_SEC: f64 = 0.020;
+pub const DRAG_THRESHOLD_PX: f32 = 4.0;
+
 // ---- span / time sanitizing -------------------------------------------------
 
 /// Clamp horizontal span to `[MIN_WINDOW_SEC, MAX_WINDOW_SEC]`; invalid -> default.
@@ -215,6 +221,41 @@ pub(crate) fn midi_to_y(midi: f32, lo: f32, hi: f32, rect: Rect) -> f32 {
     let rows = (hi - lo) + 1.0;
     let t = (midi - (lo - 0.5)) / rows;
     rect.bottom() - t * rect.height()
+}
+
+/// Exact inverse of `midi_to_y`, rounded to nearest and clamped to `0..=127`.
+pub fn y_to_midi(y: f32, rect: Rect, lo_midi: f32, hi_midi: f32) -> u8 {
+    let (lo, hi) = sanitize_range(lo_midi, hi_midi);
+    if !y.is_finite() || !rect.height().is_finite() || rect.height() <= 0.0 {
+        return ((lo + hi) * 0.5).round().clamp(0.0, 127.0) as u8;
+    }
+    let rows = (hi - lo) + 1.0;
+    let t = (rect.bottom() - y) / rect.height();
+    (lo - 0.5 + t * rows).round().clamp(0.0, 127.0) as u8
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteHitZone {
+    Body,
+    LeftEdge,
+    RightEdge,
+}
+
+/// Which part of a note block `pos` hits; `None` outside `note_rect`.
+pub fn hit_test_note_zone(pos: Pos2, note_rect: Rect) -> Option<NoteHitZone> {
+    if !note_rect.contains(pos) {
+        return None;
+    }
+    if note_rect.width() <= NOTE_MIN_RESIZE_WIDTH_PX {
+        return Some(NoteHitZone::Body);
+    }
+    if pos.x - note_rect.min.x <= NOTE_EDGE_GRAB_PX {
+        return Some(NoteHitZone::LeftEdge);
+    }
+    if note_rect.max.x - pos.x <= NOTE_EDGE_GRAB_PX {
+        return Some(NoteHitZone::RightEdge);
+    }
+    Some(NoteHitZone::Body)
 }
 
 /// Return the contiguous chronological subslice overlapping `[view_end - view_span, view_end]`.
@@ -818,4 +859,69 @@ pub(crate) fn hit_test_note(
     rect: Rect,
 ) -> Option<NoteEvent> {
     hit_test(events, pos, view_end_sec, view_span_sec, lo, hi, rect).map(|i| events[i])
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::*;
+
+    fn vp_rect() -> Rect {
+        Rect::from_min_size(Pos2::new(48.0, 120.0), egui::vec2(800.0, 400.0))
+    }
+
+    #[test]
+    fn y_to_midi_roundtrips_midi_to_y() {
+        let r = vp_rect();
+        for midi in 48..=72u8 {
+            let y = midi_to_y(midi as f32, 48.0, 72.0, r);
+            assert_eq!(y_to_midi(y, r, 48.0, 72.0), midi);
+        }
+    }
+
+    #[test]
+    fn y_to_midi_clamps_to_0_127() {
+        let r = vp_rect();
+        assert_eq!(y_to_midi(r.top() - 1_000_000.0, r, 48.0, 72.0), 127);
+        assert_eq!(y_to_midi(r.bottom() + 1_000_000.0, r, 48.0, 72.0), 0);
+        assert!(y_to_midi(f32::NAN, r, 48.0, 72.0) <= 127);
+    }
+
+    #[test]
+    fn hit_test_note_zone_edges_and_body() {
+        let rect = Rect::from_min_size(Pos2::new(100.0, 0.0), egui::vec2(100.0, 20.0));
+        assert_eq!(
+            hit_test_note_zone(Pos2::new(100.0, 10.0), rect),
+            Some(NoteHitZone::LeftEdge)
+        );
+        assert_eq!(
+            hit_test_note_zone(Pos2::new(106.0, 10.0), rect),
+            Some(NoteHitZone::LeftEdge)
+        );
+        assert_eq!(
+            hit_test_note_zone(Pos2::new(200.0, 10.0), rect),
+            Some(NoteHitZone::RightEdge)
+        );
+        assert_eq!(
+            hit_test_note_zone(Pos2::new(194.0, 10.0), rect),
+            Some(NoteHitZone::RightEdge)
+        );
+        assert_eq!(
+            hit_test_note_zone(Pos2::new(150.0, 10.0), rect),
+            Some(NoteHitZone::Body)
+        );
+        assert_eq!(hit_test_note_zone(Pos2::new(99.0, 10.0), rect), None);
+    }
+
+    #[test]
+    fn hit_test_note_zone_narrow_note_is_body_only() {
+        let rect = Rect::from_min_size(Pos2::new(100.0, 0.0), egui::vec2(14.0, 20.0));
+        assert_eq!(
+            hit_test_note_zone(Pos2::new(100.0, 10.0), rect),
+            Some(NoteHitZone::Body)
+        );
+        assert_eq!(
+            hit_test_note_zone(Pos2::new(114.0, 10.0), rect),
+            Some(NoteHitZone::Body)
+        );
+    }
 }

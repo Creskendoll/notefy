@@ -988,3 +988,301 @@ fn seek_bar_click_and_drag_emits_seek_to_sec() {
         .expect("drag must emit seek_to_sec");
     assert!((t - 9.0).abs() < 0.05, "drag seek to {t}");
 }
+
+// ---- Piano-roll note editing (headless egui) ----
+
+fn piano_snapshot<'a>(events: &'a [NoteEvent]) -> crate::VisualizerSnapshot<'a> {
+    crate::VisualizerSnapshot {
+        current_pitch: None,
+        active_note: None,
+        active_notes: &[],
+        events,
+        now_sec: 10.0,
+        accidental_style: notefy_dsp::AccidentalStyle::Sharps,
+        follow_host: true,
+        loading: None,
+        is_playing: false,
+        reanalysis_pending_confirm: false,
+        external_file_hovering: false,
+    }
+}
+
+fn piano_setup<'a>(
+    events: &'a [NoteEvent],
+) -> (
+    egui::Context,
+    crate::NotefyUi,
+    Rect,
+    crate::VisualizerSnapshot<'a>,
+) {
+    let ctx = egui::Context::default();
+    let mut ui = crate::NotefyUi::new();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+    let snapshot = piano_snapshot(events);
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.0));
+    ui.state.auto_focus = false;
+    ui.state.follow_live = false;
+    ui.state.manual_view = true;
+    ui.state.view = (48.0, 72.0);
+    ui.state.view_span_sec = 10.0;
+    ui.state.view_start_sec = 0.0;
+    let _ = crate::tests::run_frame_at(&ctx, &mut ui, &snapshot, screen, vec![], Some(0.05));
+    assert!(ui.state.last_canvas_rect.width() > 0.0);
+    (ctx, ui, screen, snapshot)
+}
+
+fn piano_pos(canvas: Rect, t: f64, midi: u8) -> Pos2 {
+    Pos2::new(
+        time_to_x(t, 10.0, 10.0, canvas),
+        midi_to_y(midi as f32, 48.0, 72.0, canvas),
+    )
+}
+
+fn piano_primary(pos: Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+fn piano_drag(
+    ctx: &egui::Context,
+    ui: &mut crate::NotefyUi,
+    snapshot: &crate::VisualizerSnapshot<'_>,
+    screen: Rect,
+    start: Pos2,
+    end: Pos2,
+    base: f64,
+) -> crate::UiActions {
+    let _ = crate::tests::run_frame_at(
+        ctx,
+        ui,
+        snapshot,
+        screen,
+        vec![egui::Event::PointerMoved(start)],
+        Some(base),
+    );
+    let _ = crate::tests::run_frame_at(
+        ctx,
+        ui,
+        snapshot,
+        screen,
+        vec![egui::Event::PointerMoved(start), piano_primary(start, true)],
+        Some(base + 0.1),
+    );
+    let _ = crate::tests::run_frame_at(
+        ctx,
+        ui,
+        snapshot,
+        screen,
+        vec![egui::Event::PointerMoved(end)],
+        Some(base + 0.2),
+    );
+    crate::tests::run_frame_at(
+        ctx,
+        ui,
+        snapshot,
+        screen,
+        vec![egui::Event::PointerMoved(end), piano_primary(end, false)],
+        Some(base + 0.3),
+    )
+}
+
+#[test]
+fn piano_click_empty_creates_note() {
+    let events: [NoteEvent; 0] = [];
+    let (ctx, mut ui, screen, snapshot) = piano_setup(&events);
+    let pos = piano_pos(ui.state.last_canvas_rect, 2.0, 60);
+    let act = crate::tests::click_at(&ctx, &mut ui, &snapshot, screen, pos);
+    match act.note_edit {
+        Some(crate::NoteEditAction::Create {
+            midi,
+            start_sec,
+            end_sec,
+        }) => {
+            assert_eq!(midi, 60);
+            assert!((start_sec - 2.0).abs() < 0.05, "start={start_sec}");
+            assert!((end_sec - 2.25).abs() < 0.05, "end={end_sec}");
+        }
+        other => panic!("expected Create, got {other:?}"),
+    }
+    assert_eq!(act.audition_note.map(|e| e.midi), Some(60));
+}
+
+#[test]
+fn piano_drag_body_moves_note() {
+    let events = [mk_event(1, 60, 2.0, 4.0, false)];
+    let (ctx, mut ui, screen, snapshot) = piano_setup(&events);
+    let canvas = ui.state.last_canvas_rect;
+    let act = piano_drag(
+        &ctx,
+        &mut ui,
+        &snapshot,
+        screen,
+        piano_pos(canvas, 3.0, 60),
+        piano_pos(canvas, 4.0, 64),
+        1.0,
+    );
+    match act.note_edit {
+        Some(crate::NoteEditAction::Update {
+            id,
+            midi,
+            start_sec,
+            end_sec,
+        }) => {
+            assert_eq!(id, 1);
+            assert_eq!(midi, 64);
+            assert!((start_sec - 3.0).abs() < 0.05, "start={start_sec}");
+            assert!((end_sec - 5.0).abs() < 0.05, "end={end_sec}");
+        }
+        other => panic!("expected Update, got {other:?}"),
+    }
+    assert_eq!(act.audition_note.map(|e| e.midi), Some(64));
+}
+
+#[test]
+fn piano_drag_edges_resize_note_with_min_duration() {
+    let events = [mk_event(1, 60, 2.0, 4.0, false)];
+    let (ctx, mut ui, screen, snapshot) = piano_setup(&events);
+    let canvas = ui.state.last_canvas_rect;
+
+    // Right edge: 4.0 -> 6.0.
+    let act = piano_drag(
+        &ctx,
+        &mut ui,
+        &snapshot,
+        screen,
+        piano_pos(canvas, 4.0, 60),
+        piano_pos(canvas, 6.0, 60),
+        1.0,
+    );
+    match act.note_edit {
+        Some(crate::NoteEditAction::Update {
+            id,
+            start_sec,
+            end_sec,
+            ..
+        }) => {
+            assert_eq!(id, 1);
+            assert!((start_sec - 2.0).abs() < 0.05, "start={start_sec}");
+            assert!((end_sec - 6.0).abs() < 0.05, "end={end_sec}");
+        }
+        other => panic!("expected right-edge Update, got {other:?}"),
+    }
+
+    // Left edge: 2.0 -> 3.0.
+    let act = piano_drag(
+        &ctx,
+        &mut ui,
+        &snapshot,
+        screen,
+        piano_pos(canvas, 2.0, 60),
+        piano_pos(canvas, 3.0, 60),
+        2.0,
+    );
+    match act.note_edit {
+        Some(crate::NoteEditAction::Update {
+            id,
+            start_sec,
+            end_sec,
+            ..
+        }) => {
+            assert_eq!(id, 1);
+            assert!((start_sec - 3.0).abs() < 0.05, "start={start_sec}");
+            assert!((end_sec - 4.0).abs() < 0.05, "end={end_sec}");
+        }
+        other => panic!("expected left-edge Update, got {other:?}"),
+    }
+
+    // Min duration: right edge dragged before the start clamps to start + 0.020.
+    let act = piano_drag(
+        &ctx,
+        &mut ui,
+        &snapshot,
+        screen,
+        piano_pos(canvas, 4.0, 60),
+        piano_pos(canvas, 1.0, 60),
+        3.0,
+    );
+    match act.note_edit {
+        Some(crate::NoteEditAction::Update { end_sec, .. }) => {
+            assert!((end_sec - 2.02).abs() < 0.05, "end={end_sec}")
+        }
+        other => panic!("expected min-duration Update, got {other:?}"),
+    }
+}
+
+#[test]
+fn piano_drag_left_edge_on_short_note_near_zero_does_not_panic() {
+    let events = [mk_event(1, 60, 0.0, 0.01, false)];
+    let (ctx, mut ui, screen, snapshot) = piano_setup(&events);
+    // Zoom in so the 10 ms note is wider than 14 px and edge-resizable.
+    ui.state.view_span_sec = 0.5;
+    ui.state.view_start_sec = 0.0;
+    let canvas = ui.state.last_canvas_rect;
+    let pos = |t: f64, midi: u8| {
+        Pos2::new(
+            time_to_x(t, 0.5, 0.5, canvas),
+            midi_to_y(midi as f32, 48.0, 72.0, canvas),
+        )
+    };
+    let act = piano_drag(
+        &ctx,
+        &mut ui,
+        &snapshot,
+        screen,
+        pos(0.002, 60),
+        pos(0.2, 60),
+        1.0,
+    );
+    match act.note_edit {
+        Some(crate::NoteEditAction::Update {
+            id,
+            start_sec,
+            end_sec,
+            ..
+        }) => {
+            assert_eq!(id, 1);
+            assert!(start_sec.abs() < 0.01, "start={start_sec}");
+            assert!((end_sec - 0.01).abs() < 0.01, "end={end_sec}");
+        }
+        other => panic!("expected left-edge Update, got {other:?}"),
+    }
+}
+
+#[test]
+fn piano_active_note_cannot_be_edited() {
+    let events = [mk_event(1, 60, 2.0, 4.0, true)];
+    let (ctx, mut ui, screen, snapshot) = piano_setup(&events);
+    let canvas = ui.state.last_canvas_rect;
+    let act = piano_drag(
+        &ctx,
+        &mut ui,
+        &snapshot,
+        screen,
+        piano_pos(canvas, 3.0, 60),
+        piano_pos(canvas, 4.0, 64),
+        1.0,
+    );
+    assert!(
+        act.note_edit.is_none(),
+        "active note must not edit: {:?}",
+        act.note_edit
+    );
+}
+
+#[test]
+fn piano_simple_click_still_auditions() {
+    let events = [mk_event(1, 60, 2.0, 4.0, false)];
+    let (ctx, mut ui, screen, snapshot) = piano_setup(&events);
+    let pos = piano_pos(ui.state.last_canvas_rect, 3.0, 60);
+    let act = crate::tests::click_at(&ctx, &mut ui, &snapshot, screen, pos);
+    assert!(
+        act.note_edit.is_none(),
+        "click must not edit: {:?}",
+        act.note_edit
+    );
+    assert_eq!(act.audition_note.map(|e| e.id), Some(1));
+}
