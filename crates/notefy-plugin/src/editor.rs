@@ -473,6 +473,7 @@ pub fn create(
                             .ui
                             .set_show_confidence_meter(state.params.show_confidence_meter.value());
                         state.ui.set_show_tab(state.params.show_tab.value());
+                        state.ui.set_show_piano(state.params.show_piano.value());
                         state.ui.set_tab_variant(tab_variant_param_to_idx(
                             state.params.tab_variant.value(),
                         ));
@@ -507,12 +508,19 @@ pub fn create(
                         settings::sync_pipeline(&state.params, &mut pipeline, &state.shared);
                     }
 
-                    if !standalone && actions.toggle_follow_host {
+                    if !standalone && actions.toggle_record {
                         let next = !state.params.sync_transport.value();
                         setter.begin_set_parameter(&state.params.sync_transport);
                         setter.set_parameter(&state.params.sync_transport, next);
                         setter.end_set_parameter(&state.params.sync_transport);
                         settings::sync_pipeline(&state.params, &mut pipeline, &state.shared);
+                    }
+
+                    if actions.toggle_piano {
+                        let next = !state.params.show_piano.value();
+                        setter.begin_set_parameter(&state.params.show_piano);
+                        setter.set_parameter(&state.params.show_piano, next);
+                        setter.end_set_parameter(&state.params.show_piano);
                     }
 
                     if actions.toggle_tab {

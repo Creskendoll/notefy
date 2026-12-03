@@ -451,7 +451,7 @@ mod tests {
             events: &[],
             now_sec: 1.0,
             accidental_style: AccidentalStyle::Sharps,
-            follow_host: false,
+            record_armed: false,
             loading: None,
             is_playing: false,
             reanalysis_pending_confirm: false,

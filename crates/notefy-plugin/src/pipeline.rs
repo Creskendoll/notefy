@@ -343,7 +343,7 @@ impl UiPipeline {
             events: self.history.events(),
             now_sec: self.playhead_sec,
             accidental_style: self.config.accidental_style,
-            follow_host: self.follow_host,
+            record_armed: self.follow_host,
             loading: self.loading.clone(),
             is_playing,
             reanalysis_pending_confirm: false,

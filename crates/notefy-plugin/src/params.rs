@@ -64,7 +64,7 @@ pub struct NotefyParams {
     #[id = "accidental"]
     pub accidental_style: EnumParam<AccidentalStyleParam>,
 
-    /// Follow the host's Play/Pause transport: pause capture and freeze the timeline while stopped.
+    /// Arm sound-triggered recording: capture on note input, auto-stop after silence.
     #[id = "sync_transport"]
     pub sync_transport: BoolParam,
 
@@ -74,6 +74,10 @@ pub struct NotefyParams {
 
     #[id = "show_tab"]
     pub show_tab: BoolParam,
+
+    /// Show the Piano Roll panel; collapsing keeps only the ruler and scrollbar.
+    #[id = "show_piano"]
+    pub show_piano: BoolParam,
 
     #[id = "tab_variant"]
     pub tab_variant: IntParam,
@@ -153,9 +157,10 @@ impl NotefyParams {
             .with_unit(" s")
             .with_value_to_string(formatters::v2s_f32_rounded(1)),
             accidental_style: EnumParam::new("Accidentals", accidental_style),
-            sync_transport: BoolParam::new("Follow Host", true),
+            sync_transport: BoolParam::new("Record", true),
             show_confidence_meter: BoolParam::new("Show Confidence Meter", false),
             show_tab: BoolParam::new("Show Guitar Tab", false),
+            show_piano: BoolParam::new("Show Piano Roll", true),
             tab_variant: IntParam::new("Tab Variation", 1, IntRange::Linear { min: 1, max: 3 }),
             max_voices: IntParam::new(
                 "Max Voices",
@@ -183,7 +188,7 @@ impl NotefyParams {
 
     #[cfg(test)]
     pub(crate) fn with_sync_transport(mut self, enabled: bool) -> Self {
-        self.sync_transport = BoolParam::new("Follow Host", enabled);
+        self.sync_transport = BoolParam::new("Record", enabled);
         self
     }
 
@@ -232,7 +237,7 @@ mod tests {
             .map(|(id, ptr, _group)| (id, ptr))
             .collect();
 
-        assert_eq!(map.len(), 11, "expected exactly 11 host parameters");
+        assert_eq!(map.len(), 12, "expected exactly 12 host parameters");
 
         // (id, display_name, default, min, max, unit)
         let float_specs = [
@@ -290,7 +295,7 @@ mod tests {
             .get("sync_transport")
             .expect("missing param id sync_transport");
         unsafe {
-            assert_eq!(sync_ptr.name(), "Follow Host");
+            assert_eq!(sync_ptr.name(), "Record");
             assert_eq!(sync_ptr.default_plain_value(), 1.0);
         }
         assert!(params.sync_transport.value());
@@ -310,6 +315,13 @@ mod tests {
             assert_eq!(show_tab_ptr.default_plain_value(), 0.0);
         }
         assert!(!params.show_tab.value());
+
+        let show_piano_ptr = map.get("show_piano").expect("missing param id show_piano");
+        unsafe {
+            assert_eq!(show_piano_ptr.name(), "Show Piano Roll");
+            assert_eq!(show_piano_ptr.default_plain_value(), 1.0);
+        }
+        assert!(params.show_piano.value());
 
         let tab_variant_ptr = map
             .get("tab_variant")
@@ -379,6 +391,8 @@ mod tests {
             ("show_confidence", 1.0), // On
             ("show_tab", 0.0),        // Off
             ("show_tab", 1.0),        // On
+            ("show_piano", 0.0),      // Collapsed
+            ("show_piano", 1.0),      // Expanded
             ("tab_variant", 1.0),
             ("tab_variant", 2.0),
             ("tab_variant", 3.0),

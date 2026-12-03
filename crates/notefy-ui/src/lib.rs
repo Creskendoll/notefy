@@ -36,8 +36,8 @@ pub struct VisualizerSnapshot<'a> {
     pub now_sec: f64,
     /// Labels use this.
     pub accidental_style: AccidentalStyle,
-    /// Host transport sync (`sync_transport` parameter).
-    pub follow_host: bool,
+    /// Arm sound-triggered recording (`sync_transport` parameter).
+    pub record_armed: bool,
     /// Present while an opened or dragged-in audio file is being processed.
     pub loading: Option<LoadingProgress>,
     /// True while polyphonic timeline playback is running.
@@ -109,10 +109,12 @@ pub struct UiActions {
     pub seek_to_sec: Option<f64>,
     /// User right-clicked a completed note; the host removes it from its history.
     pub delete_note_id: Option<u64>,
-    /// User clicked the top-bar `Follow Host` toggle; the host flips `sync_transport`.
-    pub toggle_follow_host: bool,
+    /// User clicked the top-bar `Record` toggle; the host flips `sync_transport`.
+    pub toggle_record: bool,
     /// User clicked the top-bar `Tab` toggle; the host flips `show_tab`.
     pub toggle_tab: bool,
+    /// User toggled the `Piano Roll` header; the host flips `show_piano`.
+    pub toggle_piano: bool,
     /// User clicked tab variation button `i` (0-based).
     pub select_tab_variant: Option<usize>,
     /// Instrument-management request emitted by the Tab panel.
@@ -146,6 +148,8 @@ pub(crate) struct NotefyViewState {
     pub(crate) auto_focus: bool,
     pub(crate) standalone: bool,
     pub(crate) show_tab: bool,
+    /// Vertical space for the Piano Roll; collapsing keeps the ruler and scrollbar.
+    pub(crate) show_piano: bool,
     /// User-dragged Guitar Tab height; clamped on render.
     pub(crate) tab_height: f32,
     pub(crate) tab_variant: usize,
@@ -163,6 +167,12 @@ pub(crate) struct NotefyViewState {
     pub(crate) last_ruler_rect: egui::Rect,
     #[cfg(test)]
     pub(crate) last_reset_seek_rect: egui::Rect,
+    #[cfg(test)]
+    #[allow(dead_code)] // Written by the ruler play button (Wave 1B).
+    pub(crate) last_play_rect: egui::Rect,
+    #[cfg(test)]
+    #[allow(dead_code)] // Written by the Piano Roll header (Wave 1C).
+    pub(crate) last_piano_toggle_rect: egui::Rect,
     #[cfg(test)]
     pub(crate) last_offscreen_rects: timeline::OffscreenIndicatorRects,
     #[cfg(test)]
@@ -194,6 +204,7 @@ impl NotefyViewState {
             auto_focus: true,
             standalone: false,
             show_tab: false,
+            show_piano: true,
             tab_height: theme::TAB_PANEL_HEIGHT,
             tab_variant: 0,
             tab_cache: tab::TabCache::new(),
@@ -208,6 +219,10 @@ impl NotefyViewState {
             last_ruler_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             last_reset_seek_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_play_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_piano_toggle_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             last_offscreen_rects: timeline::OffscreenIndicatorRects::default(),
             #[cfg(test)]
@@ -235,12 +250,11 @@ struct MenuRects {
     export: egui::Rect,
     copy_midi: egui::Rect,
     auto_focus: egui::Rect,
-    follow_host: egui::Rect,
+    record: egui::Rect,
     clear: egui::Rect,
     accidental: egui::Rect,
     loading_bar: egui::Rect,
     loading_fill: egui::Rect,
-    playback: egui::Rect,
 }
 
 impl MenuRects {
@@ -251,12 +265,11 @@ impl MenuRects {
         export: egui::Rect::NOTHING,
         copy_midi: egui::Rect::NOTHING,
         auto_focus: egui::Rect::NOTHING,
-        follow_host: egui::Rect::NOTHING,
+        record: egui::Rect::NOTHING,
         clear: egui::Rect::NOTHING,
         accidental: egui::Rect::NOTHING,
         loading_bar: egui::Rect::NOTHING,
         loading_fill: egui::Rect::NOTHING,
-        playback: egui::Rect::NOTHING,
     };
 }
 
@@ -297,7 +310,6 @@ impl NotefyUi {
                     && !i.modifiers.command
                     && !i.modifiers.alt
                     && !i.modifiers.shift
-                    && (self.state.standalone || !snapshot.follow_host)
                     && !snapshot.events.is_empty()
                 {
                     actions.toggle_playback = true;
@@ -461,6 +473,14 @@ impl NotefyUi {
         self.state.show_tab
     }
 
+    pub fn set_show_piano(&mut self, show: bool) {
+        self.state.show_piano = show;
+    }
+
+    pub fn show_piano(&self) -> bool {
+        self.state.show_piano
+    }
+
     pub fn set_tab_variant(&mut self, variant: usize) {
         self.state.tab_variant = variant.min(notefy_dsp::tab::MAX_TAB_VARIANTS.saturating_sub(1));
     }
@@ -483,11 +503,19 @@ impl NotefyUi {
 }
 
 /// Pointing-hand cursor on hovered, enabled controls (`File` / top-bar buttons).
-fn with_hand_cursor(ui: &egui::Ui, resp: egui::Response) -> egui::Response {
+pub(crate) fn with_hand_cursor(ui: &egui::Ui, resp: egui::Response) -> egui::Response {
     if resp.enabled() && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+pub(crate) fn primary_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(text).fill(theme::BTN_PRIMARY_BG)
+}
+
+pub(crate) fn destructive_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(text).fill(theme::BTN_DESTRUCTIVE_BG)
 }
 
 /// Effective Guitar Tab height: `requested` clamped to
@@ -510,7 +538,7 @@ fn clamped_tab_height(requested: f32, avail_y: f32) -> f32 {
 }
 
 /// Slim top menu bar with the `File` submenu (`Open Audio...`, `Export MIDI...`), the
-/// `Follow Host` transport toggle and the `Auto-Focus` camera toggle.
+/// `Record` toggle and the `Auto-Focus` camera toggle.
 fn draw_menu_bar(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
@@ -539,10 +567,8 @@ fn draw_menu_bar(
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
 
                 let file = ui.menu_button("File", |ui| {
-                    let open = ui.add(
-                        egui::Button::new("Open Audio...")
-                            .shortcut_text(shortcut_label("O")),
-                    );
+                    let open = ui
+                        .add(egui::Button::new("Open Audio...").shortcut_text(shortcut_label("O")));
                     let open = with_hand_cursor(ui, open);
                     rects.open = open.rect;
                     if open.clicked() {
@@ -558,8 +584,7 @@ fn draw_menu_bar(
                     }
                     let export = ui.add_enabled(
                         !snapshot.events.is_empty(),
-                        egui::Button::new("Export MIDI...")
-                            .shortcut_text(shortcut_label("S")),
+                        egui::Button::new("Export MIDI...").shortcut_text(shortcut_label("S")),
                     );
                     let export = with_hand_cursor(ui, export);
                     rects.export = export.rect;
@@ -568,10 +593,7 @@ fn draw_menu_bar(
                         ui.close_menu();
                     }
                     let copy = ui
-                        .add_enabled(
-                            !snapshot.events.is_empty(),
-                            egui::Button::new("Copy MIDI"),
-                        )
+                        .add_enabled(!snapshot.events.is_empty(), egui::Button::new("Copy MIDI"))
                         .on_hover_text(COPY_MIDI_TOOLTIP)
                         .on_disabled_hover_text(COPY_MIDI_TOOLTIP);
                     let copy = with_hand_cursor(ui, copy);
@@ -585,15 +607,15 @@ fn draw_menu_bar(
 
                 if !state.standalone {
                     ui.separator();
-                    let fh = ui
-                        .selectable_label(snapshot.follow_host, "Follow Host")
+                    let record = ui
+                        .selectable_label(snapshot.record_armed, "Record")
                         .on_hover_text(
-                            "Sync recording with DAW transport; when off, auto-records on note input and stops after the configured silence timeout",
-                        );
-                    let fh = with_hand_cursor(ui, fh);
-                    rects.follow_host = fh.rect;
-                    if fh.clicked() {
-                        actions.toggle_follow_host = true;
+                        "Arm sound-triggered recording; stops after the configured silence timeout",
+                    );
+                    let record = with_hand_cursor(ui, record);
+                    rects.record = record.rect;
+                    if record.clicked() {
+                        actions.toggle_record = true;
                     }
                 }
 
@@ -637,18 +659,6 @@ fn draw_menu_bar(
                     actions.toggle_accidental_style = true;
                 }
 
-                ui.separator();
-                let play_label = if snapshot.is_playing { "Stop" } else { "Play" };
-                let playback = ui.add_enabled(
-                    (state.standalone || !snapshot.follow_host) && !snapshot.events.is_empty(),
-                    egui::Button::new(play_label),
-                );
-                let playback = with_hand_cursor(ui, playback);
-                rects.playback = playback.rect;
-                if playback.clicked() {
-                    actions.toggle_playback = true;
-                }
-
                 let Some(loading) = &snapshot.loading else {
                     return;
                 };
@@ -670,7 +680,11 @@ fn draw_menu_bar(
                         let painter = ui.painter();
                         painter.rect_filled(bar_rect, egui::CornerRadius::same(2), theme::BG);
                         if p > 0.0 {
-                            painter.rect_filled(fill_rect, egui::CornerRadius::same(2), theme::ACCENT);
+                            painter.rect_filled(
+                                fill_rect,
+                                egui::CornerRadius::same(2),
+                                theme::ACCENT,
+                            );
                         }
                         painter.rect_stroke(
                             bar_rect,
@@ -681,14 +695,10 @@ fn draw_menu_bar(
                         rects.loading_bar = bar_rect;
                         rects.loading_fill = fill_rect;
                         ui.label(
-                            egui::RichText::new(format!(
-                                "{} {:.0}%",
-                                loading.label,
-                                p * 100.0
-                            ))
-                            .monospace()
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
+                            egui::RichText::new(format!("{} {:.0}%", loading.label, p * 100.0))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
                         );
                     } else {
                         ui.label(

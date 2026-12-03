@@ -5,27 +5,15 @@ use notefy_dsp::tab::{
 };
 use notefy_dsp::AccidentalStyle;
 
-use crate::{theme, InstrumentAction, NotefyViewState, UiActions, VisualizerSnapshot};
+use crate::{
+    destructive_button, primary_button, theme, with_hand_cursor, InstrumentAction, NotefyViewState,
+    UiActions, VisualizerSnapshot,
+};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StringEditorState {
     pub(crate) prompt: NamePrompt,
     pub(crate) error: Option<String>,
-}
-
-fn primary_button(text: &str) -> egui::Button<'_> {
-    egui::Button::new(text).fill(theme::BTN_PRIMARY_BG)
-}
-
-fn destructive_button(text: &str) -> egui::Button<'_> {
-    egui::Button::new(text).fill(theme::BTN_DESTRUCTIVE_BG)
-}
-
-fn with_hand_cursor(ui: &egui::Ui, resp: egui::Response) -> egui::Response {
-    if resp.enabled() && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
 }
 
 #[derive(Debug, Clone, Default)]
