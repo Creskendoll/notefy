@@ -67,7 +67,16 @@ impl NoteHistory {
             prev.is_active = false;
         }
 
-        self.events.push_back(ev);
+        if self
+            .events
+            .back()
+            .is_some_and(|b| b.start_sec > ev.start_sec)
+        {
+            let idx = self.events.partition_point(|e| e.start_sec <= ev.start_sec);
+            self.events.insert(idx, ev);
+        } else {
+            self.events.push_back(ev);
+        }
         self.evict_over_cap();
     }
 
@@ -540,6 +549,19 @@ mod tests {
         assert_eq!(evs[1].end_sec, 1.5);
         assert!(evs[2].is_active);
         assert_eq!(evs[2].start_sec, 1.5);
+    }
+
+    #[test]
+    fn begin_event_preserves_sorted_order_with_manual_notes() {
+        let mut h = NoteHistory::new_permanent();
+        h.insert_manual_note(manual(0, 64, 10.0, 10.5)).unwrap();
+        h.begin_event(mk_event(2, 5.0, 6.0));
+        h.insert_manual_note(manual(0, 62, 7.0, 7.5)).unwrap();
+
+        let evs = h.events();
+        let starts: Vec<f64> = evs.iter().map(|e| e.start_sec).collect();
+        assert_eq!(starts, vec![5.0, 7.0, 10.0]);
+        assert!(evs.windows(2).all(|w| w[0].start_sec <= w[1].start_sec));
     }
 
     #[test]

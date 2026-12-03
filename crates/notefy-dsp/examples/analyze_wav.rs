@@ -153,12 +153,15 @@ fn main() {
     let mut out = BufWriter::new(stdout.lock());
 
     if notes_mode {
-        let config = TrackerConfig::default();
+        let config = TrackerConfig {
+            max_voices,
+            ..TrackerConfig::default()
+        };
         let mut tracker = NoteTracker::new(sample_rate, config);
         let mut history = NoteHistory::new(usize::MAX, f64::INFINITY);
 
         feed_detector(&mut detector, &interleaved, channels, |frame| {
-            tracker.process(&frame.primary_estimate(), &mut history);
+            tracker.process_frame(&frame, &mut history);
         });
         tracker.finish(&mut history);
 
