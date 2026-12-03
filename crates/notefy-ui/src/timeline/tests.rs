@@ -1430,6 +1430,51 @@ fn collapsed_piano_keeps_ruler_play_button_and_scrollbar_visible() {
 }
 
 #[test]
+fn collapsed_timeline_fits_exact_ruler_plus_scrollbar_height() {
+    let ctx = egui::Context::default();
+    let events = [mk_event(1, 60, 0.0, 10.0, false)];
+    let snapshot = corner_snapshot(&events, false);
+    let mut state = test_state();
+    state.show_piano = false;
+    let mut actions = crate::UiActions::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 520.0));
+
+    let raw = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                // Wave 1C allocates exactly RULER_HEIGHT + SCROLLBAR_HEIGHT when collapsed.
+                let timeline_rect = Rect::from_min_size(
+                    ui.min_rect().min,
+                    egui::vec2(
+                        screen.width(),
+                        theme::RULER_HEIGHT + theme::SCROLLBAR_HEIGHT,
+                    ),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(timeline_rect), |ui| {
+                    super::show(ui, &snapshot, &mut state, 20.0, 1.0 / 60.0, &mut actions);
+                });
+            });
+    });
+
+    assert_eq!(state.last_canvas_rect, Rect::NOTHING);
+    assert!(
+        (state.last_ruler_rect.height() - theme::RULER_HEIGHT).abs() <= 0.5,
+        "ruler={:?}",
+        state.last_ruler_rect
+    );
+    assert!(
+        (state.last_scrollbar_rect.height() - theme::SCROLLBAR_HEIGHT).abs() <= 0.5,
+        "scrollbar={:?}",
+        state.last_scrollbar_rect
+    );
+}
+
+#[test]
 fn collapsed_piano_tiny_viewport_does_not_panic() {
     let ctx = egui::Context::default();
     let mut ui = crate::NotefyUi::new();

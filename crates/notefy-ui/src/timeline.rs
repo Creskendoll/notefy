@@ -315,6 +315,10 @@ pub(crate) fn show(
     dt: f32,
     actions: &mut crate::UiActions,
 ) {
+    // Ruler and scrollbar must consume the exact allocated height when the Piano Roll is
+    // collapsed (34 px), so no inter-widget spacing may eat into it.
+    ui.spacing_mut().item_spacing.y = 0.0;
+
     let avail = ui.available_size();
     if avail.x <= 0.0 || avail.y <= 1.0 {
         return;
@@ -338,8 +342,13 @@ pub(crate) fn show(
         return;
     }
 
-    // Reserve bottom strip for the horizontal scrollbar.
-    let scrollbar_h = theme::SCROLLBAR_HEIGHT.min((avail.y - 1.0).max(0.0));
+    // Reserve bottom strip for the horizontal scrollbar. Collapsed mode is handed exactly
+    // `RULER_HEIGHT + SCROLLBAR_HEIGHT`, so it must not leave a padding row behind.
+    let scrollbar_h = if state.show_piano {
+        theme::SCROLLBAR_HEIGHT.min((avail.y - 1.0).max(0.0))
+    } else {
+        theme::SCROLLBAR_HEIGHT.min(avail.y.max(0.0))
+    };
 
     // The pitch gutter and note grid only exist while the Piano Roll is expanded; the ruler
     // and scrollbar stay visible when it is collapsed.
