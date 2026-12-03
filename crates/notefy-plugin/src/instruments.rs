@@ -79,9 +79,38 @@ impl InstrumentStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let tmp = path.with_extension("tmp");
+        let tmp = path.with_file_name(format!(
+            "instruments.{}.{}.tmp",
+            std::process::id(),
+            self.revision
+        ));
         std::fs::write(&tmp, self.library.to_json())?;
         std::fs::rename(&tmp, path)
+    }
+
+    /// Import custom instruments another instance saved after this store loaded.
+    fn merge_disk_custom_entries(&mut self, deleted_id: Option<&str>) {
+        let Some(path) = &self.config_path else {
+            return;
+        };
+        let Ok(json) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let disk = InstrumentLibrary::from_json_lossy(&json);
+        let active_id = self.library.active_id().to_owned();
+        for entry in disk.custom_entries() {
+            if deleted_id == Some(entry.id.as_str()) || self.library.find(&entry.id).is_some() {
+                continue;
+            }
+            // shortcut: imported entries get a fresh local id; tunings merge, ids stay instance-local.
+            let _ = self.library.save_new(
+                &entry.profile.name,
+                entry.profile.strings.clone(),
+                entry.profile.max_fret,
+            );
+        }
+        // save_new selects the imported entry; keep the caller's selection.
+        self.library.select(&active_id).ok();
     }
 
     pub fn apply_action(
@@ -94,13 +123,13 @@ impl InstrumentStore {
             InstrumentAction::Select { id } => {
                 let entry = self.library.select(&id)?;
                 self.working_profile = entry.profile;
-                library_mutated = true;
             }
             InstrumentAction::SaveAsNew {
                 name,
                 strings,
                 max_fret,
             } => {
+                self.merge_disk_custom_entries(None);
                 let entry = self.library.save_new(&name, strings, max_fret)?;
                 self.working_profile = entry.profile;
                 library_mutated = true;
@@ -110,11 +139,13 @@ impl InstrumentStore {
                 strings,
                 max_fret,
             } => {
+                self.merge_disk_custom_entries(None);
                 let entry = self.library.update_custom(&id, strings, max_fret)?;
                 self.working_profile = entry.profile;
                 library_mutated = true;
             }
             InstrumentAction::RenameCustom { id, new_name } => {
+                self.merge_disk_custom_entries(None);
                 let was_active = self.library.active_id() == id;
                 let entry = self.library.rename_custom(&id, &new_name)?;
                 if was_active {
@@ -123,6 +154,7 @@ impl InstrumentStore {
                 library_mutated = true;
             }
             InstrumentAction::DeleteCustom { id } => {
+                self.merge_disk_custom_entries(Some(&id));
                 let was_active = self.library.active_id() == id;
                 self.library.delete_custom(&id)?;
                 if was_active {
@@ -277,5 +309,190 @@ mod tests {
 
         std::fs::remove_dir_all(missing.parent().unwrap()).ok();
         std::fs::remove_dir_all(corrupt.parent().unwrap()).ok();
+    }
+
+    fn tmp_files(config_path: &std::path::Path) -> Vec<String> {
+        let Some(dir) = config_path.parent() else {
+            return Vec::new();
+        };
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.ends_with(".tmp"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn entry_names(store: &InstrumentStore) -> Vec<String> {
+        store
+            .entries()
+            .iter()
+            .map(|entry| entry.profile.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn two_instances_do_not_clobber_custom_instruments() {
+        let path = temp_config_path("two-instances");
+        let persisted_a = parking_lot::RwLock::new(String::new());
+        let persisted_b = parking_lot::RwLock::new(String::new());
+        let mut a = InstrumentStore::load(Some(path.clone()), "");
+        let mut b = InstrumentStore::load(Some(path.clone()), "");
+
+        a.apply_action(
+            InstrumentAction::SaveAsNew {
+                name: "Drop D".to_owned(),
+                strings: vec![64, 59, 55, 50, 45, 38],
+                max_fret: 24,
+            },
+            &persisted_a,
+        )
+        .unwrap();
+        b.apply_action(
+            InstrumentAction::Select {
+                id: "builtin:bass-4".to_owned(),
+            },
+            &persisted_b,
+        )
+        .unwrap();
+        b.apply_action(
+            InstrumentAction::SaveAsNew {
+                name: "Open G".to_owned(),
+                strings: vec![62, 59, 55, 50, 45, 43],
+                max_fret: 24,
+            },
+            &persisted_b,
+        )
+        .unwrap();
+
+        let names = entry_names(&InstrumentStore::load(Some(path.clone()), ""));
+        assert!(names.iter().any(|name| name == "Drop D"));
+        assert!(names.iter().any(|name| name == "Open G"));
+        assert!(tmp_files(&path).is_empty());
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn select_and_edit_working_do_not_overwrite_disk() {
+        let path = temp_config_path("no-write-select");
+        let persisted_a = parking_lot::RwLock::new(String::new());
+        let persisted_b = parking_lot::RwLock::new(String::new());
+        let mut a = InstrumentStore::load(Some(path.clone()), "");
+        a.apply_action(
+            InstrumentAction::SaveAsNew {
+                name: "Drop D".to_owned(),
+                strings: vec![64, 59, 55, 50, 45, 38],
+                max_fret: 24,
+            },
+            &persisted_a,
+        )
+        .unwrap();
+
+        // B saves after A loaded, so only a merge can keep this entry on disk.
+        let mut b = InstrumentStore::load(Some(path.clone()), "");
+        b.apply_action(
+            InstrumentAction::SaveAsNew {
+                name: "Open G".to_owned(),
+                strings: vec![62, 59, 55, 50, 45, 43],
+                max_fret: 24,
+            },
+            &persisted_b,
+        )
+        .unwrap();
+
+        a.apply_action(
+            InstrumentAction::Select {
+                id: "builtin:bass-4".to_owned(),
+            },
+            &persisted_a,
+        )
+        .unwrap();
+        a.apply_action(
+            InstrumentAction::EditWorking {
+                strings: vec![64, 59, 55, 50, 45, 36],
+                max_fret: 22,
+            },
+            &persisted_a,
+        )
+        .unwrap();
+        assert_eq!(a.working_profile().strings, vec![64, 59, 55, 50, 45, 36]);
+
+        let names = entry_names(&InstrumentStore::load(Some(path.clone()), ""));
+        assert!(names.iter().any(|name| name == "Drop D"));
+        assert!(names.iter().any(|name| name == "Open G"));
+        assert!(tmp_files(&path).is_empty());
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn update_rename_delete_custom_roundtrip() {
+        let path = temp_config_path("crud-roundtrip");
+        let persisted = parking_lot::RwLock::new(String::new());
+        let mut store = InstrumentStore::load(Some(path.clone()), "");
+        store
+            .apply_action(
+                InstrumentAction::SaveAsNew {
+                    name: "Drop C".to_owned(),
+                    strings: vec![62, 57, 53, 48, 43, 36],
+                    max_fret: 24,
+                },
+                &persisted,
+            )
+            .unwrap();
+        let id = store.active_id().to_owned();
+        assert_eq!(id, "custom:1");
+
+        store
+            .apply_action(
+                InstrumentAction::UpdateCustom {
+                    id: id.clone(),
+                    strings: vec![62, 57, 53, 48, 43, 34],
+                    max_fret: 22,
+                },
+                &persisted,
+            )
+            .unwrap();
+        let reloaded = InstrumentStore::load(Some(path.clone()), "");
+        let entry = reloaded
+            .entries()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .unwrap();
+        assert_eq!(entry.profile.strings, vec![62, 57, 53, 48, 43, 34]);
+        assert_eq!(entry.profile.max_fret, 22);
+
+        store
+            .apply_action(
+                InstrumentAction::RenameCustom {
+                    id: id.clone(),
+                    new_name: "Drop C#".to_owned(),
+                },
+                &persisted,
+            )
+            .unwrap();
+        let reloaded = InstrumentStore::load(Some(path.clone()), "");
+        let entry = reloaded
+            .entries()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .unwrap();
+        assert_eq!(entry.profile.name, "Drop C#");
+
+        store
+            .apply_action(
+                InstrumentAction::DeleteCustom { id: id.clone() },
+                &persisted,
+            )
+            .unwrap();
+        let reloaded = InstrumentStore::load(Some(path.clone()), "");
+        assert!(reloaded.entries().iter().all(|entry| entry.id != id));
+        assert!(tmp_files(&path).is_empty());
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }
