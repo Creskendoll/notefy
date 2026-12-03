@@ -1067,3 +1067,377 @@ fn tab_right_click_deletes_note() {
     );
     assert_eq!(actions.delete_note_id, Some(1));
 }
+
+fn tab_edit_state(ctx: &egui::Context) -> Option<TabEditState> {
+    ctx.data(|data| data.get_temp::<TabEditState>(Id::new("notefy_tab_edit")))
+}
+
+fn press_badge(
+    ctx: &egui::Context,
+    ui_state: &mut NotefyUi,
+    snap: &VisualizerSnapshot<'_>,
+    pos: Pos2,
+) {
+    let _ = frame(
+        ctx,
+        ui_state,
+        snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(pos),
+            pointer_button(
+                pos,
+                egui::PointerButton::Primary,
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = frame(
+        ctx,
+        ui_state,
+        snap,
+        screen_rect(),
+        vec![egui::Event::PointerMoved(pos + egui::vec2(20.0, 0.0))],
+        egui::Modifiers::NONE,
+    );
+}
+
+#[test]
+fn shrinking_string_count_mid_drag_does_not_panic() {
+    let ctx = egui::Context::default();
+    let mut ui = ui();
+    pin_view(&mut ui);
+    let events = [event(1, 40, 2.0, 4.0, false)];
+    let snap = snapshot(&events, 10.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let badge = ui.state.last_tab_badge_rects[0].1;
+    press_badge(&ctx, &mut ui, &snap, badge.center());
+    assert!(
+        tab_edit_state(&ctx).and_then(|state| state.drag).is_some(),
+        "drag should be active before the profile shrinks"
+    );
+
+    ui.state
+        .tab_cache
+        .set_profile(InstrumentProfile::bass_4_standard());
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerGone,
+            pointer_button(
+                badge.center(),
+                egui::PointerButton::Primary,
+                false,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    assert!(tab_edit_state(&ctx).and_then(|state| state.drag).is_none());
+}
+
+#[test]
+fn releasing_drag_outside_window_ends_drag() {
+    let ctx = egui::Context::default();
+    let mut ui = ui();
+    pin_view(&mut ui);
+    let events = [event(1, 64, 2.0, 4.0, false)];
+    let snap = snapshot(&events, 10.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let badge = ui.state.last_tab_badge_rects[0].1;
+    press_badge(&ctx, &mut ui, &snap, badge.center());
+    assert!(tab_edit_state(&ctx).and_then(|state| state.drag).is_some());
+
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerGone,
+            pointer_button(
+                badge.center(),
+                egui::PointerButton::Primary,
+                false,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    assert!(tab_edit_state(&ctx).and_then(|state| state.drag).is_none());
+}
+
+#[test]
+fn ctrl_plus_minus_does_not_edit_selected_tab_note() {
+    let ctx = egui::Context::default();
+    let mut ui = ui();
+    pin_view(&mut ui);
+    let events = [event(1, 64, 2.0, 4.0, false)];
+    let snap = snapshot(&events, 10.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let pos = ui.state.last_tab_badge_rects[0].1.center();
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(pos),
+            pointer_button(
+                pos,
+                egui::PointerButton::Primary,
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![pointer_button(
+            pos,
+            egui::PointerButton::Primary,
+            false,
+            egui::Modifiers::NONE,
+        )],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(
+        tab_edit_state(&ctx).and_then(|state| state.selected_note_id),
+        Some(1)
+    );
+
+    for key in [egui::Key::Plus, egui::Key::Minus] {
+        let (_, actions) = frame_actions(
+            &ctx,
+            &mut ui,
+            &snap,
+            screen_rect(),
+            vec![key_event(key)],
+            egui::Modifiers::CTRL,
+        );
+        assert!(actions.note_edit.is_none(), "ctrl+{key:?} must not edit");
+    }
+}
+
+#[test]
+fn ctrl_right_click_over_badge_zooms_without_deleting() {
+    let ctx = egui::Context::default();
+    let mut ui = ui();
+    pin_view(&mut ui);
+    let events = [event(1, 60, 2.0, 4.0, false)];
+    let snap = snapshot(&events, 10.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let pos = ui.state.last_tab_badge_rects[0].1.center();
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(pos),
+            pointer_button(
+                pos,
+                egui::PointerButton::Secondary,
+                true,
+                egui::Modifiers::CTRL,
+            ),
+        ],
+        egui::Modifiers::CTRL,
+    );
+    let (_, actions) = frame_actions(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![pointer_button(
+            pos,
+            egui::PointerButton::Secondary,
+            false,
+            egui::Modifiers::CTRL,
+        )],
+        egui::Modifiers::CTRL,
+    );
+    assert!(actions.delete_note_id.is_none());
+    assert!(ui.state.view_span_sec < 10.0);
+}
+
+#[test]
+fn wheel_over_badge_zooms_timeline() {
+    let ctx = egui::Context::default();
+    let mut ui = ui();
+    pin_view(&mut ui);
+    let events = [event(1, 60, 2.0, 4.0, false)];
+    let snap = snapshot(&events, 10.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    let pos = ui.state.last_tab_badge_rects[0].1.center();
+    let initial_span = ui.state.view_span_sec;
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                modifiers: egui::Modifiers::CTRL,
+            },
+        ],
+        egui::Modifiers::CTRL,
+    );
+    assert!(ui.state.view_span_sec < initial_span);
+}
+
+#[test]
+fn editor_rename_resets_on_switch_and_cancels_on_escape() {
+    let entry = InstrumentLibrary::builtin_entries()
+        .into_iter()
+        .find(|entry| entry.id == BUILTIN_BASS_4_ID)
+        .unwrap();
+
+    let mut switched = ui();
+    switched.state.instrument_editor.prompt = editor::NamePrompt::Rename("Old".to_owned());
+    switched.state.instrument_editor.error = Some("stale".to_owned());
+    let mut actions = UiActions::default();
+    select_instrument(&entry, &mut switched.state, &mut actions);
+    assert!(matches!(
+        switched.state.instrument_editor.prompt,
+        editor::NamePrompt::None
+    ));
+    assert!(switched.state.instrument_editor.error.is_none());
+
+    let ctx = egui::Context::default();
+    let mut editor_ui = ui();
+    editor_ui.state.instrument_editor_open = true;
+    editor_ui.state.instrument_editor.prompt = editor::NamePrompt::Rename("Old".to_owned());
+    let snap = snapshot(&[], 10.0);
+    let mut actions = UiActions::default();
+    let header = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+    let mut run_frame = |events: Vec<egui::Event>| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect()),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.memory_mut(|memory| {
+                    memory.request_focus(Id::new("tab_instrument_name"));
+                });
+                editor::show(ctx, header, &snap, &mut editor_ui.state, &mut actions);
+            },
+        );
+    };
+    run_frame(Vec::new());
+    run_frame(vec![key_event(egui::Key::Escape)]);
+    assert!(matches!(
+        editor_ui.state.instrument_editor.prompt,
+        editor::NamePrompt::None
+    ));
+}
+
+#[test]
+fn tab_culls_2000_notes_with_unsorted_manual_note() {
+    let ctx = egui::Context::default();
+    let mut ui = ui();
+    pin_view(&mut ui);
+    let mut events = Vec::with_capacity(2001);
+    events.push(event(2001, 64, 0.0, 0.1, false));
+    for id in 1..=2000u64 {
+        let start = id as f64 * 0.05;
+        events.push(event(id, 64, start, start + 0.1, false));
+    }
+    let snap = snapshot(&events, 10.0);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        Vec::new(),
+        egui::Modifiers::NONE,
+    );
+    assert!(ui.state.last_tab_badge_rects.len() <= 250);
+    let manual = ui
+        .state
+        .last_tab_badge_rects
+        .iter()
+        .find(|(id, _)| *id == 2001)
+        .map(|(_, rect)| *rect)
+        .expect("manual note at view start is painted");
+    let pos = Pos2::new(manual.left() + 1.0, manual.center().y);
+    let _ = frame(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![
+            egui::Event::PointerMoved(pos),
+            pointer_button(
+                pos,
+                egui::PointerButton::Primary,
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        egui::Modifiers::NONE,
+    );
+    let (_, actions) = frame_actions(
+        &ctx,
+        &mut ui,
+        &snap,
+        screen_rect(),
+        vec![pointer_button(
+            pos,
+            egui::PointerButton::Primary,
+            false,
+            egui::Modifiers::NONE,
+        )],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(actions.audition_note.map(|note| note.id), Some(2001));
+}
