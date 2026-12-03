@@ -303,10 +303,63 @@ fn paint_offscreen_pill(
     resp
 }
 
+/// Collapsible `Piano Roll` header, rendered under the time ruler so the ruler and its
+/// `|<` / Play buttons stay on top.
+fn draw_piano_header(
+    ui: &mut egui::Ui,
+    state: &mut NotefyViewState,
+    actions: &mut crate::UiActions,
+) {
+    let width = ui.available_width();
+    if width <= 0.0 || ui.available_height() <= 0.0 {
+        #[cfg(test)]
+        {
+            state.last_piano_toggle_rect = Rect::NOTHING;
+        }
+        return;
+    }
+
+    let (header_rect, _) = ui.allocate_exact_size(
+        egui::vec2(width, theme::PIANO_HEADER_HEIGHT),
+        Sense::hover(),
+    );
+    let painter = ui.painter_at(header_rect);
+    painter.rect_filled(header_rect, CornerRadius::ZERO, theme::PANEL_BG);
+    painter.line_segment(
+        [
+            Pos2::new(header_rect.left(), header_rect.bottom() - 0.5),
+            Pos2::new(header_rect.right(), header_rect.bottom() - 0.5),
+        ],
+        Stroke::new(1.0_f32, theme::GRID),
+    );
+
+    let mut toggle_rect = Rect::NOTHING;
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(8.0, 1.0))),
+        |ui| {
+            let header = egui::CollapsingHeader::new("Piano Roll")
+                .id_salt("notefy_piano_roll")
+                .open(Some(state.show_piano))
+                .show(ui, |_| {});
+            let resp = crate::with_hand_cursor(ui, header.header_response);
+            toggle_rect = resp.rect;
+            if resp.clicked() {
+                actions.toggle_piano = true;
+            }
+        },
+    );
+
+    #[cfg(test)]
+    {
+        state.last_piano_toggle_rect = toggle_rect;
+    }
+}
+
 // ---- main widget ------------------------------------------------------------
 
-/// Render the scrolling piano-roll timeline (ruler/seek bar + gutter + grid + blocks + playhead +
-/// hover tooltip + scrollbar). Emits the auditioned note and the seek request via `actions`.
+/// Render the scrolling piano-roll timeline (ruler/seek bar + header + gutter + grid + blocks +
+/// playhead + hover tooltip + scrollbar). Emits the auditioned note and the seek request via
+/// `actions`.
 pub(crate) fn show(
     ui: &mut egui::Ui,
     snapshot: &VisualizerSnapshot<'_>,
@@ -336,6 +389,8 @@ pub(crate) fn show(
     {
         state.last_ruler_rect = ruler_canvas;
     }
+
+    draw_piano_header(ui, state, actions);
 
     let avail = ui.available_size();
     if avail.x <= 0.0 || avail.y <= 1.0 {

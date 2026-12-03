@@ -1415,9 +1415,18 @@ fn collapsed_piano_keeps_ruler_play_button_and_scrollbar_visible() {
     assert_eq!(ui.state.last_offscreen_rects.right, Rect::NOTHING);
 
     let ruler = ui.state.last_ruler_rect;
+    let header = ui.state.last_piano_toggle_rect;
     let play = ui.state.last_play_rect;
     let scrollbar = ui.state.last_scrollbar_rect;
     assert!((ruler.height() - theme::RULER_HEIGHT).abs() <= 0.5);
+    assert!(
+        header.width() > 0.0 && header.height() > 0.0,
+        "piano header={header:?}"
+    );
+    assert!(
+        ruler.bottom() <= header.top(),
+        "ruler must sit above the Piano Roll header: ruler={ruler:?} header={header:?}"
+    );
     assert!(play.width() > 0.0 && play.height() > 0.0, "play={play:?}");
     assert!(scrollbar.width() > 0.0, "scrollbar={scrollbar:?}");
     assert!((scrollbar.height() - theme::SCROLLBAR_HEIGHT).abs() <= 0.5);
@@ -1447,12 +1456,12 @@ fn collapsed_timeline_fits_exact_ruler_plus_scrollbar_height() {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                // Wave 1C allocates exactly RULER_HEIGHT + SCROLLBAR_HEIGHT when collapsed.
+                // Wave 1C allocates exactly ruler + Piano Roll header + scrollbar when collapsed.
                 let timeline_rect = Rect::from_min_size(
                     ui.min_rect().min,
                     egui::vec2(
                         screen.width(),
-                        theme::RULER_HEIGHT + theme::SCROLLBAR_HEIGHT,
+                        theme::RULER_HEIGHT + theme::PIANO_HEADER_HEIGHT + theme::SCROLLBAR_HEIGHT,
                     ),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(timeline_rect), |ui| {
@@ -1466,6 +1475,17 @@ fn collapsed_timeline_fits_exact_ruler_plus_scrollbar_height() {
         (state.last_ruler_rect.height() - theme::RULER_HEIGHT).abs() <= 0.5,
         "ruler={:?}",
         state.last_ruler_rect
+    );
+    assert!(
+        state.last_piano_toggle_rect.width() > 0.0 && state.last_piano_toggle_rect.height() > 0.0,
+        "piano header={:?}",
+        state.last_piano_toggle_rect
+    );
+    assert!(
+        state.last_ruler_rect.bottom() <= state.last_piano_toggle_rect.top(),
+        "ruler={:?} header={:?}",
+        state.last_ruler_rect,
+        state.last_piano_toggle_rect
     );
     assert!(
         (state.last_scrollbar_rect.height() - theme::SCROLLBAR_HEIGHT).abs() <= 0.5,
