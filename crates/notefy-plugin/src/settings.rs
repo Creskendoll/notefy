@@ -338,7 +338,7 @@ mod tests {
             .with_sync_transport(false)
             .with_silence_stop(1.5);
 
-        assert_eq!(pipeline.silence_stop_sec(), 3.0);
+        assert_eq!(pipeline.silence_stop_sec(), 2.0);
         sync_pipeline(&params, &mut pipeline, &shared);
 
         assert!(!pipeline.record_armed());

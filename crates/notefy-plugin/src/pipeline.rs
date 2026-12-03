@@ -13,7 +13,7 @@ use crate::clip::{AnalyzedClip, LoadedClip};
 
 pub const RING_CAPACITY: usize = 256;
 /// Default seconds of continuous silence before auto-recording stops.
-pub const DEFAULT_SILENCE_STOP_SEC: f64 = 3.0;
+pub const DEFAULT_SILENCE_STOP_SEC: f64 = 2.0;
 /// Lock-free ring for mono live-audio capture (~1.36 s at 48 kHz).
 pub const AUDIO_CAPTURE_RING_CAPACITY: usize = 65_536;
 /// Maximum live audio retained for re-analysis.

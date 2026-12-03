@@ -136,7 +136,7 @@ fn record_armed_silence_stop_is_configurable() {
     pump_frames(&mut pipe, &mut prod, &shared, frames);
     assert!(
         pipe.snapshot().now_sec > 1.0,
-        "1.2 s silence is under the 3 s default"
+        "1.2 s silence is under the 2 s default"
     );
 
     // A 1 s threshold stops the same take; the playhead trims back to the note end.
@@ -157,8 +157,8 @@ fn record_armed_short_silence_under_limit_keeps_recording() {
 
     let note = frame_count(0.5);
     let mut frames = frames_of(Some(69), 0, note);
-    frames.extend(frames_of(None, note, frame_count(2.0)));
-    let c5_start = note + frame_count(2.0);
+    frames.extend(frames_of(None, note, frame_count(1.5)));
+    let c5_start = note + frame_count(1.5);
     frames.extend(frames_of(Some(72), c5_start, note));
     pump_frames(&mut pipe, &mut prod, &shared, frames);
 
@@ -167,7 +167,7 @@ fn record_armed_short_silence_under_limit_keeps_recording() {
     let c5 = snap.events[1];
     assert_eq!(c5.midi, 72);
     assert!(
-        (2.3..=2.7).contains(&c5.start_sec),
+        (1.8..=2.2).contains(&c5.start_sec),
         "C5 started at {}",
         c5.start_sec
     );

@@ -22,11 +22,11 @@ The top menu bar in plugin (non-standalone) mode SHALL display a selectable togg
 - **THEN** no `"Record"` button is displayed in the top menu bar
 
 ### Requirement: Sound-triggered auto-recording while Record is active
-When `"Record"` is `true` and no offline clip is loading or loaded, the plugin SHALL capture audio regardless of DAW `host_playing`. Pre-note silence MUST NOT advance the playhead. Any voiced frame (`voice_count > 0`) SHALL start recording at the playhead and auto-stop after continuous silence `>= silence_stop_sec` (default `3.0 s`, range `0.5..=10.0 s`, clamped `0.1..=60.0 s`), rewinding the playhead to the last active note within `<= 10.7 ms` at 48,000 Hz.
+When `"Record"` is `true` and no offline clip is loading or loaded, the plugin SHALL capture audio regardless of DAW `host_playing`. Pre-note silence MUST NOT advance the playhead. Any voiced frame (`voice_count > 0`) SHALL start recording at the playhead and auto-stop after continuous silence `>= silence_stop_sec` (default `2.0 s`, range `0.5..=10.0 s`, clamped `0.1..=60.0 s`), rewinding the playhead to the last active note within `<= 10.7 ms` at 48,000 Hz.
 
 #### Scenario: Voiced input triggers recording while DAW transport is stopped
-- **WHEN** `"Record"` is `true`, DAW transport `host_playing` is `false`, and a 440 Hz note is played for 400 ms at 48,000 Hz followed by 3.2 s of silence with `Silence Auto-Stop` at 3.0 s
-- **THEN** the note is recorded onto the timeline, recording auto-stops after >= 3.0 s of silence, and the playhead rewinds to the end of the recorded note
+- **WHEN** `"Record"` is `true`, DAW transport `host_playing` is `false`, and a 440 Hz note is played for 400 ms at 48,000 Hz followed by 3.2 s of silence with `Silence Auto-Stop` at 2.0 s
+- **THEN** the note is recorded onto the timeline, recording auto-stops after >= 2.0 s of silence, and the playhead rewinds to the end of the recorded note
 
 #### Scenario: Pre-note silence does not advance the playhead
 - **WHEN** `"Record"` is `true` and 2.0 s of unvoiced silence is processed at 48,000 Hz before any voiced note
@@ -37,7 +37,7 @@ When `"Record"` is `true` and no offline clip is loading or loaded, the plugin S
 - **THEN** incoming live frames and audio samples are drained and ignored without modifying the clip's notes or playhead
 
 ### Requirement: Silence Auto-Stop setting is always enabled in plugin mode
-In the Settings panel in plugin (non-standalone) mode, the `"Silence Auto-Stop"` label and slider (`0.5..=10.0 s`, step `0.1 s`, default `3.0 s`) SHALL remain enabled and interactive whether `"Record"` is `true` or `false`. In standalone mode, `"Silence Auto-Stop"` MUST remain hidden.
+In the Settings panel in plugin (non-standalone) mode, the `"Silence Auto-Stop"` label and slider (`0.5..=10.0 s`, step `0.1 s`, default `2.0 s`) SHALL remain enabled and interactive whether `"Record"` is `true` or `false`. In standalone mode, `"Silence Auto-Stop"` MUST remain hidden.
 
 #### Scenario: Silence Auto-Stop is interactive when Record is active
 - **WHEN** `"Record"` is `true` and the user opens the Settings drawer in plugin mode and adjusts the `"Silence Auto-Stop"` slider

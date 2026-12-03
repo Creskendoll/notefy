@@ -147,7 +147,7 @@ impl NotefyParams {
             .with_value_to_string(formatters::v2s_f32_rounded(0)),
             silence_stop_sec: FloatParam::new(
                 "Silence Auto-Stop",
-                3.0,
+                2.0,
                 FloatRange::Linear {
                     min: 0.5,
                     max: 10.0,
@@ -248,7 +248,7 @@ mod tests {
             (
                 "silence_auto_stop",
                 "Silence Auto-Stop",
-                3.0,
+                2.0,
                 0.5,
                 10.0,
                 " s",
