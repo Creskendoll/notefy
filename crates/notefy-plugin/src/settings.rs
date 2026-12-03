@@ -116,7 +116,7 @@ pub fn sync_pipeline(params: &NotefyParams, pipeline: &mut UiPipeline, shared: &
     if cfg != pipeline.config() {
         pipeline.set_config(cfg);
     }
-    pipeline.set_follow_host(params.sync_transport.value(), shared);
+    pipeline.set_record_armed(params.sync_transport.value(), shared);
     pipeline.set_silence_stop_sec(params.silence_stop_sec.value() as f64);
 }
 
@@ -128,7 +128,6 @@ pub fn show(
     standalone: bool,
 ) -> SettingsFeedback {
     let mut feedback = SettingsFeedback::default();
-    let follow_host = params.sync_transport.value();
     ui.ctx().data_mut(|d| {
         let mut probe = d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
         probe.silence_rect = egui::Rect::NOTHING;
@@ -187,33 +186,17 @@ pub fn show(
                             ui.end_row();
 
                             if !standalone {
-                                ui.add_enabled_ui(!follow_host, |ui| {
-                                    ui.label("Silence Auto-Stop")
-                                        .on_hover_text(
-                                            "Seconds of silence before free-play recording stops",
-                                        )
-                                        .on_disabled_hover_text(
-                                            "Disabled while Follow Host is active",
-                                        );
-                                });
-                                ui.add_enabled_ui(!follow_host, |ui| {
-                                    let resp = ui
-                                        .add(ParamSlider::for_param(
-                                            &params.silence_stop_sec,
-                                            setter,
-                                        ))
-                                        .on_disabled_hover_text(
-                                            "Disabled while Follow Host is active",
-                                        );
-                                    ui.ctx().data_mut(|d| {
-                                        let mut p = d
-                                            .get_temp::<SettingsProbe>(probe_id())
-                                            .unwrap_or_default();
-                                        p.silence_rect = resp.rect;
-                                        p.silence_enabled = resp.enabled();
-                                        d.insert_temp(probe_id(), p);
-                                    });
-                                    let _ = resp;
+                                ui.label("Silence Auto-Stop").on_hover_text(
+                                    "Seconds of silence before recording auto-stops",
+                                );
+                                let resp = ui
+                                    .add(ParamSlider::for_param(&params.silence_stop_sec, setter));
+                                ui.ctx().data_mut(|d| {
+                                    let mut p =
+                                        d.get_temp::<SettingsProbe>(probe_id()).unwrap_or_default();
+                                    p.silence_rect = resp.rect;
+                                    p.silence_enabled = resp.enabled();
+                                    d.insert_temp(probe_id(), p);
                                 });
                                 ui.end_row();
                             }
@@ -273,7 +256,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn sync_pipeline_forwards_follow_host_and_silence_stop() {
+    fn sync_pipeline_forwards_record_armed_and_silence_stop() {
         use crate::pipeline::{AudioShared, UiPipeline, RING_CAPACITY};
 
         let (_prod, cons) = rtrb::RingBuffer::new(RING_CAPACITY);
@@ -286,7 +269,7 @@ mod tests {
         assert_eq!(pipeline.silence_stop_sec(), 3.0);
         sync_pipeline(&params, &mut pipeline, &shared);
 
-        assert!(!pipeline.follow_host());
+        assert!(!pipeline.record_armed());
         assert!((pipeline.silence_stop_sec() - 1.5).abs() < 1e-4);
     }
 
@@ -578,10 +561,10 @@ mod tests {
     }
 
     #[test]
-    fn silence_auto_stop_disabled_when_follow_host_active() {
-        for follow in [true, false] {
+    fn silence_auto_stop_always_enabled_regardless_of_record_state() {
+        for armed in [true, false] {
             let ctx = egui::Context::default();
-            let params = NotefyParams::default().with_sync_transport(follow);
+            let params = NotefyParams::default().with_sync_transport(armed);
             let sets = Arc::new(AtomicUsize::new(0));
             let mock = CountingContext { sets: sets.clone() };
             let setter = ParamSetter::new(&mock);
@@ -594,12 +577,10 @@ mod tests {
                 probe.silence_rect.width() > 0.0,
                 "silence slider rect missing: {probe:?}"
             );
-            assert_eq!(
-                probe.silence_enabled, !follow,
-                "silence_enabled wrong for follow_host={follow}"
+            assert!(
+                probe.silence_enabled,
+                "silence slider must stay enabled with record_armed={armed}"
             );
-            // Label+slider share the disabled scope; probe tracks slider Response.
-            assert!(probe.silence_enabled == !follow, "enabled flag mismatch");
 
             sets.store(0, Ordering::SeqCst);
             let target = egui::Pos2::new(
@@ -612,11 +593,10 @@ mod tests {
                 time += 0.05;
             }
             let count = sets.load(Ordering::SeqCst);
-            if follow {
-                assert_eq!(count, 0, "disabled slider must not call setter");
-            } else {
-                assert!(count > 0, "enabled slider should call setter, got {count}");
-            }
+            assert!(
+                count > 0,
+                "enabled slider should call setter with record_armed={armed}, got {count}"
+            );
         }
     }
 

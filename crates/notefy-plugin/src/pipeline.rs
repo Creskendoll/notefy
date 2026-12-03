@@ -12,7 +12,7 @@ use crate::audition::AuditionPlayer;
 use crate::clip::{AnalyzedClip, LoadedClip};
 
 pub const RING_CAPACITY: usize = 256;
-/// Default seconds of continuous silence before free-play auto-stops.
+/// Default seconds of continuous silence before auto-recording stops.
 pub const DEFAULT_SILENCE_STOP_SEC: f64 = 3.0;
 /// Lock-free ring for mono live-audio capture (~1.36 s at 48 kHz).
 pub const AUDIO_CAPTURE_RING_CAPACITY: usize = 65_536;
@@ -135,16 +135,16 @@ pub struct UiPipeline {
     loaded_clip: Option<Arc<LoadedClip>>,
     /// Active background clip loading indicator; live frames are ignored while `Some`.
     loading: Option<LoadingProgress>,
-    /// Mirrors `params.sync_transport`: when false, auto-record on note and auto-stop
-    /// after `silence_stop_sec` of silence.
-    follow_host: bool,
-    /// True while free-play auto-recording is actively advancing the timeline.
+    /// Mirrors `params.sync_transport` (`Record`): when true, voiced input auto-records
+    /// and auto-stops after `silence_stop_sec` of silence; when false, live audio is ignored.
+    record_armed: bool,
+    /// True while auto-recording is actively advancing the timeline.
     auto_recording: bool,
     /// Playhead timestamp of the most recent frame with an active note during auto-recording.
     last_active_playhead_sec: f64,
     /// Playhead timestamp when continuous silence began during auto-recording.
     silence_since_sec: Option<f64>,
-    /// Silence duration that triggers the free-play auto-stop.
+    /// Silence duration that triggers the auto-stop.
     silence_stop_sec: f64,
     audition_tx: Option<rtrb::Producer<f32>>,
     audition_player: AuditionPlayer,
@@ -179,7 +179,7 @@ impl UiPipeline {
             pending_punch_in: false,
             loaded_clip: None,
             loading: None,
-            follow_host: true,
+            record_armed: true,
             auto_recording: false,
             last_active_playhead_sec: 0.0,
             silence_since_sec: None,
@@ -245,13 +245,30 @@ impl UiPipeline {
             return;
         }
 
+        // Disarmed `Record`: ignore all live audio, drop queued samples, and leave the
+        // playhead untouched.
+        if !self.record_armed {
+            while self.consumer.pop().is_ok() {}
+            if let Some(rx) = &mut self.audio_capture_rx {
+                while rx.pop().is_ok() {}
+            }
+            self.current_pitch = None;
+            self.active_notes.clear();
+            self.last_rx = now;
+            return;
+        }
+
         while let Ok(frame) = self.consumer.pop() {
-            if !self.follow_host && !self.auto_recording {
+            if !self.auto_recording {
                 if frame.voice_count == 0 {
-                    // Free-play idle: silence must not move the playhead.
+                    // Idle: silence must not move the playhead.
                     self.current_pitch = None;
                     self.last_rx = now;
                     continue;
+                }
+                // Live sound while a sequence plays hands over from playback to recording.
+                if self.is_playing() {
+                    self.stop_playback(shared);
                 }
                 self.auto_recording = true;
                 self.record_anchor_raw_samples = None;
@@ -272,7 +289,7 @@ impl UiPipeline {
             self.playhead_sec = self.tracker.now_sec().max(self.playhead_sec);
             self.last_rx = now;
 
-            if !self.follow_host && self.auto_recording {
+            if self.auto_recording {
                 if !self.active_notes.is_empty() || frame.voice_count > 0 {
                     if !self.active_notes.is_empty() {
                         self.last_active_playhead_sec = self.playhead_sec;
@@ -298,8 +315,7 @@ impl UiPipeline {
             let max_samples =
                 (f64::from(self.live_audio_sample_rate) * MAX_LIVE_AUDIO_SEC) as usize;
             while let Ok(sample) = rx.pop() {
-                if (self.follow_host || self.auto_recording) && self.live_audio.len() < max_samples
-                {
+                if self.auto_recording && self.live_audio.len() < max_samples {
                     self.live_audio.push(sample);
                 }
             }
@@ -343,7 +359,7 @@ impl UiPipeline {
             events: self.history.events(),
             now_sec: self.playhead_sec,
             accidental_style: self.config.accidental_style,
-            record_armed: self.follow_host,
+            record_armed: self.record_armed,
             loading: self.loading.clone(),
             is_playing,
             reanalysis_pending_confirm: false,
@@ -351,44 +367,30 @@ impl UiPipeline {
         }
     }
 
-    /// Toggle free-play auto-record mode; switching closes any in-progress segment.
-    pub fn set_follow_host(&mut self, follow_host: bool, shared: &AudioShared) {
-        if self.follow_host == follow_host {
+    /// Arm or disarm sound-triggered recording; disarming closes any in-progress segment.
+    /// Never touches playback.
+    pub fn set_record_armed(&mut self, armed: bool, _shared: &AudioShared) {
+        if self.record_armed == armed {
             return;
         }
-        if follow_host {
-            self.stop_playback(shared);
-        }
-        self.follow_host = follow_host;
-        if !follow_host {
-            // Switching to free-play: close any in-progress host segment and arm idle state.
+        self.record_armed = armed;
+        if !armed {
             self.tracker.finish(&mut self.history);
             self.active_notes.clear();
             self.current_pitch = None;
-            self.record_anchor_raw_samples = None;
-            self.auto_recording = false;
-            self.silence_since_sec = None;
-            self.last_active_playhead_sec = self.playhead_sec;
-        } else {
-            // Switching back to Follow Host: re-anchor on the next host frame.
-            self.auto_recording = false;
-            self.silence_since_sec = None;
-            self.record_anchor_raw_samples = None;
         }
+        self.record_anchor_raw_samples = None;
+        self.auto_recording = false;
+        self.silence_since_sec = None;
+        self.last_active_playhead_sec = self.playhead_sec;
     }
 
-    pub fn follow_host(&self) -> bool {
-        self.follow_host
+    pub fn record_armed(&self) -> bool {
+        self.record_armed
     }
 
     pub fn is_actively_recording(&self, shared: &AudioShared) -> bool {
-        if shared.is_standalone() {
-            false
-        } else if self.follow_host {
-            shared.host_playing()
-        } else {
-            self.auto_recording
-        }
+        !shared.is_standalone() && self.record_armed && self.auto_recording
     }
 
     /// Begin progressive loading of a new audio clip: clears the board and sets indeterminate loading.
@@ -443,7 +445,7 @@ impl UiPipeline {
         self.loading = None;
     }
 
-    /// Seconds of continuous silence before free-play auto-stops.
+    /// Seconds of continuous silence before auto-recording stops.
     pub fn silence_stop_sec(&self) -> f64 {
         self.silence_stop_sec
     }
@@ -526,9 +528,6 @@ impl UiPipeline {
     pub fn toggle_playback(&mut self, shared: &AudioShared, a4_hz: f32) {
         if self.is_playing() {
             self.stop_playback(shared);
-            return;
-        }
-        if !shared.is_standalone() && self.follow_host {
             return;
         }
         self.request_audition_flush(shared);

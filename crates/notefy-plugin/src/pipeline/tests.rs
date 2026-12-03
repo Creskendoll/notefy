@@ -54,7 +54,7 @@ fn push_note(prod: &mut rtrb::Producer<PitchFrame>, midi: u8, start_frame: u64, 
     }
 }
 
-/// Push in ring-sized chunks so long free-play takes fit through the ring.
+/// Push in ring-sized chunks so long takes fit through the ring.
 fn pump_frames(
     pipe: &mut UiPipeline,
     prod: &mut rtrb::Producer<PitchFrame>,
@@ -83,10 +83,9 @@ fn frame_count(sec: f64) -> u64 {
 }
 
 #[test]
-fn free_play_silence_does_not_advance_playhead() {
+fn record_armed_pre_note_silence_does_not_advance_playhead() {
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false, &shared);
-    assert!(!pipe.follow_host());
+    assert!(pipe.record_armed());
     assert_eq!(pipe.silence_stop_sec(), DEFAULT_SILENCE_STOP_SEC);
 
     let frames = frames_of(None, 0, frame_count(10.0));
@@ -98,9 +97,8 @@ fn free_play_silence_does_not_advance_playhead() {
 }
 
 #[test]
-fn free_play_auto_starts_on_note_and_auto_stops_after_silence_trimming_tail() {
+fn record_armed_auto_starts_on_note_and_auto_stops_after_silence_trimming_tail() {
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false, &shared);
 
     let lead = frame_count(1.0);
     let note = frame_count(0.5);
@@ -129,9 +127,8 @@ fn free_play_auto_starts_on_note_and_auto_stops_after_silence_trimming_tail() {
 }
 
 #[test]
-fn free_play_silence_stop_is_configurable() {
+fn record_armed_silence_stop_is_configurable() {
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false, &shared);
 
     let note = frame_count(0.5);
     let mut frames = frames_of(Some(69), 0, note);
@@ -144,7 +141,6 @@ fn free_play_silence_stop_is_configurable() {
 
     // A 1 s threshold stops the same take; the playhead trims back to the note end.
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false, &shared);
     pipe.set_silence_stop_sec(1.0);
     let mut frames = frames_of(Some(69), 0, note);
     frames.extend(frames_of(None, note, frame_count(1.2)));
@@ -156,9 +152,8 @@ fn free_play_silence_stop_is_configurable() {
 }
 
 #[test]
-fn free_play_short_silence_under_limit_keeps_recording() {
+fn record_armed_short_silence_under_limit_keeps_recording() {
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false, &shared);
 
     let note = frame_count(0.5);
     let mut frames = frames_of(Some(69), 0, note);
@@ -179,9 +174,8 @@ fn free_play_short_silence_under_limit_keeps_recording() {
 }
 
 #[test]
-fn free_play_next_note_after_auto_stop_appends_at_last_note_end() {
+fn record_armed_next_note_after_auto_stop_appends_at_last_note_end() {
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false, &shared);
 
     let note = frame_count(0.5);
     let mut frames = frames_of(Some(69), 0, note);
@@ -818,7 +812,6 @@ fn seek_to_sanitizes_nan_and_negative() {
 #[test]
 fn fail_clip_load_resumes_live_capture() {
     let (mut prod, shared, mut pipe) = make_pipeline();
-    pipe.set_follow_host(false, &shared);
     // Stale auto-stop anchor from a previous take at 10 s.
     pipe.playhead_sec = 10.0;
     pipe.last_active_playhead_sec = 10.0;
@@ -876,6 +869,7 @@ fn pipeline_live_audio_respects_cap_and_resets() {
     for i in 0..AUDIO_CAPTURE_RING_CAPACITY {
         audio_tx.push(i as f32).unwrap();
     }
+    pipe.auto_recording = true;
     pipe.pump(&shared);
     assert_eq!(pipe.live_audio.len(), 10 * MAX_LIVE_AUDIO_SEC as usize);
 
@@ -892,6 +886,7 @@ fn pipeline_live_audio_respects_cap_and_resets() {
     for sample in [0.1, 0.2, 0.3] {
         audio_tx.push(sample).unwrap();
     }
+    pipe.auto_recording = true;
     pipe.pump(&shared);
     assert_eq!(pipe.live_audio, [0.1, 0.2, 0.3]);
 
@@ -909,7 +904,7 @@ fn pipeline_live_audio_respects_cap_and_resets() {
 }
 
 #[test]
-fn pipeline_playback_toggle_and_follow_host_stop() {
+fn record_armed_allows_playback_toggle() {
     let (_prod, shared, mut pipe) = make_pipeline();
     let (audition_tx, mut audition_rx) =
         rtrb::RingBuffer::new(crate::audition::AUDITION_RING_CAPACITY);
@@ -924,12 +919,8 @@ fn pipeline_playback_toggle_and_follow_host_stop() {
         is_active: false,
     }]);
 
-    pipe.toggle_playback(&shared, 440.0);
-    assert!(
-        !pipe.is_playing(),
-        "host-following playback must be disabled"
-    );
-    pipe.set_follow_host(false, &shared);
+    // Playback works while `Record` is armed.
+    assert!(pipe.record_armed());
     pipe.toggle_playback(&shared, 440.0);
     assert!(pipe.is_playing());
     assert!(pipe.pump_audition(&shared));
@@ -937,12 +928,14 @@ fn pipeline_playback_toggle_and_follow_host_stop() {
     pipe.pump_audition(&shared);
     assert!(audition_rx.pop().is_ok());
 
-    let epoch = shared.audition_flush_epoch();
-    pipe.set_follow_host(true, &shared);
+    // Arming/disarming must not stop playback.
+    pipe.set_record_armed(false, &shared);
+    assert!(pipe.is_playing());
+    pipe.set_record_armed(true, &shared);
+    assert!(pipe.is_playing());
+    pipe.toggle_playback(&shared, 440.0);
     assert!(!pipe.is_playing());
-    assert!(shared.audition_flush_epoch() > epoch);
 
-    pipe.set_follow_host(false, &shared);
     pipe.toggle_playback(&shared, 440.0);
     let epoch = shared.audition_flush_epoch();
     pipe.seek_to(0.5, &shared);
@@ -979,6 +972,63 @@ fn pipeline_playback_toggle_and_follow_host_stop() {
     );
     assert!(!pipe.is_playing());
     assert!(pipe.snapshot().events.is_empty());
+}
+
+#[test]
+fn record_disarmed_ignores_incoming_frames() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let (mut audio_tx, audio_rx) = rtrb::RingBuffer::new(AUDIO_CAPTURE_RING_CAPACITY);
+    pipe.set_audio_capture_rx(audio_rx);
+    pipe.set_record_armed(false, &shared);
+    assert!(!pipe.record_armed());
+
+    push_note(&mut prod, 69, 1, 100);
+    for sample in [0.1, 0.2, 0.3] {
+        audio_tx.push(sample).unwrap();
+    }
+    pipe.pump_at(&shared, Instant::now());
+
+    let snap = pipe.snapshot();
+    assert!(snap.events.is_empty(), "disarmed Record must not record");
+    assert!(snap.current_pitch.is_none());
+    assert!(snap.active_notes.is_empty());
+    assert_eq!(snap.now_sec, 0.0, "disarmed playhead must not move");
+    assert!(pipe.live_audio.is_empty(), "disarmed audio must be dropped");
+    assert!(!pipe.is_actively_recording(&shared));
+}
+
+#[test]
+fn voiced_input_stops_playback_and_starts_recording() {
+    let (mut prod, shared, mut pipe) = make_pipeline();
+    let (audition_tx, _audition_rx) =
+        rtrb::RingBuffer::new(crate::audition::AUDITION_RING_CAPACITY);
+    pipe.set_audition_tx(audition_tx);
+    pipe.load_midi_events(vec![NoteEvent {
+        id: 1,
+        midi: 60,
+        start_sec: 0.0,
+        end_sec: 1.0,
+        avg_cents: 0.0,
+        confidence: 1.0,
+        is_active: false,
+    }]);
+    assert!(pipe.record_armed());
+
+    pipe.toggle_playback(&shared, 440.0);
+    assert!(pipe.is_playing());
+    let epoch = shared.audition_flush_epoch();
+
+    push_note(&mut prod, 69, 1, 20);
+    pipe.pump_at(&shared, Instant::now());
+
+    assert!(!pipe.is_playing(), "voiced input must stop playback");
+    assert!(
+        shared.audition_flush_epoch() > epoch,
+        "playback handoff must flush queued audition audio"
+    );
+    assert!(pipe.auto_recording, "auto-recording must start");
+    assert!(pipe.is_actively_recording(&shared));
+    assert_eq!(pipe.snapshot().active_note.map(|n| n.midi), Some(69));
 }
 
 #[test]
