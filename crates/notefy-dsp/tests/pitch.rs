@@ -278,6 +278,36 @@ fn nan_and_empty_input_safe() {
 }
 
 #[test]
+fn prepare_rejects_extreme_and_invalid_sample_rates() {
+    let samples = vec![0.0f32; 16_384];
+
+    for &sr in &[
+        f32::MAX,
+        1e9,
+        500.0,
+        0.0,
+        -48_000.0,
+        f32::NAN,
+        f32::INFINITY,
+    ] {
+        let mut det = PitchDetector::new();
+        det.prepare(sr);
+        let mut frames = 0usize;
+        det.push_samples_poly(&samples, |_| frames += 1);
+        det.push_stereo_poly(&samples, &samples, |_| frames += 1);
+        assert_eq!(frames, 0, "sample_rate {sr} must leave detector unprepared");
+    }
+
+    for &sr in &[44_100.0f32, 48_000.0, 96_000.0, 192_000.0] {
+        let mut det = PitchDetector::new();
+        det.prepare(sr);
+        let mut frames = 0usize;
+        det.push_samples_poly(&samples, |_| frames += 1);
+        assert!(frames > 0, "sample_rate {sr} must be accepted");
+    }
+}
+
+#[test]
 fn push_before_prepare_is_noop() {
     let mut det = PitchDetector::new();
     let sig = sine(440.0, 0.2, 48_000.0, 0.5);

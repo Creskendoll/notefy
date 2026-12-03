@@ -6,6 +6,11 @@ on:
       - 'docs/**'
       - 'openspec/**'
       - '**/*.md'
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'openspec/**'
+      - '**/*.md'
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -47,7 +52,7 @@ jobs:
   bundle-windows:
     name: Bundle (Windows)
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -61,8 +66,11 @@ jobs:
       - name: Bundle VST3 and CLAP plugins
         run: cargo xtask bundle notefy-plugin --release
 
-      - name: Test on Windows (icon resource regression)
-        run: cargo test -p notefy-plugin
+      - name: Test workspace on Windows
+        run: cargo test --workspace
+
+      - name: Check crate isolation
+        run: powershell -ExecutionPolicy Bypass -File scripts/check-isolation.ps1
 
       - name: Upload plugin bundles
         uses: actions/upload-artifact@v4

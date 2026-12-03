@@ -21,6 +21,8 @@ use symphonia::core::probe::Hint;
 
 /// Samples fed to the detector per offline analysis step.
 const ANALYSIS_CHUNK: usize = 1024;
+/// Longest audio span decoded from a clip (600 s).
+pub const MAX_CLIP_AUDIO_SEC: f64 = 600.0;
 
 #[derive(Debug, Clone)]
 pub struct LoadedClip {
@@ -30,7 +32,7 @@ pub struct LoadedClip {
 }
 
 pub struct AnalyzedClip {
-    pub clip: LoadedClip,
+    pub clip: Arc<LoadedClip>,
     pub events: Vec<NoteEvent>,
     pub duration_sec: f64,
 }
@@ -38,10 +40,12 @@ pub struct AnalyzedClip {
 /// Decode `path` (or the raw `bytes` of a dropped file) to mono `f32`.
 ///
 /// A path is preferred so dropped files are not copied through memory.
+/// `cancel` is polled once per packet so the caller can abort a long decode.
 pub fn decode_audio(
     name: String,
     path: Option<&Path>,
     bytes: Option<&[u8]>,
+    cancel: &AtomicBool,
 ) -> Result<LoadedClip, String> {
     let mut hint = Hint::new();
     if let Some(ext) = path.and_then(Path::extension).and_then(|ext| ext.to_str()) {
@@ -75,6 +79,9 @@ pub fn decode_audio(
     let mut buf: Option<SampleBuffer<f32>> = None;
     let mut buf_spec: Option<SignalSpec> = None;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_owned());
+        }
         let packet = match format.next_packet() {
             Ok(packet) => packet,
             Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -107,11 +114,24 @@ pub fn decode_audio(
                 }
                 let buf = buf.as_mut().unwrap();
                 buf.copy_interleaved_ref(decoded);
+                let max_samples = (f64::from(sample_rate) * MAX_CLIP_AUDIO_SEC) as usize;
+                let remaining = max_samples.saturating_sub(samples.len());
                 samples.extend(
                     buf.samples()
                         .chunks_exact(channels)
-                        .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+                        .take(remaining)
+                        .map(|frame| {
+                            let mono = frame.iter().sum::<f32>() / channels as f32;
+                            if mono.is_finite() {
+                                mono
+                            } else {
+                                0.0
+                            }
+                        }),
                 );
+                if samples.len() >= max_samples {
+                    break;
+                }
             }
             // A single bad packet should not throw away the rest of the clip.
             Err(SymphoniaError::DecodeError(_)) => continue,
@@ -273,13 +293,17 @@ fn run_job(
             }
             return;
         }
-        ClipSource::Path(path) => decode_audio(name, Some(&path), None).map(Arc::new),
-        ClipSource::Bytes(bytes) => decode_audio(name, None, Some(&bytes)).map(Arc::new),
+        ClipSource::Path(path) => decode_audio(name, Some(&path), None, cancel).map(Arc::new),
+        ClipSource::Bytes(bytes) => decode_audio(name, None, Some(&bytes), cancel).map(Arc::new),
         ClipSource::Decoded(clip) => Ok(clip),
     };
     let clip = match clip {
         Ok(clip) => clip,
         Err(msg) => {
+            // A cancelled decode is a silent stop, not a user-facing failure.
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             send(ClipJobUpdate::Failed(msg));
             return;
         }
@@ -322,8 +346,7 @@ fn run_job(
     }
     tracker.finish(&mut history);
     send(ClipJobUpdate::Finished(AnalyzedClip {
-        // Reuse the allocation when the caller holds no other `Arc`; otherwise share the samples.
-        clip: Arc::try_unwrap(clip).unwrap_or_else(|shared| (*shared).clone()),
+        clip,
         events: history.events().to_vec(),
         duration_sec,
     }));
@@ -623,6 +646,10 @@ mod tests {
             baseline.clip.samples, original,
             "decoded samples must be reused"
         );
+        assert!(
+            Arc::ptr_eq(&clip, &baseline.clip),
+            "re-analysis must share the decoded buffer, not clone it"
+        );
 
         let gated = analyze_decoded(
             Arc::clone(&clip),
@@ -637,6 +664,7 @@ mod tests {
             "higher noise gate must drop the quiet tone: {:?}",
             gated.events
         );
+        assert!(Arc::ptr_eq(&clip, &gated.clip));
 
         let long_min_note = analyze_decoded(
             Arc::clone(&clip),
@@ -651,8 +679,13 @@ mod tests {
             "longer minimum note must drop the short tone: {:?}",
             long_min_note.events
         );
+        assert!(Arc::ptr_eq(&clip, &long_min_note.clip));
 
-        assert_eq!(Arc::strong_count(&clip), 1, "worker must release its Arc");
+        assert_eq!(
+            Arc::strong_count(&clip),
+            4,
+            "worker must release its own Arc"
+        );
         assert_eq!(clip.samples, original, "source clip must stay untouched");
     }
 
@@ -704,7 +737,13 @@ mod tests {
         }
         writer.finalize().unwrap();
 
-        let clip = decode_audio("stereo.wav".to_owned(), None, Some(&cursor.into_inner())).unwrap();
+        let clip = decode_audio(
+            "stereo.wav".to_owned(),
+            None,
+            Some(&cursor.into_inner()),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(clip.samples.len(), SR as usize);
         // Left-only signal averages down to half amplitude, sample by sample.
         for (i, sample) in clip.samples.iter().enumerate().take(256) {
@@ -763,8 +802,49 @@ mod tests {
 
     #[test]
     fn corrupt_audio_bytes_returns_err_without_panic() {
-        assert!(decode_audio("bad.wav".to_owned(), None, Some(b"definitely not audio")).is_err());
-        assert!(decode_audio("nothing.wav".to_owned(), None, None).is_err());
+        let cancel = AtomicBool::new(false);
+        assert!(decode_audio(
+            "bad.wav".to_owned(),
+            None,
+            Some(b"definitely not audio"),
+            &cancel
+        )
+        .is_err());
+        assert!(decode_audio("nothing.wav".to_owned(), None, None, &cancel).is_err());
+    }
+
+    #[test]
+    fn decode_audio_respects_cancel_flag() {
+        let cancel = AtomicBool::new(true);
+        let result = decode_audio("a4.wav".to_owned(), None, Some(&a4_wav_bytes(1.0)), &cancel);
+        assert!(result.is_err(), "cancelled decode must abort");
+    }
+
+    #[test]
+    fn decode_audio_sanitizes_non_finite_samples() {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: SR,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5] {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let clip = decode_audio(
+            "float.wav".to_owned(),
+            None,
+            Some(&cursor.into_inner()),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(clip.samples.len(), 4);
+        assert!(clip.samples.iter().all(|s| s.is_finite()));
+        assert_eq!(clip.samples, [0.0, 0.0, 0.0, 0.5]);
     }
 
     #[test]

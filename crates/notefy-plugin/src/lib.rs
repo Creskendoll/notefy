@@ -73,21 +73,15 @@ impl NotefyPlugin {
 
     /// Called by `process()`. Runs analysis on the input, then mixes queued
     /// audition samples into the output (nih-plug has already copied input to output).
-    fn process_buffer(&mut self, buffer: &mut Buffer, host_playing: bool) -> ProcessStatus {
+    fn process_buffer(&mut self, buffer: &mut Buffer) -> ProcessStatus {
         let is_open = self.params.editor_state.is_open();
-        self.process_channels(buffer.as_slice(), is_open, host_playing);
+        self.process_channels(buffer.as_slice(), is_open);
         ProcessStatus::Normal
     }
 
     /// Real-time-safe seam: capture first so the detector never hears the
     /// audition, then mix the ring regardless of editor/transport state.
-    fn process_channels(
-        &mut self,
-        channels: &mut [&mut [f32]],
-        editor_open: bool,
-        host_playing: bool,
-    ) {
-        self.shared.set_host_playing(host_playing);
+    fn process_channels(&mut self, channels: &mut [&mut [f32]], editor_open: bool) {
         self.capture(channels, editor_open);
         self.mix_audition(channels);
     }
@@ -186,7 +180,7 @@ impl NotefyPlugin {
 
     #[cfg(test)]
     pub(crate) fn process_block(&mut self, l: &mut [f32], r: &mut [f32]) {
-        self.process_channels(&mut [l, r], true, true);
+        self.process_channels(&mut [l, r], true);
     }
 }
 
@@ -255,10 +249,9 @@ impl Plugin for NotefyPlugin {
         &mut self,
         buffer: &mut Buffer,
         _aux: &mut AuxiliaryBuffers,
-        context: &mut impl ProcessContext<Self>,
+        _context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        let host_playing = context.transport().playing;
-        self.process_buffer(buffer, host_playing)
+        self.process_buffer(buffer)
     }
 }
 
@@ -341,29 +334,29 @@ mod tests {
         let epoch0 = plugin.shared.epoch();
 
         // Editor closed: detector does not run and samples stay bit-identical.
-        plugin.process_channels(&mut [&mut l, &mut r], false, true);
+        plugin.process_channels(&mut [&mut l, &mut r], false);
         assert_eq!(plugin.detector.samples_processed(), 0);
         assert_eq!(plugin.shared.epoch(), epoch0);
 
         // Editor opens: epoch bumps once and detector runs.
-        plugin.process_channels(&mut [&mut l, &mut r], true, true);
+        plugin.process_channels(&mut [&mut l, &mut r], true);
         assert_eq!(plugin.shared.epoch(), epoch0 + 1);
         assert_eq!(plugin.detector.samples_processed(), 512);
 
         // Staying open does not bump epoch again.
-        plugin.process_channels(&mut [&mut l, &mut r], true, true);
+        plugin.process_channels(&mut [&mut l, &mut r], true);
         assert_eq!(plugin.shared.epoch(), epoch0 + 1);
         assert_eq!(plugin.detector.samples_processed(), 1024);
 
         // Close then reopen resets detector and bumps epoch.
-        plugin.process_channels(&mut [&mut l, &mut r], false, true);
-        plugin.process_channels(&mut [&mut l, &mut r], true, true);
+        plugin.process_channels(&mut [&mut l, &mut r], false);
+        plugin.process_channels(&mut [&mut l, &mut r], true);
         assert_eq!(plugin.shared.epoch(), epoch0 + 2);
         assert_eq!(plugin.detector.samples_processed(), 512);
     }
 
     #[test]
-    fn process_channels_armed_record_captures_while_host_paused() {
+    fn process_channels_armed_record_captures() {
         let mut plugin = NotefyPlugin {
             params: Arc::new(NotefyParams::default().with_sync_transport(true)),
             ..Default::default()
@@ -374,12 +367,11 @@ mod tests {
         let epoch0 = plugin.shared.epoch();
 
         // Armed `Record`: the paused transport no longer gates capture.
-        plugin.process_channels(&mut [&mut l, &mut r], true, false);
+        plugin.process_channels(&mut [&mut l, &mut r], true);
         assert_eq!(plugin.shared.epoch(), epoch0 + 1);
         assert_eq!(plugin.detector.samples_processed(), 512);
-        assert!(!plugin.shared.host_playing());
 
-        plugin.process_channels(&mut [&mut l, &mut r], true, false);
+        plugin.process_channels(&mut [&mut l, &mut r], true);
         assert_eq!(plugin.shared.epoch(), epoch0 + 1);
         assert_eq!(plugin.detector.samples_processed(), 1024);
     }
@@ -396,8 +388,8 @@ mod tests {
         let mut r = vec![0.5f32; 512];
         let epoch0 = plugin.shared.epoch();
 
-        plugin.process_channels(&mut [&mut l, &mut r], true, false);
-        plugin.process_channels(&mut [&mut l, &mut r], true, true);
+        plugin.process_channels(&mut [&mut l, &mut r], true);
+        plugin.process_channels(&mut [&mut l, &mut r], true);
 
         assert_eq!(plugin.shared.epoch(), epoch0 + 1, "open still bumps once");
         assert_eq!(plugin.detector.samples_processed(), 0);
@@ -429,7 +421,6 @@ mod tests {
         let mut flushed = false;
         let mut sample_idx = 0usize;
         let mut passthrough_mismatch = false;
-        let mut last_playing = true;
         // Preallocated; wrap the whole block loop so any allocation (in nih_plug's
         // installed global allocator) aborts here in debug builds.
         assert_no_alloc(|| {
@@ -449,9 +440,6 @@ mod tests {
                     orig_l[i] = l[i];
                     orig_r[i] = r[i];
                 }
-
-                // Toggle the host transport every 0.5 s; Record is armed, so capture keeps running.
-                last_playing = (sample_idx / 24_000).is_multiple_of(2);
                 if sample_idx >= 24_000 && !flushed {
                     // Queue audition then bump: next mix flushes it, output stays bit-identical.
                     for _ in 0..32 {
@@ -460,7 +448,7 @@ mod tests {
                     plugin.shared.bump_audition_flush();
                     flushed = true;
                 }
-                plugin.process_channels(&mut [&mut l[..n], &mut r[..n]], true, last_playing);
+                plugin.process_channels(&mut [&mut l[..n], &mut r[..n]], true);
 
                 // Audio output must stay bit-identical to input.
                 for i in 0..n {
@@ -495,7 +483,6 @@ mod tests {
             plugin.last_audition_flush_epoch,
             plugin.shared.audition_flush_epoch()
         );
-        assert_eq!(plugin.shared.host_playing(), last_playing);
         assert!(
             plugin.shared.dropped_frames() > 0,
             "expected ring overflow drop count when consumer stops draining"
@@ -512,25 +499,25 @@ mod tests {
         // Stereo: mono downmix 0.5 * (L + R).
         let mut l = vec![0.2f32, -0.4, 1.0, 0.0];
         let mut r = vec![0.6f32, 0.4, -1.0, 0.5];
-        plugin.process_channels(&mut [&mut l, &mut r], true, true);
+        plugin.process_channels(&mut [&mut l, &mut r], true);
         let got: Vec<f32> = std::iter::from_fn(|| rx.pop().ok()).collect();
         assert_eq!(got, vec![0.4, 0.0, 0.0, 0.25]);
 
         // Mono: sample pushed verbatim.
         let mut mono = vec![0.1f32, -0.2, 0.3];
-        plugin.process_channels(&mut [&mut mono], true, true);
+        plugin.process_channels(&mut [&mut mono], true);
         let got: Vec<f32> = std::iter::from_fn(|| rx.pop().ok()).collect();
         assert_eq!(got, vec![0.1, -0.2, 0.3]);
 
         // Editor closed: nothing captured.
         let mut l = vec![0.5f32; 4];
         let mut r = vec![0.5f32; 4];
-        plugin.process_channels(&mut [&mut l, &mut r], false, true);
+        plugin.process_channels(&mut [&mut l, &mut r], false);
         assert!(rx.pop().is_err(), "closed editor must not capture");
 
         // Standalone: nothing captured.
         plugin.shared.set_standalone(true);
-        plugin.process_channels(&mut [&mut l, &mut r], true, true);
+        plugin.process_channels(&mut [&mut l, &mut r], true);
         assert!(rx.pop().is_err(), "standalone must not capture");
     }
 
@@ -546,7 +533,7 @@ mod tests {
         // No bump yet: queued samples mix normally (editor closed, mix still runs).
         let mut l = vec![0.0f32; queued.len()];
         let mut r = vec![0.0f32; queued.len()];
-        plugin.process_channels(&mut [&mut l, &mut r], false, false);
+        plugin.process_channels(&mut [&mut l, &mut r], false);
         assert_eq!(l, queued);
         assert_eq!(r, queued);
 
@@ -557,7 +544,7 @@ mod tests {
         plugin.shared.bump_audition_flush();
         let mut l = vec![0.0f32; queued.len()];
         let mut r = vec![0.0f32; queued.len()];
-        plugin.process_channels(&mut [&mut l, &mut r], false, false);
+        plugin.process_channels(&mut [&mut l, &mut r], false);
         assert_eq!(l, vec![0.0; queued.len()]);
         assert_eq!(r, vec![0.0; queued.len()]);
 
@@ -567,7 +554,7 @@ mod tests {
         }
         let mut l = vec![0.0f32; queued.len()];
         let mut r = vec![0.0f32; queued.len()];
-        plugin.process_channels(&mut [&mut l, &mut r], false, false);
+        plugin.process_channels(&mut [&mut l, &mut r], false);
         assert_eq!(l, queued);
         assert_eq!(r, queued);
     }
@@ -578,7 +565,7 @@ mod tests {
         let mut channels: Vec<Vec<f32>> = vec![vec![0.3; 512], vec![0.3; 512]];
         let mut buffer = buffer_from(&mut channels);
 
-        let status = assert_no_alloc(|| plugin.process_buffer(&mut buffer, true));
+        let status = assert_no_alloc(|| plugin.process_buffer(&mut buffer));
 
         assert_eq!(status, ProcessStatus::Normal);
         assert_eq!(plugin.detector.samples_processed(), 0);
@@ -593,7 +580,7 @@ mod tests {
         let mut l = vec![0.5f32; 512];
         let mut r = vec![0.5f32; 512];
 
-        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true, true));
+        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true));
 
         assert_eq!(plugin.detector.samples_processed(), 0);
         assert!(consumer.pop().is_err(), "standalone must not emit frames");
@@ -611,7 +598,7 @@ mod tests {
         let mut l = vec![0.0f32; audition.len()];
         let mut r = vec![0.0f32; audition.len()];
 
-        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true, false));
+        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true));
 
         assert_eq!(l, audition);
         assert_eq!(r, audition);
@@ -628,10 +615,9 @@ mod tests {
         let mut l = vec![0.3f32; 512];
         let mut r = vec![0.3f32; 512];
 
-        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true, false));
+        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true));
 
         assert_eq!(plugin.detector.samples_processed(), 512);
-        assert!(!plugin.shared.host_playing());
     }
 
     #[test]
@@ -644,7 +630,7 @@ mod tests {
         let mut l = vec![0.3f32; 512];
         let mut r = vec![0.3f32; 512];
 
-        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true, true));
+        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true));
 
         assert_eq!(plugin.detector.samples_processed(), 0);
     }
@@ -665,7 +651,7 @@ mod tests {
         }
 
         // Editor closed and transport paused: queued audio must still mix in.
-        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], false, false));
+        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], false));
 
         for (i, &sample) in audition.iter().enumerate() {
             assert!((l[i] - (0.5 + sample)).abs() < 1e-6, "left[{i}] = {}", l[i]);
@@ -692,7 +678,7 @@ mod tests {
             pipe.set_audition_tx(plugin.take_audition_tx().unwrap());
             if let Some(clip) = clip {
                 pipe.load_analyzed_clip(AnalyzedClip {
-                    clip,
+                    clip: clip.into(),
                     events: vec![event],
                     duration_sec: 1.0,
                 });
@@ -703,13 +689,13 @@ mod tests {
             let mut l = vec![0.0f32; BLOCK];
             let mut r = vec![0.0f32; BLOCK];
             // Audio thread acknowledges stale-ring drain before new samples are queued.
-            plugin.process_channels(&mut [&mut l, &mut r], false, false);
+            plugin.process_channels(&mut [&mut l, &mut r], false);
             assert_eq!(l, vec![0.0; BLOCK]);
             pipe.pump_audition(&plugin.shared);
             l.fill(0.0);
             r.fill(0.0);
             // Editor closed and transport paused: audition audio still mixes in.
-            plugin.process_channels(&mut [&mut l, &mut r], false, false);
+            plugin.process_channels(&mut [&mut l, &mut r], false);
             (l, r)
         }
 
@@ -819,7 +805,7 @@ mod tests {
         plugin.detector.prepare(48_000.0);
         // Editor open so the detector actually runs; passthrough must still be bit-exact.
         let mut slices: Vec<&mut [f32]> = channels.iter_mut().map(Vec::as_mut_slice).collect();
-        plugin.process_channels(&mut slices, true, true);
+        plugin.process_channels(&mut slices, true);
         drop(slices);
 
         for (channel, expected_bits) in channels.iter().zip(expected) {
@@ -849,10 +835,7 @@ mod tests {
         let mut plugin = NotefyPlugin::default();
         let mut buffer = buffer_from(&mut channels);
         assert!(buffer.is_empty());
-        assert_eq!(
-            plugin.process_buffer(&mut buffer, true),
-            ProcessStatus::Normal
-        );
+        assert_eq!(plugin.process_buffer(&mut buffer), ProcessStatus::Normal);
         assert!(buffer.is_empty());
     }
 
@@ -878,7 +861,7 @@ mod tests {
         let mut l = vec![0.0f32; 4096];
         let mut r = vec![0.0f32; 4096];
 
-        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true, true));
+        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], true));
 
         assert_eq!(plugin.detector.samples_processed(), 4096);
         assert!(l.iter().all(|sample| *sample == 0.0));

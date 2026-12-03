@@ -33,11 +33,13 @@ pub(crate) struct MultiF0Workspace {
     residual: Vec<f32>,
     salience: Vec<f32>,
     cand_freqs: Vec<f32>,
+    cand_bins: Vec<[(usize, usize); NUM_HARMONICS]>,
 }
 
 impl MultiF0Workspace {
     /// Allocates all buffers/plans; never call on the audio thread.
-    pub fn new(planner: &mut RealFftPlanner<f32>, win_len: usize) -> Self {
+    pub fn new(win_len: usize, sample_rate: f32) -> Self {
+        let mut planner = RealFftPlanner::<f32>::new();
         let r2c = planner.plan_fft_forward(win_len);
         let spec_len = win_len / 2 + 1;
 
@@ -59,6 +61,24 @@ impl MultiF0Workspace {
             .map(|i| (MIN_F0_HZ * 2.0_f64.powf(i as f64 * STEP_CENTS / 1200.0)) as f32)
             .collect();
 
+        let bin_scale = win_len as f64 / sample_rate as f64;
+        let last_bin = spec_len - 1;
+        let cand_bins: Vec<[(usize, usize); NUM_HARMONICS]> = cand_freqs
+            .iter()
+            .map(|&f0| {
+                std::array::from_fn(|h| {
+                    let bin = f0 as f64 * (h + 1) as f64 * bin_scale;
+                    if bin >= last_bin as f64 {
+                        (usize::MAX, 0)
+                    } else {
+                        let lo = (bin.floor() as usize).saturating_sub(1).min(last_bin);
+                        let hi = (bin.ceil() as usize).saturating_add(1).min(last_bin);
+                        (lo, hi)
+                    }
+                })
+            })
+            .collect();
+
         Self {
             win_len,
             time_buf: r2c.make_input_vec(),
@@ -68,6 +88,7 @@ impl MultiF0Workspace {
             residual: vec![0.0; spec_len],
             salience: vec![0.0; n_cands],
             cand_freqs,
+            cand_bins,
             hann,
             harmonic_w: std::array::from_fn(|i| 1.0 / ((i + 1) as f32).powf(0.75)),
             r2c,
@@ -131,15 +152,14 @@ impl MultiF0Workspace {
 
             let mut best_i = 0usize;
             let mut best_salience = 0.0f32;
-            for (i, &f0) in self.cand_freqs.iter().enumerate() {
+            for (i, bins) in self.cand_bins.iter().enumerate() {
                 let mut sal = 0.0f32;
-                for h in 1..=NUM_HARMONICS {
-                    let b = f0 as f64 * h as f64 * bin_scale;
-                    if b >= (spec_len - 1) as f64 {
+                for (h, &(lo, hi)) in bins.iter().enumerate() {
+                    if lo == usize::MAX {
                         break;
                     }
-                    let (_, m) = local_peak(&self.residual, b);
-                    sal += m * self.harmonic_w[h - 1];
+                    let (_, m) = peak_in_range(&self.residual, lo, hi);
+                    sal += m * self.harmonic_w[h];
                 }
                 self.salience[i] = sal;
                 if sal > best_salience {
@@ -151,7 +171,7 @@ impl MultiF0Workspace {
             if initial_best == 0.0 {
                 initial_best = best_salience;
             }
-            let confidence =
+            let mut confidence =
                 (best_salience / (best_salience + 0.03 * residual_energy)).clamp(0.0, 1.0);
             if best_salience <= 0.0
                 || confidence < MULTI_F0_MIN_CONFIDENCE
@@ -171,6 +191,7 @@ impl MultiF0Workspace {
                         local_peak(&self.residual, self.cand_freqs[best_i] as f64 * bin_scale);
                     if sub_f1 >= 0.35 * best_f1 {
                         best_i = sub_i;
+                        confidence = (sub_sal / (sub_sal + 0.03 * residual_energy)).clamp(0.0, 1.0);
                     }
                 }
             }
@@ -238,7 +259,12 @@ impl MultiF0Workspace {
 fn local_peak(residual: &[f32], bin: f64) -> (usize, f32) {
     let last = residual.len() - 1;
     let lo = (bin.floor() as usize).saturating_sub(1).min(last);
-    let hi = ((bin.ceil() as usize).saturating_add(1)).min(last);
+    let hi = (bin.ceil() as usize).saturating_add(1).min(last);
+    peak_in_range(residual, lo, hi)
+}
+
+/// Highest bin in the inclusive precomputed range `lo..=hi`.
+fn peak_in_range(residual: &[f32], lo: usize, hi: usize) -> (usize, f32) {
     let mut peak_bin = lo;
     let mut peak_mag = residual[lo];
     for (i, &m) in residual[lo..=hi].iter().enumerate() {
@@ -256,8 +282,7 @@ mod tests {
 
     #[test]
     fn harmonic_weights_match_formula() {
-        let mut planner = RealFftPlanner::new();
-        let ws = MultiF0Workspace::new(&mut planner, 2048);
+        let ws = MultiF0Workspace::new(2048, 48_000.0);
         assert_eq!(ws.harmonic_w.len(), NUM_HARMONICS);
         for (i, &w) in ws.harmonic_w.iter().enumerate() {
             let h = i + 1;

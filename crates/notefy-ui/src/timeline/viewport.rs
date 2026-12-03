@@ -124,12 +124,6 @@ pub(crate) fn x_to_time(x: f32, view_start_sec: f64, view_span_sec: f32, rect: R
     (start + frac * span).max(0.0)
 }
 
-/// Largest horizontal span the board allows: the full recording, at least `MAX_WINDOW_SEC`.
-pub(crate) fn max_span_sec(total_duration_sec: f64) -> f32 {
-    let total = finite_or(total_duration_sec, theme::MAX_WINDOW_SEC as f64);
-    total.max(theme::MAX_WINDOW_SEC as f64) as f32
-}
-
 /// Left-anchored follow: keep `view_start_sec` still until the playhead leaves the visible range.
 pub(crate) fn apply_follow_playhead(
     state: &mut NotefyViewState,

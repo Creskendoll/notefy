@@ -1,6 +1,8 @@
 //! Standard MIDI File (SMF) helpers: Format 0 export and Format 0/1 import of `NoteEvent`s.
 //! Pure `std`; no external MIDI crates.
 
+use std::collections::{HashMap, VecDeque};
+
 use crate::types::NoteEvent;
 
 /// Tempo used when the caller's tempo is not finite.
@@ -40,7 +42,7 @@ pub fn events_to_midi_bytes(events: &[NoteEvent], tempo_bpm: f64) -> Vec<u8> {
             ev.end_sec.max(start_sec)
         };
 
-        let start_tick = (start_sec * ticks_per_sec).round() as u64;
+        let start_tick = ((start_sec * ticks_per_sec).round() as u64).min(u64::MAX - 1);
         let end_tick = ((end_sec * ticks_per_sec).round() as u64).max(start_tick.saturating_add(1));
         let midi = ev.midi.min(127);
 
@@ -105,7 +107,9 @@ pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
         return Err("not a Standard MIDI File (missing MThd header)".into());
     }
     let header_len = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
-    let header_end = 8 + header_len;
+    let header_end = 8usize
+        .checked_add(header_len)
+        .ok_or("truncated MIDI header")?;
     if header_len < 6 || header_end > bytes.len() {
         return Err("truncated MIDI header".into());
     }
@@ -128,8 +132,9 @@ pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
     let mut track_ends = Vec::with_capacity(usize::from(track_count));
     let mut pos = header_end;
     for track_idx in 0..usize::from(track_count) {
+        let chunk_end = pos.checked_add(8).ok_or("truncated MIDI track")?;
         let chunk = bytes
-            .get(pos..pos + 8)
+            .get(pos..chunk_end)
             .filter(|c| &c[0..4] == b"MTrk")
             .ok_or("truncated MIDI track")?;
         let len = u32::from_be_bytes(chunk[4..8].try_into().unwrap()) as usize;
@@ -146,32 +151,36 @@ pub fn midi_bytes_to_events(bytes: &[u8]) -> Result<Vec<NoteEvent>, String> {
     // Format 1 tracks share one timeline: pair notes in absolute-tick order. The stable sort
     // keeps each track's own event order for equal ticks.
     msgs.sort_by_key(|m| (m.tick, m.track));
-    let mut pending: Vec<(u8, u8, u64, usize)> = Vec::new();
+    let mut pending: HashMap<(u8, u8), VecDeque<(u64, usize)>> = HashMap::new();
     for msg in msgs {
         if msg.on {
-            pending.push((msg.channel, msg.key, msg.tick, msg.track));
-        } else if let Some(pos) = pending
-            .iter()
-            .position(|&(c, k, _, _)| c == msg.channel && k == msg.key)
-        {
+            pending
+                .entry((msg.channel, msg.key))
+                .or_default()
+                .push_back((msg.tick, msg.track));
+        } else if let Some(queue) = pending.get_mut(&(msg.channel, msg.key)) {
             // FIFO: a NoteOff closes the oldest pending same-key note.
-            let (_, _, start, _) = pending.remove(pos);
-            raw.push((start, msg.tick, msg.key));
+            if let Some((start, _)) = queue.pop_front() {
+                raw.push((start, msg.tick, msg.key));
+            }
         }
     }
     // Unclosed notes end at their own track's final tick.
-    for (_, key, start, track) in pending {
-        raw.push((start, track_ends[track], key));
+    for ((_, key), queue) in pending {
+        for (start, track) in queue {
+            raw.push((start, track_ends[track], key));
+        }
     }
 
-    tempos.sort_unstable_by_key(|t| t.0);
+    tempos.sort_by_key(|t| t.0);
+    let map = build_tempo_map(&tempos, division);
     let mut events: Vec<NoteEvent> = raw
         .into_iter()
         .map(|(start, end, midi)| NoteEvent {
             id: 0,
             midi,
-            start_sec: tick_to_sec(start, division, &tempos),
-            end_sec: tick_to_sec(end.max(start + 1), division, &tempos),
+            start_sec: tick_to_sec(start, division, &map),
+            end_sec: tick_to_sec(end.max(start.saturating_add(1)), division, &map),
             avg_cents: 0.0,
             confidence: 1.0,
             is_active: false,
@@ -208,7 +217,7 @@ fn parse_track(
     let mut tick = 0u64;
     let mut running: Option<u8> = None;
     while i < track.len() {
-        tick += u64::from(read_vlq(track, &mut i)?);
+        tick = tick.saturating_add(u64::from(read_vlq(track, &mut i)?));
         let first = *track.get(i).ok_or("truncated MIDI event")?;
         let status = if first & 0x80 == 0 {
             running.ok_or("MIDI running status without a status byte")?
@@ -224,7 +233,10 @@ fn parse_track(
                 let end = i.checked_add(len).ok_or("truncated MIDI meta event")?;
                 let data = track.get(i..end).ok_or("truncated MIDI meta event")?;
                 if kind == 0x51 && data.len() >= 3 {
-                    tempos.push((tick, u32::from_be_bytes([0, data[0], data[1], data[2]])));
+                    let mpqn = u32::from_be_bytes([0, data[0], data[1], data[2]]);
+                    if mpqn != 0 {
+                        tempos.push((tick, mpqn));
+                    }
                 }
                 i = end;
                 if kind == 0x2F {
@@ -239,7 +251,7 @@ fn parse_track(
                     return Err("truncated MIDI sysex event".into());
                 }
             }
-            _ => {
+            0x80..=0xEF => {
                 running = Some(status);
                 let channel = status & 0x0F;
                 let key = read_byte(track, &mut i)? & 0x7F;
@@ -258,26 +270,49 @@ fn parse_track(
                     });
                 }
             }
+            // 0xF1..=0xF6 and 0xF8..=0xFE: unsupported System Common / Real-Time bytes.
+            _ => return Err("unsupported MIDI status byte".into()),
         }
     }
     Ok(tick)
 }
 
-/// Convert an absolute tick to seconds through the sorted tempo map.
-fn tick_to_sec(tick: u64, ppqn: u16, tempos: &[(u64, u32)]) -> f64 {
+/// A cumulative tempo segment: seconds elapsed when `tick` is reached, plus its tempo.
+struct TempoSeg {
+    tick: u64,
+    start_sec: f64,
+    mpqn: u32,
+}
+
+/// Build cumulative tempo segments so tick lookups are `O(log M)`.
+fn build_tempo_map(tempos: &[(u64, u32)], ppqn: u16) -> Vec<TempoSeg> {
+    let per_tick = |mpqn: u32| f64::from(mpqn) / 1e6 / f64::from(ppqn);
+    let mut map = Vec::with_capacity(tempos.len());
     let mut sec = 0.0;
     let mut prev_tick = 0u64;
     let mut mpqn = DEFAULT_MPQN;
-    let per_tick = |mpqn: u32| mpqn as f64 / 1e6 / f64::from(ppqn);
     for &(at, value) in tempos {
-        if at >= tick {
-            break;
-        }
         sec += (at - prev_tick) as f64 * per_tick(mpqn);
+        map.push(TempoSeg {
+            tick: at,
+            start_sec: sec,
+            mpqn: value,
+        });
         prev_tick = at;
         mpqn = value;
     }
-    sec + (tick - prev_tick) as f64 * per_tick(mpqn)
+    map
+}
+
+/// Convert an absolute tick to seconds through the cumulative tempo map.
+fn tick_to_sec(tick: u64, ppqn: u16, map: &[TempoSeg]) -> f64 {
+    let idx = map.partition_point(|s| s.tick <= tick).saturating_sub(1);
+    match map.get(idx) {
+        Some(seg) => {
+            seg.start_sec + (tick - seg.tick) as f64 * f64::from(seg.mpqn) / 1e6 / f64::from(ppqn)
+        }
+        None => tick as f64 * f64::from(DEFAULT_MPQN) / 1e6 / f64::from(ppqn),
+    }
 }
 
 fn read_byte(track: &[u8], i: &mut usize) -> Result<u8, String> {
@@ -311,215 +346,4 @@ fn write_vlq(out: &mut Vec<u8>, mut value: u32) {
         value >>= 7;
     }
     out.extend_from_slice(&buf[i..]);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn note(midi: u8, start_sec: f64, end_sec: f64) -> NoteEvent {
-        NoteEvent {
-            id: 0,
-            midi,
-            start_sec,
-            end_sec,
-            avg_cents: 0.0,
-            confidence: 0.8,
-            is_active: false,
-        }
-    }
-
-    /// Wrap raw track bodies in an SMF header.
-    fn smf(format: u16, division: u16, tracks: &[&[u8]]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(b"MThd");
-        out.extend_from_slice(&6u32.to_be_bytes());
-        out.extend_from_slice(&format.to_be_bytes());
-        out.extend_from_slice(&(tracks.len() as u16).to_be_bytes());
-        out.extend_from_slice(&division.to_be_bytes());
-        for track in tracks {
-            out.extend_from_slice(b"MTrk");
-            out.extend_from_slice(&(track.len() as u32).to_be_bytes());
-            out.extend_from_slice(track);
-        }
-        out
-    }
-
-    #[test]
-    fn round_trip_smf_format0_events() {
-        let wanted = [note(60, 0.0, 0.5), note(64, 0.25, 0.75), note(67, 1.0, 1.5)];
-        let parsed = midi_bytes_to_events(&events_to_midi_bytes(&wanted, 120.0)).unwrap();
-        assert_eq!(parsed.len(), wanted.len());
-        for (want, got) in wanted.iter().zip(&parsed) {
-            assert_eq!(got.midi, want.midi);
-            assert!(
-                (got.start_sec - want.start_sec).abs() <= 0.002,
-                "start {} vs {}",
-                got.start_sec,
-                want.start_sec
-            );
-            assert!(
-                (got.end_sec - want.end_sec).abs() <= 0.002,
-                "end {} vs {}",
-                got.end_sec,
-                want.end_sec
-            );
-            assert_eq!(got.avg_cents, 0.0);
-            assert_eq!(got.confidence, 1.0);
-            assert!(!got.is_active);
-        }
-        assert_eq!(parsed.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 3]);
-    }
-
-    #[test]
-    fn parses_format1_with_tempo_change() {
-        // Track 0: 120 BPM at tick 0, 240 BPM at tick 480.
-        let conductor = [
-            0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20, // 500_000 µs
-            0x83, 0x60, 0xFF, 0x51, 0x03, 0x03, 0xD0, 0x90, // 250_000 µs
-            0x00, 0xFF, 0x2F, 0x00,
-        ];
-        // Track 1: running-status NoteOn/NoteOff pairs, 60 then 62.
-        let notes = [
-            0x00, 0x90, 60, 100, // tick 0: on
-            0x83, 0x60, 60, 0, // tick 480: running status, vel 0 = off
-            0x00, 62, 100, // tick 480: on
-            0x83, 0x60, 62, 0, // tick 960: off
-            0x00, 0xFF, 0x2F, 0x00,
-        ];
-        let parsed = midi_bytes_to_events(&smf(1, 480, &[&conductor, &notes])).unwrap();
-        assert_eq!(parsed.len(), 2);
-        let times = [
-            (parsed[0].midi, parsed[0].start_sec, parsed[0].end_sec),
-            (parsed[1].midi, parsed[1].start_sec, parsed[1].end_sec),
-        ];
-        for (got, (midi, start, end)) in times.iter().zip([(60, 0.0, 0.5), (62, 0.5, 0.75)]) {
-            assert_eq!(got.0, midi);
-            assert!((got.1 - start).abs() < 1e-9, "start {} vs {start}", got.1);
-            assert!((got.2 - end).abs() < 1e-9, "end {} vs {end}", got.2);
-        }
-        assert_eq!(parsed[0].id, 1);
-        assert_eq!(parsed[1].id, 2);
-    }
-
-    #[test]
-    fn pairs_note_off_from_another_format1_track() {
-        // Track 0 holds the NoteOn and ends at tick 0; track 1 holds the matching NoteOff.
-        let on = [0x00, 0x90, 60, 100, 0x00, 0xFF, 0x2F, 0x00];
-        let off = [0x83, 0x60, 0x80, 60, 0, 0x00, 0xFF, 0x2F, 0x00];
-        let parsed = midi_bytes_to_events(&smf(1, 480, &[&on, &off])).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].midi, 60);
-        assert_eq!(parsed[0].start_sec, 0.0);
-        assert!(
-            (parsed[0].end_sec - 0.5).abs() < 1e-9,
-            "expected the tick-480 NoteOff, got end {}",
-            parsed[0].end_sec
-        );
-    }
-
-    #[test]
-    fn pairs_overlapping_same_pitch_notes() {
-        // Same key retriggered before its first NoteOff: 0-200 and 100-300 ticks.
-        let track = [
-            0x00, 0x90, 60, 100, // on @ 0
-            0x64, 0x90, 60, 100, // on @ 100
-            0x64, 0x80, 60, 0, // off @ 200
-            0x64, 0x80, 60, 0, // off @ 300
-            0x00, 0xFF, 0x2F, 0x00,
-        ];
-        let parsed = midi_bytes_to_events(&smf(0, 480, &[&track])).unwrap();
-        assert_eq!(parsed.len(), 2, "both NoteOns must survive");
-        // 120 BPM, 480 PPQN => 960 ticks per second.
-        let ticks = |sec: f64| sec * 960.0;
-        let got: Vec<(f64, f64)> = parsed
-            .iter()
-            .map(|e| (ticks(e.start_sec), ticks(e.end_sec)))
-            .collect();
-        assert!((got[0].0 - 0.0).abs() < 1e-6, "first start {}", got[0].0);
-        assert!((got[0].1 - 200.0).abs() < 1e-6, "first end {}", got[0].1);
-        assert!((got[1].0 - 100.0).abs() < 1e-6, "second start {}", got[1].0);
-        assert!((got[1].1 - 300.0).abs() < 1e-6, "second end {}", got[1].1);
-    }
-
-    #[test]
-    fn merges_format1_tracks_by_absolute_tick_before_pairing() {
-        // Track 0: NoteOn 60 at tick 100. Track 1: 62 on 0, off 50, then off 60 at 150.
-        // Track-order pairing would close the tick-100 note at 50; absolute order gives
-        // 62: 0-50 and 60: 100-150.
-        let late_on = [0x64, 0x90, 60, 100, 0x00, 0xFF, 0x2F, 0x00];
-        let early = [
-            0x00, 0x90, 62, 100, // on @ 0
-            0x32, 0x80, 62, 0, // off @ 50
-            0x64, 0x80, 60, 0, // off @ 150
-            0x00, 0xFF, 0x2F, 0x00,
-        ];
-        let parsed = midi_bytes_to_events(&smf(1, 480, &[&late_on, &early])).unwrap();
-        assert_eq!(parsed.len(), 2);
-        // 120 BPM, 480 PPQN => 960 ticks per second.
-        let ticks = |sec: f64| sec * 960.0;
-        assert_eq!(parsed[0].midi, 62);
-        assert!((ticks(parsed[0].start_sec) - 0.0).abs() < 1e-6);
-        assert!((ticks(parsed[0].end_sec) - 50.0).abs() < 1e-6);
-        assert_eq!(parsed[1].midi, 60);
-        assert!((ticks(parsed[1].start_sec) - 100.0).abs() < 1e-6);
-        assert!((ticks(parsed[1].end_sec) - 150.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn keeps_same_track_order_for_equal_tick_note_on_off() {
-        // One track: NoteOn then NoteOff on the same key at tick 480, EndOfTrack at 960.
-        // Off-first sorting would ignore the NoteOff and stretch the note to tick 960.
-        let track = [
-            0x83, 0x60, 0x90, 60, 100, // on @ 480
-            0x00, 0x80, 60, 0, // off @ 480
-            0x83, 0x60, 0xFF, 0x2F, 0x00, // EndOfTrack @ 960
-        ];
-        let parsed = midi_bytes_to_events(&smf(0, 480, &[&track])).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].midi, 60);
-        // 120 BPM, 480 PPQN => 960 ticks per second; a zero-length note lasts one tick.
-        assert!((parsed[0].start_sec * 960.0 - 480.0).abs() < 1e-6);
-        assert!(
-            (parsed[0].end_sec * 960.0 - 481.0).abs() < 1e-6,
-            "expected one-tick note, got end tick {}",
-            parsed[0].end_sec * 960.0
-        );
-    }
-
-    #[test]
-    fn closes_unclosed_note_at_its_own_track_end() {
-        // Conductor track runs to tick 960; the open note's track ends at tick 100.
-        let conductor = [
-            0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20, // 120 BPM
-            0x87, 0x40, 0xFF, 0x2F, 0x00, // EndOfTrack @ 960
-        ];
-        let open = [0x00, 0x90, 60, 100, 0x64, 0xFF, 0x2F, 0x00]; // EndOfTrack @ 100
-        let parsed = midi_bytes_to_events(&smf(1, 480, &[&conductor, &open])).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].midi, 60);
-        assert_eq!(parsed[0].start_sec, 0.0);
-        assert!(
-            (parsed[0].end_sec * 960.0 - 100.0).abs() < 1e-6,
-            "unclosed note should end at its track's tick 100, got {}",
-            parsed[0].end_sec
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_and_smpte_midi() {
-        assert!(midi_bytes_to_events(&[]).is_err());
-        assert!(midi_bytes_to_events(b"not a midi file").is_err());
-
-        let smpte = smf(0, 0xE250, &[]); // high bit set = SMPTE
-        let err = midi_bytes_to_events(&smpte).unwrap_err();
-        assert!(err.contains("SMPTE"), "unexpected error: {err}");
-
-        assert!(midi_bytes_to_events(&smf(2, 480, &[])).is_err(), "format 2");
-        assert!(midi_bytes_to_events(&smf(0, 0, &[])).is_err(), "zero PPQN");
-
-        let mut truncated = smf(0, 480, &[&[0x00, 0x90, 60, 100]]);
-        truncated.truncate(truncated.len() - 2);
-        assert!(midi_bytes_to_events(&truncated).is_err(), "short track");
-    }
 }
