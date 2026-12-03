@@ -13,18 +13,12 @@ Free, open-source utility for musicians to convert audio samples and live audio 
 
 ## Features
 
-- **Pitch & chord detection**: monophonic (1 voice) or polyphonic (1–8 voices) detection with a live note, frequency, cents, and optional confidence HUD.
-- **Piano roll**: time-aligned note timeline with zero-latency audio passthrough and a seek bar.
-- **Note editing**: add, move, resize, and delete notes in Piano Roll and Guitar Tab; adjust selected tab frets with `+` / `-`.
-- **Guitar Tab**: synced tab view with up to three fingering variations, built-in instruments (guitar, bass, and more), and custom tunings you can create, rename, and edit.
+- **Pitch & chord detection**: monophonic or polyphonic (up to 8 voices) detection with live note, frequency, and cents readout.
+- **Piano roll & Guitar Tab**: synced piano roll and guitar tab views with fingering variations, built-in instruments, and custom tunings.
+- **Note editing & playback**: add, move, resize, or delete notes and preview them with the built-in synth.
 - **Audio & MIDI import**: open or drag-and-drop audio (`.wav`, `.mp3`, `.flac`, `.ogg`) and MIDI (`.mid`, `.midi`) files.
-- **Note playback**: play detected notes through the built-in synth with `Space` or the toolbar `Play` / `Stop` button.
-- **Click-to-audition**: click any note block to hear it through the built-in synth.
-- **Settings audio previews**: hear `Min Note Duration` and `Noise Gate` changes while adjusting their sliders.
-- **Automatic re-analysis**: detection setting changes re-analyze loaded or recorded audio after a short debounce; manual edits require confirmation before they are discarded.
-- **MIDI export**: save notes as an SMF Format 0 `.mid` file or copy MIDI directly to the clipboard.
-- **Standalone mode**: run without a DAW for file import, tab/piano-roll editing, note playback, and MIDI export (live recording is disabled).
-- **Standalone drag-and-drop**: drop audio and MIDI files onto the app on Windows or macOS.
+- **MIDI export**: save as a `.mid` file or copy MIDI directly to the clipboard.
+- **Plugin & standalone**: runs as a VST3/CLAP plugin with zero-latency audio passthrough, or as a standalone desktop app.
 
 ### Controls
 
