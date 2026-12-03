@@ -18,7 +18,7 @@ pub mod settings;
 
 use audition::AUDITION_RING_CAPACITY;
 use params::NotefyParams;
-use pipeline::{AudioShared, RING_CAPACITY};
+use pipeline::{AudioShared, AUDIO_CAPTURE_RING_CAPACITY, RING_CAPACITY};
 
 const INITIAL_SAMPLE_RATE: f32 = 48_000.0;
 
@@ -30,6 +30,9 @@ pub struct NotefyPlugin {
     consumer: Option<rtrb::Consumer<PitchFrame>>,
     audition_rx: rtrb::Consumer<f32>,
     audition_tx: Option<rtrb::Producer<f32>>,
+    audio_capture_tx: rtrb::Producer<f32>,
+    audio_capture_rx: Option<rtrb::Consumer<f32>>,
+    last_audition_flush_epoch: u32,
     was_editor_open: bool,
 }
 
@@ -37,6 +40,8 @@ impl Default for NotefyPlugin {
     fn default() -> Self {
         let (producer, consumer) = rtrb::RingBuffer::new(RING_CAPACITY);
         let (audition_tx, audition_rx) = rtrb::RingBuffer::new(AUDITION_RING_CAPACITY);
+        let (audio_capture_tx, audio_capture_rx) =
+            rtrb::RingBuffer::new(AUDIO_CAPTURE_RING_CAPACITY);
         Self {
             params: Arc::new(NotefyParams::default()),
             shared: Arc::new(AudioShared::new(INITIAL_SAMPLE_RATE)),
@@ -45,6 +50,9 @@ impl Default for NotefyPlugin {
             consumer: Some(consumer),
             audition_rx,
             audition_tx: Some(audition_tx),
+            audio_capture_tx,
+            audio_capture_rx: Some(audio_capture_rx),
+            last_audition_flush_epoch: 0,
             was_editor_open: false,
         }
     }
@@ -55,6 +63,11 @@ impl NotefyPlugin {
     /// clicked-note samples to the audio thread.
     pub fn take_audition_tx(&mut self) -> Option<rtrb::Producer<f32>> {
         self.audition_tx.take()
+    }
+
+    /// Takes the UI-thread half of the live-audio capture ring (Wave 2 wiring).
+    pub fn take_audio_capture_rx(&mut self) -> Option<rtrb::Consumer<f32>> {
+        self.audio_capture_rx.take()
     }
 
     /// Called by `process()`. Runs analysis on the input, then mixes queued
@@ -120,10 +133,30 @@ impl NotefyPlugin {
             [mono] => self.detector.push_samples_poly(mono, &mut on_frame),
             [] => {}
         }
+
+        // Lock-free mono downmix for live re-analysis; drop silently on full ring.
+        match channels {
+            [left, right, ..] => {
+                for i in 0..left.len().min(right.len()) {
+                    let _ = self.audio_capture_tx.push(0.5 * (left[i] + right[i]));
+                }
+            }
+            [mono] => {
+                for &s in mono.iter() {
+                    let _ = self.audio_capture_tx.push(s);
+                }
+            }
+            [] => {}
+        }
     }
 
     /// Sum one queued audition sample per frame into every output channel.
     fn mix_audition(&mut self, channels: &mut [&mut [f32]]) {
+        let epoch = self.shared.audition_flush_epoch();
+        if epoch != self.last_audition_flush_epoch {
+            self.last_audition_flush_epoch = epoch;
+            while self.audition_rx.pop().is_ok() {}
+        }
         let n = channels.first().map_or(0, |channel| channel.len());
         for i in 0..n {
             let Ok(sample) = self.audition_rx.pop() else {
@@ -447,6 +480,10 @@ mod tests {
         let mut orig_r = vec![0.0f32; block_size];
 
         let mut received = 0usize;
+        let mut captured = 0usize;
+        let mut capture_rx = plugin.take_audio_capture_rx().unwrap();
+        let mut audition_tx = plugin.take_audition_tx().unwrap();
+        let mut flushed = false;
         let mut sample_idx = 0usize;
         let mut passthrough_mismatch = false;
         let mut last_playing = true;
@@ -472,6 +509,14 @@ mod tests {
 
                 // Toggle the host transport every 0.5 s; sync is off, so capture keeps running.
                 last_playing = (sample_idx / 24_000).is_multiple_of(2);
+                if sample_idx >= 24_000 && !flushed {
+                    // Queue audition then bump: next mix flushes it, output stays bit-identical.
+                    for _ in 0..32 {
+                        let _ = audition_tx.push(0.2f32);
+                    }
+                    plugin.shared.bump_audition_flush();
+                    flushed = true;
+                }
                 plugin.process_channels(&mut [&mut l[..n], &mut r[..n]], true, last_playing);
 
                 // Audio output must stay bit-identical to input.
@@ -489,17 +534,99 @@ mod tests {
                         received += 1;
                     }
                 }
+                while capture_rx.pop().is_ok() {
+                    captured += 1;
+                }
                 sample_idx += n;
             }
         });
 
         assert!(!passthrough_mismatch, "processed audio differs from input");
         assert!(received > 1000, "expected >1000 estimates, got {received}");
+        assert!(
+            captured > 1000,
+            "expected >1000 captured samples, got {captured}"
+        );
+        assert!(flushed, "audition flush never exercised");
+        assert_eq!(
+            plugin.last_audition_flush_epoch,
+            plugin.shared.audition_flush_epoch()
+        );
         assert_eq!(plugin.shared.host_playing(), last_playing);
         assert!(
             plugin.shared.dropped_frames() > 0,
             "expected ring overflow drop count when consumer stops draining"
         );
+    }
+
+    #[test]
+    fn capture_pushes_mono_samples_and_skips_when_standalone_or_closed() {
+        let mut plugin = NotefyPlugin::default();
+        plugin.prepare_detector(48_000.0);
+        let mut rx = plugin.take_audio_capture_rx().unwrap();
+        assert!(plugin.take_audio_capture_rx().is_none());
+
+        // Stereo: mono downmix 0.5 * (L + R).
+        let mut l = vec![0.2f32, -0.4, 1.0, 0.0];
+        let mut r = vec![0.6f32, 0.4, -1.0, 0.5];
+        plugin.process_channels(&mut [&mut l, &mut r], true, true);
+        let got: Vec<f32> = std::iter::from_fn(|| rx.pop().ok()).collect();
+        assert_eq!(got, vec![0.4, 0.0, 0.0, 0.25]);
+
+        // Mono: sample pushed verbatim.
+        let mut mono = vec![0.1f32, -0.2, 0.3];
+        plugin.process_channels(&mut [&mut mono], true, true);
+        let got: Vec<f32> = std::iter::from_fn(|| rx.pop().ok()).collect();
+        assert_eq!(got, vec![0.1, -0.2, 0.3]);
+
+        // Editor closed: nothing captured.
+        let mut l = vec![0.5f32; 4];
+        let mut r = vec![0.5f32; 4];
+        plugin.process_channels(&mut [&mut l, &mut r], false, true);
+        assert!(rx.pop().is_err(), "closed editor must not capture");
+
+        // Standalone: nothing captured.
+        plugin.shared.set_standalone(true);
+        plugin.process_channels(&mut [&mut l, &mut r], true, true);
+        assert!(rx.pop().is_err(), "standalone must not capture");
+    }
+
+    #[test]
+    fn mix_audition_flushes_ring_on_epoch_bump() {
+        let mut plugin = NotefyPlugin::default();
+        let mut tx = plugin.take_audition_tx().unwrap();
+        let queued = [0.5f32, -0.5, 0.25, -0.25];
+        for &s in &queued {
+            tx.push(s).unwrap();
+        }
+
+        // No bump yet: queued samples mix normally (editor closed, mix still runs).
+        let mut l = vec![0.0f32; queued.len()];
+        let mut r = vec![0.0f32; queued.len()];
+        plugin.process_channels(&mut [&mut l, &mut r], false, false);
+        assert_eq!(l, queued);
+        assert_eq!(r, queued);
+
+        // Bump: queued samples are drained before mixing, output stays silent.
+        for &s in &queued {
+            tx.push(s).unwrap();
+        }
+        plugin.shared.bump_audition_flush();
+        let mut l = vec![0.0f32; queued.len()];
+        let mut r = vec![0.0f32; queued.len()];
+        plugin.process_channels(&mut [&mut l, &mut r], false, false);
+        assert_eq!(l, vec![0.0; queued.len()]);
+        assert_eq!(r, vec![0.0; queued.len()]);
+
+        // After flush, new samples mix again.
+        for &s in &queued {
+            tx.push(s).unwrap();
+        }
+        let mut l = vec![0.0f32; queued.len()];
+        let mut r = vec![0.0f32; queued.len()];
+        plugin.process_channels(&mut [&mut l, &mut r], false, false);
+        assert_eq!(l, queued);
+        assert_eq!(r, queued);
     }
 
     #[test]
