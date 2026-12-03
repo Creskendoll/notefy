@@ -8,7 +8,7 @@ use crate::params::{AccidentalStyleParam, NotefyParams};
 use crate::pipeline::{AudioShared, UiPipeline};
 use crate::platform_drop::DropState;
 use crate::settings;
-use nih_plug::prelude::{Editor, GuiContext, ParentWindowHandle, PluginApi};
+use nih_plug::prelude::{Editor, GuiContext, ParamSetter, ParentWindowHandle, PluginApi};
 use nih_plug_egui::egui::{self, Vec2};
 use nih_plug_egui::{create_egui_editor, resizable_window::ResizableWindow};
 use notefy_dsp::tab::InstrumentAction;
@@ -176,11 +176,33 @@ fn start_clip_job(
     ctx.request_repaint();
 }
 
+/// Opening or dropping an audio clip disarms `Record`; the user can re-arm it to
+/// overwrite the clip from the playhead.
+#[allow(clippy::too_many_arguments)]
+fn begin_audio_load(
+    state: &EditorUserState,
+    pipeline: &mut UiPipeline,
+    setter: &ParamSetter,
+    name: String,
+    source: ClipSource,
+    config: TrackerConfig,
+    noise_gate_db: f32,
+    ctx: &egui::Context,
+) {
+    if state.params.sync_transport.value() {
+        setter.begin_set_parameter(&state.params.sync_transport);
+        setter.set_parameter(&state.params.sync_transport, false);
+        setter.end_set_parameter(&state.params.sync_transport);
+    }
+    pipeline.set_record_armed(false, &state.shared);
+    start_clip_job(state, pipeline, name, source, config, noise_gate_db, ctx);
+}
+
 fn start_reanalysis_job(
     params: &NotefyParams,
     clip_job: &Mutex<Option<ClipAnalysisJob>>,
     reanalysis_job: &Mutex<bool>,
-    pipeline: &UiPipeline,
+    pipeline: &mut UiPipeline,
     ctx: &egui::Context,
 ) {
     let Some(clip) = pipeline.reanalysis_source() else {
@@ -189,6 +211,7 @@ fn start_reanalysis_job(
     let detection = settings::detection_settings(params);
     let config = settings::tracker_config(params);
     let wakeup_ctx = ctx.clone();
+    pipeline.begin_reanalysis_load(clip.name.clone());
     let job = ClipAnalysisJob::spawn(
         clip.name.clone(),
         ClipSource::Decoded(clip),
@@ -206,7 +229,7 @@ fn start_reanalysis_if_due(
     params: &NotefyParams,
     clip_job: &Mutex<Option<ClipAnalysisJob>>,
     reanalysis_job: &Mutex<bool>,
-    pipeline: &UiPipeline,
+    pipeline: &mut UiPipeline,
     now: Instant,
     ctx: &egui::Context,
 ) -> bool {
@@ -343,8 +366,11 @@ fn drain_clip_job(job: &ClipAnalysisJob, pipeline: &mut UiPipeline, reanalysis: 
             }
         }
     };
-    if !reanalysis {
-        if let Some((progress, events, analyzed_sec)) = latest {
+    if let Some((progress, events, analyzed_sec)) = latest {
+        if reanalysis {
+            // Keep the board (and manual edits) while the spinner advances.
+            pipeline.set_loading_progress(progress);
+        } else {
             pipeline.apply_clip_progress(progress, events, analyzed_sec);
         }
     }
@@ -592,7 +618,7 @@ pub fn create(
                         &state.params,
                         &state.clip_job,
                         &state.reanalysis_job,
-                        &pipeline,
+                        &mut pipeline,
                         Instant::now(),
                         ctx,
                     );
@@ -625,9 +651,10 @@ pub fn create(
                     let selection = state.dialogs.result.lock().take();
                     if let Some((kind, path)) = selection {
                         match kind {
-                            DialogKind::OpenAudio => start_clip_job(
+                            DialogKind::OpenAudio => begin_audio_load(
                                 state,
                                 &mut pipeline,
+                                setter,
                                 clip_name(&path),
                                 ClipSource::Path(path),
                                 config,
@@ -658,9 +685,10 @@ pub fn create(
                         if is_midi_path(&path) {
                             load_midi_path(state, &mut pipeline, &path, config, noise_gate_db, ctx);
                         } else {
-                            start_clip_job(
+                            begin_audio_load(
                                 state,
                                 &mut pipeline,
+                                setter,
                                 clip_name(&path),
                                 ClipSource::Path(path),
                                 config,
@@ -701,18 +729,20 @@ pub fn create(
                             }
                         } else {
                             match (dropped.path, dropped.bytes) {
-                                (Some(path), _) => start_clip_job(
+                                (Some(path), _) => begin_audio_load(
                                     state,
                                     &mut pipeline,
+                                    setter,
                                     dropped.name,
                                     ClipSource::Path(path),
                                     config,
                                     noise_gate_db,
                                     ctx,
                                 ),
-                                (None, Some(bytes)) => start_clip_job(
+                                (None, Some(bytes)) => begin_audio_load(
                                     state,
                                     &mut pipeline,
+                                    setter,
                                     dropped.name,
                                     ClipSource::Bytes(bytes),
                                     config,
@@ -928,8 +958,45 @@ mod tests {
     use super::*;
     use crate::clip::{a4_wav_bytes, AnalyzedClip};
     use crate::pipeline::{AudioShared, RING_CAPACITY};
+    use nih_plug::prelude::{GuiContext, ParamPtr, PluginState};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Weak;
     use std::time::{Duration, Instant};
+
+    struct ParamContext {
+        sets: Arc<AtomicUsize>,
+        last_normalized: Arc<std::sync::Mutex<Option<f32>>>,
+    }
+
+    impl GuiContext for ParamContext {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Standalone
+        }
+
+        fn request_resize(&self) -> bool {
+            true
+        }
+
+        unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+
+        unsafe fn raw_set_parameter_normalized(&self, _param: ParamPtr, normalized: f32) {
+            self.sets.fetch_add(1, Ordering::SeqCst);
+            *self.last_normalized.lock().unwrap() = Some(normalized);
+        }
+
+        unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+
+        fn get_state(&self) -> PluginState {
+            PluginState {
+                version: String::new(),
+                params: BTreeMap::new(),
+                fields: BTreeMap::new(),
+            }
+        }
+
+        fn set_state(&self, _state: PluginState) {}
+    }
 
     fn make_pipeline() -> UiPipeline {
         let (_prod, cons) = rtrb::RingBuffer::new(RING_CAPACITY);
@@ -1103,6 +1170,46 @@ mod tests {
     }
 
     #[test]
+    fn opening_audio_disarms_record() {
+        let (state, _audition_rx) = make_editor_state();
+        let mut pipeline = state.pipeline.lock();
+        assert!(state.params.sync_transport.value(), "armed by default");
+
+        let sets = Arc::new(AtomicUsize::new(0));
+        let mock = ParamContext {
+            sets: sets.clone(),
+            last_normalized: Arc::default(),
+        };
+        let setter = ParamSetter::new(&mock);
+        begin_audio_load(
+            &state,
+            &mut pipeline,
+            &setter,
+            "clip.wav".to_owned(),
+            ClipSource::Bytes(a4_wav_bytes(0.2).into()),
+            TrackerConfig::default(),
+            -50.0,
+            &egui::Context::default(),
+        );
+
+        assert_eq!(
+            sets.load(Ordering::SeqCst),
+            1,
+            "audio load sets Record=false"
+        );
+        assert_eq!(
+            *mock.last_normalized.lock().unwrap(),
+            Some(0.0),
+            "Record must be sent the false value"
+        );
+        assert!(
+            !pipeline.record_armed(),
+            "pipeline disarms on the same frame"
+        );
+        assert!(pipeline.snapshot().loading.is_some(), "clip load starts");
+    }
+
+    #[test]
     fn editor_instrument_action_updates_store_and_persisted_param() {
         let mut instruments = InstrumentStore::load(None, "");
         let persisted = RwLock::new(String::new());
@@ -1157,7 +1264,7 @@ mod tests {
             &state.params,
             &state.clip_job,
             &state.reanalysis_job,
-            &pipeline,
+            &mut pipeline,
             now + Duration::from_millis(149),
             &egui::Context::default(),
         ));
@@ -1167,14 +1274,22 @@ mod tests {
             &state.params,
             &state.clip_job,
             &state.reanalysis_job,
-            &pipeline,
+            &mut pipeline,
             now + Duration::from_millis(150),
             &ctx,
         ));
         assert!(*state.reanalysis_job.lock());
+        {
+            let snap = pipeline.snapshot();
+            let loading = snap.loading.clone().expect("reanalysis loading indicator");
+            assert_eq!(loading.label, "recording.wav");
+            assert_eq!(loading.progress, None);
+            assert!(!snap.events.is_empty(), "reanalysis keeps the board");
+        }
         wait_for_reanalysis(&state, &mut pipeline);
         assert_eq!(pipeline.loaded_clip().unwrap() as *const _, loaded_clip);
         assert!(!pipeline.snapshot().events.is_empty());
+        assert!(pipeline.snapshot().loading.is_none());
     }
 
     #[test]
@@ -1218,6 +1333,7 @@ mod tests {
         assert!(!state.reanalysis_pending_confirm);
         assert!(!pipeline.has_manual_edits());
         assert!(state.clip_job.lock().is_some());
+        assert!(pipeline.snapshot().loading.is_some());
         wait_for_reanalysis(&state, &mut pipeline);
     }
 
