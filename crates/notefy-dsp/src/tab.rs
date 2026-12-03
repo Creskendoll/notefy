@@ -8,13 +8,13 @@ pub use library::{
 };
 
 pub const MAX_TAB_VARIANTS: usize = 3;
-pub const MAX_CLUSTER_FRETS: u8 = 5;
-pub const CHORD_WINDOW_SEC: f64 = 0.030;
-pub const OVERLAP_TOLERANCE_SEC: f64 = 0.015;
+pub(crate) const MAX_CLUSTER_FRETS: u8 = 5;
+pub(crate) const CHORD_WINDOW_SEC: f64 = 0.030;
+pub(crate) const OVERLAP_TOLERANCE_SEC: f64 = 0.015;
 /// Candidate voicings kept per chord group per zone before the Viterbi pass.
-pub const MAX_ZONE_CANDIDATES: usize = 12;
+pub(crate) const MAX_ZONE_CANDIDATES: usize = 12;
 /// Minimum `mean_fret` distance between two returned variants.
-pub const MIN_VARIANT_MEAN_GAP: f32 = 2.0;
+pub(crate) const MIN_VARIANT_MEAN_GAP: f32 = 2.0;
 
 pub const MIN_STRINGS: usize = 1;
 pub const MAX_STRINGS: usize = 12;
@@ -23,7 +23,7 @@ pub const MAX_STRING_MIDI: u8 = 108;
 pub const MIN_MAX_FRET: u8 = 1;
 pub const MAX_MAX_FRET: u8 = 36;
 pub const MAX_INSTRUMENT_NAME_LEN: usize = 64;
-pub const MAX_ENUMERATED_VOICINGS: usize = 2048;
+pub(crate) const MAX_ENUMERATED_VOICINGS: usize = 2048;
 
 pub const BUILTIN_GUITAR_6_ID: &str = "builtin:guitar-6";
 pub const BUILTIN_BASS_4_ID: &str = "builtin:bass-4";
