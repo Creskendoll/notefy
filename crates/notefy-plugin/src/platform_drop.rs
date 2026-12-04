@@ -88,6 +88,10 @@ pub mod win_drop {
     type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
 
     const WM_NCDESTROY: u32 = 0x0082;
+    const WM_SETFOCUS: u32 = 0x0007;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
     const WM_DROPFILES: u32 = 0x0233;
     const WM_COPYGLOBALDATA: u32 = 0x0049;
     const WM_COPYDATA: u32 = 0x004A;
@@ -114,10 +118,13 @@ pub mod win_drop {
             filter: *mut core::ffi::c_void,
         ) -> i32;
         fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn GetActiveWindow() -> Hwnd;
         fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
+        fn GetFocus() -> Hwnd;
         fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
         fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
         fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn SetFocus(hwnd: Hwnd) -> Hwnd;
         fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
     }
 
@@ -136,6 +143,7 @@ pub mod win_drop {
     struct Subclass {
         old_proc: WndProc,
         drop_state: Arc<DropState>,
+        focus_target: Option<isize>,
     }
 
     fn subclasses() -> &'static Mutex<HashMap<isize, Subclass>> {
@@ -150,6 +158,7 @@ pub mod win_drop {
             Subclass {
                 old_proc: DefWindowProcW,
                 drop_state: Arc::new(DropState::default()),
+                focus_target: None,
             },
         );
     }
@@ -186,6 +195,15 @@ pub mod win_drop {
         }
     }
 
+    /// Keyboard focus lands on the baseview child, falling back to this window.
+    fn resolved_focus(hwnd: Hwnd, focus_target: Option<isize>) -> Hwnd {
+        focus_target.map_or(hwnd, |target| target as Hwnd)
+    }
+
+    fn is_click_message(msg: u32) -> bool {
+        matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+    }
+
     /// The baseview window is created synchronously by the editor's `spawn`.
     ///
     /// # Safety
@@ -201,13 +219,14 @@ pub mod win_drop {
         let mut hwnds = Vec::new();
         let parent_is_baseview = class_name(parent).starts_with("Baseview-");
         let child = find_baseview_child(parent);
+        let focus_target = (is_standalone && !child.is_null()).then_some(child as isize);
 
         if is_standalone || parent_is_baseview {
             unsafe {
                 allow_drop_messages(parent);
                 RevokeDragDrop(parent);
                 DragAcceptFiles(parent, 1);
-                hwnds.extend(subclass(parent, drop_state.clone()));
+                hwnds.extend(subclass(parent, drop_state.clone(), focus_target));
                 // baseview registers its own drop target *after* the build callback this runs
                 // in, so defer the revoke until its message loop pumps this message.
                 PostMessageW(parent, WM_APP_FINALIZE_DROP, 0, 0);
@@ -222,7 +241,7 @@ pub mod win_drop {
                 allow_drop_messages(child);
                 RevokeDragDrop(child);
                 DragAcceptFiles(child, 1);
-                hwnds.extend(subclass(child, drop_state));
+                hwnds.extend(subclass(child, drop_state, None));
             }
         }
         DropGuard { hwnds }
@@ -248,7 +267,11 @@ pub mod win_drop {
         }
     }
 
-    unsafe fn subclass(hwnd: Hwnd, drop_state: Arc<DropState>) -> Option<isize> {
+    unsafe fn subclass(
+        hwnd: Hwnd,
+        drop_state: Arc<DropState>,
+        focus_target: Option<isize>,
+    ) -> Option<isize> {
         let key = hwnd as isize;
         if subclasses().lock().contains_key(&key) {
             return None;
@@ -264,6 +287,7 @@ pub mod win_drop {
             Subclass {
                 old_proc: unsafe { std::mem::transmute::<isize, WndProc>(old) },
                 drop_state,
+                focus_target,
             },
         );
         Some(key)
@@ -278,10 +302,11 @@ pub mod win_drop {
         let entry = subclasses()
             .lock()
             .get(&(hwnd as isize))
-            .map(|entry| (entry.old_proc, entry.drop_state.clone()));
-        let Some((old_proc, drop_state)) = entry else {
+            .map(|entry| (entry.old_proc, entry.drop_state.clone(), entry.focus_target));
+        let Some((old_proc, drop_state, focus_target)) = entry else {
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         };
+        let target = resolved_focus(hwnd, focus_target);
 
         if msg == WM_APP_FINALIZE_DROP {
             // Runs once baseview has registered its own OLE drop target on this window.
@@ -289,11 +314,26 @@ pub mod win_drop {
                 RevokeDragDrop(hwnd);
                 DragAcceptFiles(hwnd, 1);
                 allow_drop_messages(hwnd);
+                if let Some(target) = focus_target {
+                    if GetActiveWindow() == hwnd {
+                        SetFocus(target as Hwnd);
+                    }
+                }
             }
             return 0;
         }
 
+        if msg == WM_SETFOCUS {
+            if let Some(target) = focus_target {
+                // Window activation focuses the parent; hand it to the egui child.
+                unsafe { SetFocus(target as Hwnd) };
+            }
+        } else if is_click_message(msg) && unsafe { GetFocus() } != target {
+            unsafe { SetFocus(target) };
+        }
+
         if msg == WM_DROPFILES {
+            unsafe { SetFocus(target) };
             let hdrop = wparam as Hdrop;
             let count = unsafe { DragQueryFileW(hdrop, u32::MAX, ptr::null_mut(), 0) };
             let mut paths = Vec::with_capacity(1);
@@ -342,6 +382,23 @@ pub mod win_drop {
                 [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA]
             );
             assert_eq!(MSGFLT_ALLOW, 1);
+        }
+
+        #[test]
+        fn focus_resolves_to_child_or_self() {
+            let hwnd = 0x1234 as Hwnd;
+            assert_eq!(resolved_focus(hwnd, None), hwnd);
+            assert_eq!(resolved_focus(hwnd, Some(0x5678)), 0x5678 as Hwnd);
+        }
+
+        #[test]
+        fn click_messages_are_the_three_mouse_buttons() {
+            for msg in [WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN] {
+                assert!(is_click_message(msg));
+            }
+            for msg in [WM_SETFOCUS, WM_DROPFILES, WM_APP_FINALIZE_DROP] {
+                assert!(!is_click_message(msg));
+            }
         }
     }
 }
