@@ -264,7 +264,11 @@ impl AuditionPlayer {
             }
             let t = self.sequence.cursor as f64 / sample_rate;
             if t >= self.sequence.end_sec + PLAYBACK_TAIL_SEC {
-                self.stop_sequence();
+                // Keep the sequence active until the queued tail is heard, so the
+                // playhead tracks it instead of jumping back to zero early.
+                if capacity - tx.slots() == 0 {
+                    self.stop_sequence();
+                }
                 break;
             }
 
@@ -714,6 +718,34 @@ mod tests {
             let tail_start = (0.2 * sr) as usize;
             assert!(buf[tail_start..].iter().all(|s| s.abs() < 1e-3));
         }
+    }
+
+    #[test]
+    fn sequence_stays_active_until_queued_tail_drains() {
+        let (mut tx, mut rx) = rtrb::RingBuffer::new(4_096);
+        let mut player = AuditionPlayer::new();
+        assert!(player.start_sequence(&[note(0.0, 0.01)], 0.0, SR, 440.0));
+
+        // Generation reaches the end first; the ring still holds the tail.
+        player.pump(&mut tx);
+        let queued = 4_096 - tx.slots();
+        assert!(queued > 0);
+        assert!(player.is_sequence_playing());
+        player.pump(&mut tx);
+        assert!(player.is_sequence_playing());
+        assert_eq!(4_096 - tx.slots(), queued, "draining must not generate");
+
+        for _ in 0..queued / 2 {
+            assert!(rx.pop().is_ok());
+        }
+        player.pump(&mut tx);
+        assert!(player.is_sequence_playing());
+        assert!(player.sequence_playhead_sec(4_096 - tx.slots()).is_some());
+
+        while rx.pop().is_ok() {}
+        player.pump(&mut tx);
+        assert!(!player.is_sequence_playing());
+        assert!(player.sequence_playhead_sec(0).is_none());
     }
 
     #[test]

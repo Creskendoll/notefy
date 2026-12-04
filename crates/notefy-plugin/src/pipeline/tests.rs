@@ -1112,6 +1112,55 @@ fn record_armed_allows_playback_toggle() {
 }
 
 #[test]
+fn natural_end_resets_playhead_while_pause_preserves_it() {
+    let (_prod, shared, mut pipe) = make_pipeline();
+    let (audition_tx, mut audition_rx) =
+        rtrb::RingBuffer::new(crate::audition::AUDITION_RING_CAPACITY);
+    pipe.set_audition_tx(audition_tx);
+    pipe.load_midi_events(vec![NoteEvent {
+        id: 1,
+        midi: 69,
+        start_sec: 0.0,
+        end_sec: 0.05,
+        avg_cents: 0.0,
+        confidence: 1.0,
+        is_active: false,
+    }]);
+
+    pipe.toggle_playback(&shared, 440.0);
+    shared.acknowledge_audition_flush(shared.audition_flush_epoch());
+    let mut pumped = 0;
+    while pipe.is_playing() && pumped < 1_000 {
+        pipe.pump_audition(&shared);
+        while audition_rx.pop().is_ok() {}
+        pumped += 1;
+    }
+    assert!(
+        !pipe.is_playing(),
+        "playback must stop after the queued tail"
+    );
+    assert!(pumped > 1);
+    assert_eq!(pipe.snapshot().now_sec, 0.0, "end must rewind the playhead");
+
+    // Pausing mid-playback keeps the current playhead for resume.
+    pipe.toggle_playback(&shared, 440.0);
+    shared.acknowledge_audition_flush(shared.audition_flush_epoch());
+    pipe.pump_audition(&shared);
+    for _ in 0..480 {
+        assert!(audition_rx.pop().is_ok());
+    }
+    pipe.pump_audition(&shared);
+    let paused = pipe.snapshot().now_sec;
+    assert!(paused > 0.0 && paused < 0.05, "paused at {paused}");
+
+    pipe.toggle_playback(&shared, 440.0);
+    assert!(!pipe.is_playing());
+    shared.acknowledge_audition_flush(shared.audition_flush_epoch());
+    pipe.pump_audition(&shared);
+    assert_eq!(pipe.snapshot().now_sec, paused);
+}
+
+#[test]
 fn record_disarmed_ignores_incoming_frames() {
     let (mut prod, shared, mut pipe) = make_pipeline();
     let (mut audio_tx, audio_rx) = rtrb::RingBuffer::new(AUDIO_CAPTURE_RING_CAPACITY);
