@@ -12,7 +12,7 @@ pub const AUDITION_RING_CAPACITY: usize = 65_536;
 
 /// Sequence playback keeps at most this much audio buffered ahead of the
 /// playhead, so stop/seek stays responsive.
-pub const PLAYBACK_LOOKAHEAD_SEC: f64 = 0.080;
+pub const PLAYBACK_LOOKAHEAD_SEC: f64 = 0.250;
 /// Settings preview tone length for the noise gate.
 pub const GATE_PREVIEW_DURATION_SEC: f64 = 0.200;
 /// Bounds of the linear gain used by the noise-gate preview.
@@ -734,7 +734,7 @@ mod tests {
 
         assert!(
             elapsed < std::time::Duration::from_millis(5),
-            "80 ms chunk took {elapsed:?}"
+            "lookahead chunk took {elapsed:?}"
         );
         let chunk: Vec<f32> = std::iter::from_fn(|| rx.pop().ok()).collect();
         assert_near_count(
