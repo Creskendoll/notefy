@@ -89,6 +89,11 @@ pub mod win_drop {
 
     const WM_NCDESTROY: u32 = 0x0082;
     const WM_DROPFILES: u32 = 0x0233;
+    const WM_COPYGLOBALDATA: u32 = 0x0049;
+    const WM_COPYDATA: u32 = 0x004A;
+    const WM_APP_FINALIZE_DROP: u32 = 0x8000 + 0x4E;
+    const DROP_FILTER_MESSAGES: [u32; 3] = [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA];
+    const MSGFLT_ALLOW: u32 = 1;
     const GW_CHILD: u32 = 5;
     const GW_HWNDNEXT: u32 = 2;
     const GWLP_WNDPROC: i32 = -4;
@@ -102,10 +107,17 @@ pub mod win_drop {
             wparam: usize,
             lparam: isize,
         ) -> isize;
+        fn ChangeWindowMessageFilterEx(
+            hwnd: Hwnd,
+            msg: u32,
+            action: u32,
+            filter: *mut core::ffi::c_void,
+        ) -> i32;
         fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
         fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
         fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
         fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
     }
 
@@ -167,6 +179,13 @@ pub mod win_drop {
         ptr::null_mut()
     }
 
+    /// Lets drops through when Explorer runs at a different integrity level (e.g. elevated app).
+    unsafe fn allow_drop_messages(hwnd: Hwnd) {
+        for msg in DROP_FILTER_MESSAGES {
+            unsafe { ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, ptr::null_mut()) };
+        }
+    }
+
     /// The baseview window is created synchronously by the editor's `spawn`.
     ///
     /// # Safety
@@ -185,9 +204,13 @@ pub mod win_drop {
 
         if is_standalone || parent_is_baseview {
             unsafe {
+                allow_drop_messages(parent);
                 RevokeDragDrop(parent);
                 DragAcceptFiles(parent, 1);
                 hwnds.extend(subclass(parent, drop_state.clone()));
+                // baseview registers its own drop target *after* the build callback this runs
+                // in, so defer the revoke until its message loop pumps this message.
+                PostMessageW(parent, WM_APP_FINALIZE_DROP, 0, 0);
             }
         } else if child.is_null() {
             nih_plug::nih_log!("Notefy: baseview child window not found; file drops disabled");
@@ -196,6 +219,7 @@ pub mod win_drop {
 
         if !child.is_null() && child != parent {
             unsafe {
+                allow_drop_messages(child);
                 RevokeDragDrop(child);
                 DragAcceptFiles(child, 1);
                 hwnds.extend(subclass(child, drop_state));
@@ -259,6 +283,16 @@ pub mod win_drop {
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         };
 
+        if msg == WM_APP_FINALIZE_DROP {
+            // Runs once baseview has registered its own OLE drop target on this window.
+            unsafe {
+                RevokeDragDrop(hwnd);
+                DragAcceptFiles(hwnd, 1);
+                allow_drop_messages(hwnd);
+            }
+            return 0;
+        }
+
         if msg == WM_DROPFILES {
             let hdrop = wparam as Hdrop;
             let count = unsafe { DragQueryFileW(hdrop, u32::MAX, ptr::null_mut(), 0) };
@@ -289,6 +323,26 @@ pub mod win_drop {
             subclasses().lock().remove(&(hwnd as isize));
         }
         unsafe { CallWindowProcW(old_proc, hwnd, msg, wparam, lparam) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn finalize_message_stays_in_private_wm_app_range() {
+            assert!((0x8000..=0xBFFF).contains(&WM_APP_FINALIZE_DROP));
+            assert_ne!(WM_APP_FINALIZE_DROP, WM_DROPFILES);
+        }
+
+        #[test]
+        fn drop_filter_covers_shell_messages() {
+            assert_eq!(
+                DROP_FILTER_MESSAGES,
+                [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA]
+            );
+            assert_eq!(MSGFLT_ALLOW, 1);
+        }
     }
 }
 
