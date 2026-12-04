@@ -12,7 +12,7 @@ pub const AUDITION_RING_CAPACITY: usize = 65_536;
 
 /// Sequence playback keeps at most this much audio buffered ahead of the
 /// playhead, so stop/seek stays responsive.
-pub const PLAYBACK_LOOKAHEAD_SEC: f64 = 0.080;
+pub const PLAYBACK_LOOKAHEAD_SEC: f64 = 0.250;
 /// Settings preview tone length for the noise gate.
 pub const GATE_PREVIEW_DURATION_SEC: f64 = 0.200;
 /// Bounds of the linear gain used by the noise-gate preview.
@@ -264,7 +264,11 @@ impl AuditionPlayer {
             }
             let t = self.sequence.cursor as f64 / sample_rate;
             if t >= self.sequence.end_sec + PLAYBACK_TAIL_SEC {
-                self.stop_sequence();
+                // Keep the sequence active until the queued tail is heard, so the
+                // playhead tracks it instead of jumping back to zero early.
+                if capacity - tx.slots() == 0 {
+                    self.stop_sequence();
+                }
                 break;
             }
 
@@ -717,6 +721,34 @@ mod tests {
     }
 
     #[test]
+    fn sequence_stays_active_until_queued_tail_drains() {
+        let (mut tx, mut rx) = rtrb::RingBuffer::new(4_096);
+        let mut player = AuditionPlayer::new();
+        assert!(player.start_sequence(&[note(0.0, 0.01)], 0.0, SR, 440.0));
+
+        // Generation reaches the end first; the ring still holds the tail.
+        player.pump(&mut tx);
+        let queued = 4_096 - tx.slots();
+        assert!(queued > 0);
+        assert!(player.is_sequence_playing());
+        player.pump(&mut tx);
+        assert!(player.is_sequence_playing());
+        assert_eq!(4_096 - tx.slots(), queued, "draining must not generate");
+
+        for _ in 0..queued / 2 {
+            assert!(rx.pop().is_ok());
+        }
+        player.pump(&mut tx);
+        assert!(player.is_sequence_playing());
+        assert!(player.sequence_playhead_sec(4_096 - tx.slots()).is_some());
+
+        while rx.pop().is_ok() {}
+        player.pump(&mut tx);
+        assert!(!player.is_sequence_playing());
+        assert!(player.sequence_playhead_sec(0).is_none());
+    }
+
+    #[test]
     fn pump_sequence_3000_notes_stays_fast_and_finite() {
         let notes: Vec<NoteEvent> = (0..3_000)
             .map(|i| {
@@ -734,7 +766,7 @@ mod tests {
 
         assert!(
             elapsed < std::time::Duration::from_millis(5),
-            "80 ms chunk took {elapsed:?}"
+            "lookahead chunk took {elapsed:?}"
         );
         let chunk: Vec<f32> = std::iter::from_fn(|| rx.pop().ok()).collect();
         assert_near_count(

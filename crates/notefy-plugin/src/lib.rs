@@ -23,6 +23,10 @@ use pipeline::{AudioShared, AUDIO_CAPTURE_RING_CAPACITY, RING_CAPACITY};
 
 const INITIAL_SAMPLE_RATE: f32 = 48_000.0;
 
+/// Linear ramp applied when the audition ring underruns or flushes, so the
+/// last sample never steps straight to zero.
+const AUDITION_FADE_SAMPLES: u32 = 64;
+
 pub struct NotefyPlugin {
     params: Arc<NotefyParams>,
     shared: Arc<AudioShared>,
@@ -34,6 +38,8 @@ pub struct NotefyPlugin {
     audio_capture_tx: rtrb::Producer<f32>,
     audio_capture_rx: Option<rtrb::Consumer<f32>>,
     last_audition_flush_epoch: u32,
+    last_audition_sample: f32,
+    audition_fade_remaining: u32,
     was_editor_open: bool,
 }
 
@@ -54,6 +60,8 @@ impl Default for NotefyPlugin {
             audio_capture_tx,
             audio_capture_rx: Some(audio_capture_rx),
             last_audition_flush_epoch: 0,
+            last_audition_sample: 0.0,
+            audition_fade_remaining: 0,
             was_editor_open: false,
         }
     }
@@ -76,7 +84,11 @@ impl NotefyPlugin {
     fn process_buffer(&mut self, buffer: &mut Buffer) -> ProcessStatus {
         let is_open = self.params.editor_state.is_open();
         self.process_channels(buffer.as_slice(), is_open);
-        ProcessStatus::Normal
+        if self.audition_rx.slots() > 0 || self.last_audition_sample.abs() > 1e-6 {
+            ProcessStatus::KeepAlive
+        } else {
+            ProcessStatus::Normal
+        }
     }
 
     /// Real-time-safe seam: capture first so the detector never hears the
@@ -156,8 +168,29 @@ impl NotefyPlugin {
         let n = channels.first().map_or(0, |channel| channel.len());
         for i in 0..n {
             let Ok(sample) = self.audition_rx.pop() else {
-                break;
+                if self.audition_fade_remaining == 0 && self.last_audition_sample.abs() > 1e-6 {
+                    self.audition_fade_remaining = AUDITION_FADE_SAMPLES;
+                }
+                if self.audition_fade_remaining == 0 {
+                    break;
+                }
+                // First fade sample repeats `last`, the last one is exactly zero.
+                let gain =
+                    (self.audition_fade_remaining - 1) as f32 / (AUDITION_FADE_SAMPLES - 1) as f32;
+                self.audition_fade_remaining -= 1;
+                let sample = self.last_audition_sample * gain;
+                if self.audition_fade_remaining == 0 {
+                    self.last_audition_sample = 0.0;
+                }
+                for channel in channels.iter_mut() {
+                    if let Some(out) = channel.get_mut(i) {
+                        *out += sample;
+                    }
+                }
+                continue;
             };
+            self.audition_fade_remaining = 0;
+            self.last_audition_sample = sample;
             for channel in channels.iter_mut() {
                 if let Some(out) = channel.get_mut(i) {
                     *out += sample;
@@ -537,7 +570,8 @@ mod tests {
         assert_eq!(l, queued);
         assert_eq!(r, queued);
 
-        // Bump: queued samples are drained before mixing, output stays silent.
+        // Bump: queued samples are drained, then the last sample fades out
+        // instead of stepping straight to zero.
         for &s in &queued {
             tx.push(s).unwrap();
         }
@@ -545,8 +579,10 @@ mod tests {
         let mut l = vec![0.0f32; queued.len()];
         let mut r = vec![0.0f32; queued.len()];
         plugin.process_channels(&mut [&mut l, &mut r], false);
-        assert_eq!(l, vec![0.0; queued.len()]);
-        assert_eq!(r, vec![0.0; queued.len()]);
+        assert_eq!(l[0], queued[3], "flush must not step hard to zero");
+        assert!(l.iter().all(|sample| sample.abs() <= queued[3].abs()));
+        assert!(l.windows(2).all(|pair| pair[1].abs() <= pair[0].abs()));
+        assert_eq!(l, r);
 
         // After flush, new samples mix again.
         for &s in &queued {
@@ -557,6 +593,57 @@ mod tests {
         plugin.process_channels(&mut [&mut l, &mut r], false);
         assert_eq!(l, queued);
         assert_eq!(r, queued);
+    }
+
+    #[test]
+    fn mix_audition_fades_out_on_underrun_without_a_step() {
+        let mut plugin = NotefyPlugin::default();
+        let mut tx = plugin.take_audition_tx().unwrap();
+        let queued = [0.5f32, -0.5, 0.25];
+        for &s in &queued {
+            tx.push(s).unwrap();
+        }
+        let mut l = vec![0.0f32; 128];
+        let mut r = vec![0.0f32; 128];
+
+        assert_no_alloc(|| plugin.process_channels(&mut [&mut l, &mut r], false));
+
+        assert_eq!(&l[..queued.len()], &queued);
+        assert_eq!(l[3], queued[2], "underrun must continue the last sample");
+        let fade_end = 3 + AUDITION_FADE_SAMPLES as usize;
+        assert!(l[3..fade_end]
+            .windows(2)
+            .all(|pair| pair[1].abs() <= pair[0].abs()));
+        assert_eq!(l[fade_end - 1], 0.0);
+        assert!(l[fade_end..].iter().all(|sample| *sample == 0.0));
+        assert_eq!(l, r);
+        assert_eq!(plugin.last_audition_sample, 0.0);
+    }
+
+    #[test]
+    fn process_buffer_keeps_alive_while_audition_queued_or_fading() {
+        let mut plugin = NotefyPlugin::default();
+        let mut tx = plugin.take_audition_tx().unwrap();
+        for sample in [0.5f32, -0.5, 0.25, -0.25] {
+            tx.push(sample).unwrap();
+        }
+
+        let mut channels = vec![vec![0.0f32; 4]; 2];
+        let mut buffer = buffer_from(&mut channels);
+        assert_eq!(plugin.process_buffer(&mut buffer), ProcessStatus::KeepAlive);
+
+        // Ring is empty, but the fade tail is still audible.
+        let mut channels = vec![vec![0.0f32; 8]; 2];
+        let mut buffer = buffer_from(&mut channels);
+        assert_eq!(plugin.process_buffer(&mut buffer), ProcessStatus::KeepAlive);
+
+        let mut channels = vec![vec![0.0f32; AUDITION_FADE_SAMPLES as usize]; 2];
+        let mut buffer = buffer_from(&mut channels);
+        assert_eq!(plugin.process_buffer(&mut buffer), ProcessStatus::Normal);
+
+        let mut channels = vec![vec![0.0f32; 4]; 2];
+        let mut buffer = buffer_from(&mut channels);
+        assert_eq!(plugin.process_buffer(&mut buffer), ProcessStatus::Normal);
     }
 
     #[test]

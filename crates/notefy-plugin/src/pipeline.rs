@@ -676,12 +676,16 @@ impl UiPipeline {
             self.audition_flush_waiting_for = None;
         }
         if let Some(tx) = &mut self.audition_tx {
+            let was_sequence_playing = self.audition_player.is_sequence_playing();
             self.audition_player.pump(tx);
             if let Some(playhead) = self
                 .audition_player
                 .sequence_playhead_sec(tx.buffer().capacity() - tx.slots())
             {
                 self.playhead_sec = playhead;
+            } else if was_sequence_playing {
+                // Natural end of playback: rewind for the next Space press.
+                self.playhead_sec = 0.0;
             }
         }
         self.audition_player.is_playing()
