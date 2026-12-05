@@ -6,6 +6,8 @@
 
 Free, open-source utility for musicians to convert audio samples and live audio into MIDI and guitar tabs. Runs as a VST3/CLAP plugin in your DAW or as a standalone desktop app.
 
+Watch the demo here: https://youtu.be/rQy70wJ6FqM
+
 <div>
   <img src="docs/preview.png" alt="Notefy guitar tab preview" width="450" height="270" />
   <img src="docs/preview-poly.png" alt="Notefy polyphonic guitar tab preview" width="450" height="270" />
