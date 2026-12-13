@@ -68,6 +68,12 @@ pub(crate) fn pitch_class_color(midi: u8) -> Color32 {
     egui::ecolor::Hsva::new(hue, 0.55, 0.85, 0.85).into()
 }
 
+/// Full-brightness, opaque pitch-class colour for notes actively being recorded.
+pub(crate) fn active_pitch_class_color(midi: u8) -> Color32 {
+    let hue = (midi % 12) as f32 / 12.0;
+    egui::ecolor::Hsva::new(hue, 0.55, 1.0, 1.0).into()
+}
+
 /// Apply Notefy's high-contrast dark theme (suitable for FL Studio).
 pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
