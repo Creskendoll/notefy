@@ -273,7 +273,7 @@ impl AuditionPlayer {
             }
 
             let mut sum = 0.0_f32;
-            let mut voices = 0_usize;
+            let mut env_sum = 0.0_f32;
             for n in &self.sequence.active_buf {
                 if !(n.start_sec <= t && t < n.end_sec) {
                     continue;
@@ -282,10 +282,12 @@ impl AuditionPlayer {
                 let phase = std::f64::consts::TAU * f64::from(n.freq_hz) * local_t;
                 let env = fade_envelope(local_t, n.end_sec - n.start_sec, sample_rate);
                 sum += phase.sin() as f32 * TONE_GAIN * env;
-                voices += 1;
+                env_sum += env;
             }
-            if voices > 1 {
-                sum /= (voices as f32).sqrt();
+            // Normalize by active envelope sum rather than voice count so
+            // overlapping note edges ramp gain smoothly instead of clicking.
+            if env_sum > 1.0 {
+                sum /= env_sum.sqrt();
             }
             if tx.push(sum.clamp(-1.0, 1.0)).is_err() {
                 break;
@@ -642,6 +644,30 @@ mod tests {
             assert!(!buf.is_empty());
             assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
             assert!(peak(&buf) > 0.05, "silent chord at {rate} Hz");
+        }
+    }
+
+    #[test]
+    fn sequence_overlapping_voice_edges_have_no_step_clicks() {
+        // Place the second voice's onset and offset right on peaks of the 440 Hz voice.
+        let events = [
+            note(0.0, 1.0),
+            NoteEvent {
+                midi: 76,
+                ..note(110.25 / 440.0, 330.25 / 440.0)
+            },
+        ];
+        for rate in RATES {
+            let (buf, _) = render_sequence(&events, 0.0, rate);
+            let max_delta = buf
+                .windows(2)
+                .fold(0.0_f32, |m, w| m.max((w[1] - w[0]).abs()));
+            // Smooth 440 Hz + 659 Hz sines stay well below a step jump (~0.059).
+            let max_smooth_slope = TONE_GAIN * std::f32::consts::TAU * (440.0 + 660.0) / rate;
+            assert!(
+                max_delta < max_smooth_slope,
+                "step discontinuity {max_delta} >= {max_smooth_slope} at {rate} Hz"
+            );
         }
     }
 
