@@ -921,7 +921,7 @@ pub(crate) fn show_without_scrollbar(
                 continue;
             };
             let color = if ev.is_active {
-                theme::ACTIVE_NOTE
+                theme::active_pitch_class_color(ev.midi)
             } else {
                 theme::pitch_class_color(ev.midi)
             };

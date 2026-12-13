@@ -727,8 +727,9 @@ fn paint_badge(
     }
 
     let active = event.is_some_and(|e| e.is_active);
+    let active_color = theme::active_pitch_class_color(note.midi);
     let (fill, text_color) = if active {
-        (theme::ACTIVE_NOTE, theme::BLOCK_LABEL_TEXT)
+        (active_color, theme::BLOCK_LABEL_TEXT)
     } else {
         (theme::PANEL_BG, theme::TEXT)
     };
@@ -736,7 +737,7 @@ fn paint_badge(
     let stroke_color = if highlighted || selected {
         theme::ACCENT
     } else if active {
-        theme::ACTIVE_NOTE
+        active_color
     } else {
         theme::pitch_class_color(note.midi)
     };
