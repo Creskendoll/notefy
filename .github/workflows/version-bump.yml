@@ -14,7 +14,6 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
 
 jobs:
   bump:
@@ -77,18 +76,6 @@ jobs:
               env.write(f"OLD_VERSION={old_version}\nNEW_VERSION={new_version}\n")
           PY
 
-      - name: Check for existing branch
-        run: |
-          branch="chore/bump-version-v${NEW_VERSION}"
-          if ! remote_branch="$(git ls-remote --heads origin "$branch")"; then
-            echo "::error::Unable to check whether branch $branch exists on origin."
-            exit 1
-          fi
-          if [ -n "$remote_branch" ]; then
-            echo "::error::Branch $branch already exists on origin."
-            exit 1
-          fi
-
       - name: Sync lockfile
         run: |
           rustup show
@@ -96,22 +83,8 @@ jobs:
 
       - name: Commit and push version bump
         run: |
-          branch="chore/bump-version-v${NEW_VERSION}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$branch"
           git add Cargo.toml Cargo.lock
           git commit -m "chore(release): bump version to ${NEW_VERSION}"
-          git push origin "$branch"
-
-      - name: Open pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BUMP: ${{ inputs.bump }}
-        run: |
-          branch="chore/bump-version-v${NEW_VERSION}"
-          gh pr create \
-            --base main \
-            --head "$branch" \
-            --title "chore(release): bump version to ${NEW_VERSION}" \
-            --body "Automated ${BUMP} version bump from ${OLD_VERSION} to ${NEW_VERSION}."
+          git push origin HEAD:main

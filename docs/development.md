@@ -138,12 +138,11 @@ Two manual GitHub Actions workflows (`.github/workflows/`) automate versioning a
 
 1. Go to **Actions → Manual Version Bump → Run workflow**.
 2. Choose bump type: `patch`, `minor`, or `major`.
-3. The workflow bumps `[workspace.package].version` in `Cargo.toml` from `main`, syncs `Cargo.lock` (`cargo update --workspace`), commits `chore(release): bump version to ${NEW_VERSION}`, pushes branch `chore/bump-version-v${NEW_VERSION}`, and opens a PR against `main` via `gh pr create`.
-4. Review and merge the PR. Repository setting required: _Settings → Actions → General → Workflow permissions → Allow GitHub Actions to create and approve pull requests_.
+3. The workflow bumps `[workspace.package].version` in `Cargo.toml` on `main`, syncs `Cargo.lock` (`cargo update --workspace`), commits `chore(release): bump version to ${NEW_VERSION}`, and pushes directly to `main`.
 
 ### Release (`release.yml`)
 
-1. Pick the commit SHA to ship (normally the merged version-bump commit on `main`).
+1. Pick the commit SHA to ship (normally the version-bump commit on `main`).
 2. Go to **Actions → Release → Run workflow**, enter `commit_sha` (required), and optionally set `draft: true` to create a draft release.
 3. The `prepare` job checks out that SHA, validates the commit, reads `[workspace.package].version` from `Cargo.toml`, validates `^\d+\.\d+\.\d+$`, fails if `v${version}` already exists, and outputs `version`, `tag`, `sha`.
 4. The `build` matrix (`windows-latest`, `macos-arm64`/`macos-latest`, `ubuntu-latest`) builds `cargo xtask bundle notefy-plugin --release` plus the standalone binary at that SHA and uploads 6 archives: `Notefy-v{version}-{windows-x64,macos-arm64,linux-x64}-{plugins,standalone}.{zip,tar.gz}`.
